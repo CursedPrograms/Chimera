@@ -13,11 +13,12 @@ if not exist "external\SDL2-2.30.9\cmake" (
 if not exist "external\onnxruntime\onnxruntime.dll" (
     echo Getting ONNX Runtime ^(Select Subject^), once...
     if not exist external\onnxruntime mkdir external\onnxruntime
-    curl -sL -o external\ort.zip https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip || goto :error
-    tar -xf external\ort.zip -C external || goto :error
-    copy /y external\onnxruntime-win-x64-1.20.1\lib\onnxruntime.dll external\onnxruntime\ >nul
-    rmdir /s /q external\onnxruntime-win-x64-1.20.1
-    del external\ort.zip
+    curl -sL -o external\ort.nupkg https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/1.20.1 || goto :error
+    mkdir external\nug 2>nul
+    tar -xf external\ort.nupkg -C external\nug runtimes/win-x64/native/onnxruntime.dll || goto :error
+    copy /y external\nug\runtimes\win-x64\native\onnxruntime.dll external\onnxruntime\ >nul
+    rmdir /s /q external\nug
+    del external\ort.nupkg
 )
 cmake -B build -G "Visual Studio 17 2022" -A x64 || goto :error
 cmake --build build --config Release || goto :error
