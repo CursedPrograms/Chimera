@@ -10,13 +10,17 @@ if not exist "external\SDL2-2.30.9\cmake" (
     tar -xf external\SDL2-devel.zip -C external || goto :error
     del external\SDL2-devel.zip
 )
-if not exist "external\onnxruntime\onnxruntime.dll" (
+set "ORT_OK=1"
+if not exist "external\onnxruntime\onnxruntime.dll" set "ORT_OK="
+findstr /c:"OrtApi" "external\onnxruntime\onnxruntime_c_api.h" >nul 2>nul || set "ORT_OK="
+if not defined ORT_OK (
     echo Getting ONNX Runtime ^(Select Subject^), once...
     if not exist external\onnxruntime mkdir external\onnxruntime
     curl -sL -o external\ort.nupkg https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/1.20.1 || goto :error
     mkdir external\nug 2>nul
-    tar -xf external\ort.nupkg -C external\nug runtimes/win-x64/native/onnxruntime.dll || goto :error
+    tar -xf external\ort.nupkg -C external\nug runtimes/win-x64/native/onnxruntime.dll build/native/include || goto :error
     copy /y external\nug\runtimes\win-x64\native\onnxruntime.dll external\onnxruntime\ >nul
+    copy /y external\nug\build\native\include\*.h external\onnxruntime\ >nul
     rmdir /s /q external\nug
     del external\ort.nupkg
 )
