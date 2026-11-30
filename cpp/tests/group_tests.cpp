@@ -1458,6 +1458,117 @@ static bool areaTextVerticalFillDetachPersistAndPathTarget() {
     return true;
 }
 
+// after PhotoCraft (crates/text/src/tests.rs rtl_text_is_reordered):
+// Auto detects LTR/RTL runs and reorders Hebrew right-to-left; forced RTL puts Latin left of Hebrew.
+static bool rtlTextIsReordered() {
+    Text t; t.size = 24; t.str = "abc \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D def";
+    TextLayoutInfo l;
+    if (!textLayout(t, l, 72.0f)) return false;
+    std::vector<const TextClusterInfo*> heb;
+    for (const auto& c : l.clusters) {
+        if (c.startByte >= 4 && c.endByte <= 12) heb.push_back(&c);
+    }
+    if (heb.size() != 4) return false;
+    for (const auto* c : heb) if (!c->rtl) return false;
+    const TextClusterInfo* first = *std::min_element(heb.begin(), heb.end(),
+        [](const TextClusterInfo* a, const TextClusterInfo* b) { return a->startByte < b->startByte; });
+    for (const auto* c : heb) if (c->x > first->x + 1e-3f) return false;
+
+    // Forced RTL paragraph: Latin run ends up to the left of the Hebrew.
+    Text rtl; rtl.size = 24; rtl.str = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D abc";
+    ParagraphStyle ps; ps.direction = TextDirection::Rtl;
+    rtl.paragraphs = {{rtl.str.size(), ps}};
+    if (!textLayout(rtl, l, 72.0f)) return false;
+    const TextClusterInfo *a = nullptr, *shin = nullptr;
+    for (const auto& c : l.clusters) {
+        if (c.endByte > rtl.str.size()) return false;
+        if (c.startByte == 0) shin = &c;
+        if (c.endByte == c.startByte + 1 && rtl.str[c.startByte] == 'a') a = &c;
+    }
+    if (!a || !shin || !(a->x < shin->x)) return false;
+
+    // Forced LTR paragraph on the same text: Hebrew stays to the left of the Latin run.
+    Text ltr = rtl;
+    ParagraphStyle lps; lps.direction = TextDirection::Ltr;
+    ltr.paragraphs = {{ltr.str.size(), lps}};
+    if (!textLayout(ltr, l, 72.0f)) return false;
+    a = shin = nullptr;
+    for (const auto& c : l.clusters) {
+        if (c.startByte == 0) shin = &c;
+        if (c.endByte == c.startByte + 1 && ltr.str[c.startByte] == 'a') a = &c;
+    }
+    return a && shin && shin->x < a->x;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/canvas_tests.rs paragraph_direction_buttons_set_and_show_the_direction,
+// crates/text/src/layout.rs hit_test_line, caret): per-paragraph direction edits, persistence and RTL caret/hit-test.
+static bool paragraphDirectionEditsPerParagraphAndPersists() {
+    Text t; t.size = 24; t.str = "first\n\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D abc";
+    if (!App::typeSetParagraphStyle(t, 6, 6, 7, (float)(int)TextDirection::Rtl)) return false;
+    const auto runs = t.normalizedParagraphs();
+    if (runs.size() != 2 || runs[0].style.direction != TextDirection::Auto || runs[1].style.direction != TextDirection::Rtl) return false;
+    // Save / load round-trip preserves direction.
+    Text decoded;
+    if (!decoded.load(t.save())) return false;
+    const auto dRuns = decoded.normalizedParagraphs();
+    if (dRuns.size() != 2 || dRuns[0].style.direction != TextDirection::Auto || dRuns[1].style.direction != TextDirection::Rtl) return false;
+    // Editing inside the second paragraph preserves its RTL direction.
+    if (!decoded.replaceText(decoded.str.size(), decoded.str.size(), "d")) return false;
+    const auto eRuns = decoded.normalizedParagraphs();
+    if (eRuns.size() != 2 || eRuns[1].style.direction != TextDirection::Rtl) return false;
+    // Caret at byte 0 of an RTL cluster sits on its right edge (c.x + c.advance), and hitTestLine maps edges back.
+    Text rtl; rtl.size = 24; rtl.str = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";
+    ParagraphStyle ps; ps.direction = TextDirection::Rtl;
+    rtl.paragraphs = {{rtl.str.size(), ps}};
+    TextLayoutInfo l;
+    if (!textLayout(rtl, l, 72.0f) || l.clusters.size() != 4) return false;
+    float cx0 = 0, top = 0, bot = 0, cxEnd = 0;
+    l.caret(0, cx0, top, bot);
+    l.caret(rtl.str.size(), cxEnd, top, bot);
+    if (!(cx0 > cxEnd)) return false;
+    if (l.hitTestLine(cx0 + 5.0f, (top + bot) * 0.5f) != 0) return false;
+    if (l.hitTestLine(cxEnd - 5.0f, (top + bot) * 0.5f) != rtl.str.size()) return false;
+    return true;
+}
+
+// UAX #9 Auto RTL detection, trailing punctuation in RTL, and RTL inside area type.
+static bool bidiAutoPunctuationAndAreaRtl() {
+    // Auto direction on Hebrew-first text resolves RTL base direction.
+    Text autoRtl; autoRtl.size = 24; autoRtl.str = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D abc";
+    TextLayoutInfo l;
+    if (!textLayout(autoRtl, l, 72.0f)) return false;
+    const TextClusterInfo *a = nullptr, *shin = nullptr;
+    for (const auto& c : l.clusters) {
+        if (c.startByte == 0) shin = &c;
+        if (c.endByte == c.startByte + 1 && autoRtl.str[c.startByte] == 'a') a = &c;
+    }
+    if (!a || !shin || !(a->x < shin->x)) return false;
+
+    // Forced RTL puts trailing neutral punctuation '!' on the visual left of "hello".
+    Text punct; punct.size = 24; punct.str = "hello!";
+    ParagraphStyle ps; ps.direction = TextDirection::Rtl;
+    punct.paragraphs = {{punct.str.size(), ps}};
+    if (!textLayout(punct, l, 72.0f)) return false;
+    const TextClusterInfo *h = nullptr, *bang = nullptr;
+    for (const auto& c : l.clusters) {
+        if (c.startByte == 0) h = &c;
+        if (c.startByte == 5) bang = &c;
+    }
+    if (!h || !bang || !(bang->x < h->x)) return false;
+
+    // Area type with RTL paragraph reorders clusters inside the closed shape.
+    Text area; area.size = 20; area.areaText = true; area.path = areaPolyPath({{0, 0}, {240, 0}, {240, 120}, {0, 120}});
+    area.str = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D abc";
+    area.paragraphs = {{area.str.size(), ps}};
+    if (!textLayout(area, l, 72.0f)) return false;
+    a = shin = nullptr;
+    for (const auto& c : l.clusters) {
+        if (c.startByte == 0) shin = &c;
+        if (c.endByte == c.startByte + 1 && area.str[c.startByte] == 'a') a = &c;
+    }
+    return a && shin && a->x < shin->x;
+}
+
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -1548,6 +1659,9 @@ int runSelfTests() {
         {"area text aligns, justifies and stacks paragraphs", areaTextAlignsJustifiesAndStacksParagraphs},
         {"area text splits around hole and skips narrow span", areaTextSplitsAroundHoleAndSkipsNarrowSpan},
         {"area text vertical, fill, detach, persist and path target", areaTextVerticalFillDetachPersistAndPathTarget},
+        {"RTL text is reordered by bidi levels and direction", rtlTextIsReordered},
+        {"paragraph direction edits per paragraph, persists and places RTL caret", paragraphDirectionEditsPerParagraphAndPersists},
+        {"bidi Auto RTL, trailing punctuation and area type RTL", bidiAutoPunctuationAndAreaRtl},
     };
     int failed = 0;
     for (const Test& test : tests) {

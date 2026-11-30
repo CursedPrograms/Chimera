@@ -180,18 +180,19 @@ std::string Text::save() const {
             r.style.baselineShift, r.style.horizontalScale, r.style.verticalScale, r.style.bold, r.style.italic, r.style.underline, r.style.strikethrough, r.style.kerningOff, r.style.kern, (int)r.style.caps);
         runData += q + hex(r.style.font) + ";";
     }
-    for (const ParagraphRun& r : paragraphs) { char q[180]; snprintf(q, sizeof q, "%zu,%d,%g,%g,%g,%g,%g,%g;", r.bytes, r.style.align, r.style.firstIndent, r.style.startIndent, r.style.endIndent, r.style.spaceBefore, r.style.spaceAfter, r.style.autoLeading); paraData += q; }
+    for (const ParagraphRun& r : paragraphs) { char q[200]; snprintf(q, sizeof q, "%zu,%d,%g,%g,%g,%g,%g,%g,%d;", r.bytes, r.style.align, r.style.firstIndent, r.style.startIndent, r.style.endIndent, r.style.spaceBefore, r.style.spaceAfter, r.style.autoLeading, (int)r.style.direction); paraData += q; }
     char wb[192];
     snprintf(wb, sizeof wb, " %g %g %g %d %d %d", warpBend, warpHDistort, warpVDistort, warpHorizontal ? 1 : 0, areaText ? 1 : 0, areaEvenOdd ? 1 : 0);
-    return "text7 " + hex(str) + " " + hex(font) + " " + hex(pathData) + b + " " + hex(runData) + " " + hex(paraData) + " " + hex(warpStyle) + wb;
+    return "text8 " + hex(str) + " " + hex(font) + " " + hex(pathData) + b + " " + hex(runData) + " " + hex(paraData) + " " + hex(warpStyle) + wb;
 }
 bool Text::load(const std::string& blob) {
     auto unhex = [](const std::string& h) { std::string o; if (h.empty() || h[0] == '-') return o; for (size_t i = 0; i + 1 < h.size(); i += 2) { char b[3] = {h[i], h[i + 1], 0}; o += (char)strtol(b, nullptr, 16); } return o; };
     std::string version, textHex, fontHex; int al = 0, v = 0;
     warpStyle = "warpNone"; warpBend = warpHDistort = warpVDistort = 0; warpHorizontal = true;
     areaText = false; areaEvenOdd = false;
-    if (blob.rfind("text7 ", 0) == 0 || blob.rfind("text6 ", 0) == 0 || blob.rfind("text5 ", 0) == 0 || blob.rfind("text4 ", 0) == 0 || blob.rfind("text3 ", 0) == 0 || blob.rfind("text2 ", 0) == 0) {
-        const bool v7 = blob.rfind("text7 ", 0) == 0;
+    if (blob.rfind("text8 ", 0) == 0 || blob.rfind("text7 ", 0) == 0 || blob.rfind("text6 ", 0) == 0 || blob.rfind("text5 ", 0) == 0 || blob.rfind("text4 ", 0) == 0 || blob.rfind("text3 ", 0) == 0 || blob.rfind("text2 ", 0) == 0) {
+        const bool v8 = blob.rfind("text8 ", 0) == 0;
+        const bool v7 = v8 || blob.rfind("text7 ", 0) == 0;
         const bool v6 = v7 || blob.rfind("text6 ", 0) == 0;
         const bool v5 = v6 || blob.rfind("text5 ", 0) == 0;
         const bool v4 = v5 || blob.rfind("text4 ", 0) == 0;
@@ -219,6 +220,11 @@ bool Text::load(const std::string& blob) {
             std::istringstream pi(unhex(ph));
             while (std::getline(pi, item, ';')) { if (item.empty()) continue; std::istringstream fields(item); ParagraphRun r; char comma;
                 if (!(fields >> r.bytes >> comma >> r.style.align >> comma >> r.style.firstIndent >> comma >> r.style.startIndent >> comma >> r.style.endIndent >> comma >> r.style.spaceBefore >> comma >> r.style.spaceAfter >> comma >> r.style.autoLeading)) return false;
+                if (v8) {
+                    int dir = 0;
+                    if (!(fields >> comma >> dir)) return false;
+                    r.style.direction = (TextDirection)std::clamp(dir, 0, 2);
+                }
                 paragraphs.push_back(r);
             }
         }
@@ -296,7 +302,7 @@ std::vector<ParagraphRun> Text::normalizedParagraphs() const {
     std::vector<ParagraphRun> out; size_t raw=0,at=0;
     if(str.empty()) return {{0,paragraphs.empty()?ParagraphStyle{}:paragraphs.front().style}};
     for(const ParagraphRun& run:paragraphs) { const size_t limit=run.bytes>str.size()-std::min(raw,str.size())?str.size():raw+run.bytes; size_t end=limit; while(end<str.size()&&end&&(static_cast<unsigned char>(str[end])&0xc0)==0x80)++end; if(end>at)out.push_back({end-at,run.style}); at=end; raw=limit; if(raw>=str.size())break; }
-    if(at<str.size()) { const ParagraphStyle tail=out.empty()?(paragraphs.empty()?ParagraphStyle{}:paragraphs.back().style):out.back().style; if(!out.empty()&&out.back().style.align==tail.align&&out.back().style.autoLeading==tail.autoLeading&&out.back().style.firstIndent==tail.firstIndent&&out.back().style.startIndent==tail.startIndent&&out.back().style.endIndent==tail.endIndent&&out.back().style.spaceBefore==tail.spaceBefore&&out.back().style.spaceAfter==tail.spaceAfter)out.back().bytes+=str.size()-at; else out.push_back({str.size()-at,tail}); }
+    if(at<str.size()) { const ParagraphStyle tail=out.empty()?(paragraphs.empty()?ParagraphStyle{}:paragraphs.back().style):out.back().style; if(!out.empty()&&out.back().style==tail)out.back().bytes+=str.size()-at; else out.push_back({str.size()-at,tail}); }
     // after PhotoCraft (crates/doc/src/lib.rs TextLayer::paragraph_runs): a trailing newline
     // has a final empty paragraph marker whose style may be stored in a zero-byte final run.
     if(!paragraphs.empty() && !str.empty() && (str.back()=='\n'||str.back()=='\r') && paragraphs.back().bytes<=1) {
@@ -346,7 +352,7 @@ bool Text::replaceText(size_t startByte,size_t endByte,const std::string& insert
         return out;
     };
     auto sameChar=[](const TextStyle& a,const TextStyle& b){return a==b;};
-    auto samePara=[](const ParagraphStyle& a,const ParagraphStyle& b){return a.align==b.align&&a.firstIndent==b.firstIndent&&a.startIndent==b.startIndent&&a.endIndent==b.endIndent&&a.spaceBefore==b.spaceBefore&&a.spaceAfter==b.spaceAfter&&a.autoLeading==b.autoLeading;};
+    auto samePara=[](const ParagraphStyle& a,const ParagraphStyle& b){return a==b;};
     const size_t add=replacement.size();
     auto nextChars=adjust(charRuns,startByte,endByte,add,false,firstChar,sameChar);
     auto nextParas=adjust(paraRuns,startByte,endByte,add,true,firstPara,samePara);
@@ -1056,6 +1062,153 @@ struct AreaLineSlot {
     bool firstInParagraph = false, lastInParagraph = false;
 };
 
+// after PhotoCraft (crates/text/src/layout/shaping.rs Para::new, layout/lines.rs, layout.rs):
+// Unicode Bidirectional Algorithm (UAX #9) paragraph direction resolution (P2/P3), weak/neutral
+// type resolution (W1-W7, N1-N2, I1-I2), per-line reordering (L1/L2) and bracket mirroring (L4).
+enum BidiClass : uint8_t {
+    BIDI_L = 0, BIDI_R, BIDI_AL, BIDI_EN, BIDI_ES, BIDI_ET, BIDI_AN, BIDI_CS, BIDI_NSM, BIDI_WS, BIDI_ON, BIDI_BN
+};
+static BidiClass bidiClassify(uint32_t cp) {
+    if (cp == 0x200E) return BIDI_L;
+    if (cp == 0x200F) return BIDI_R;
+    if (cp == 0x061C) return BIDI_AL;
+    if (cp == ' ' || cp == '\t' || cp == '\f' || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x3000) return BIDI_WS;
+    if ((cp >= 0x200B && cp <= 0x200D) || cp == 0xFEFF) return BIDI_BN;
+    if (cp >= '0' && cp <= '9') return BIDI_EN;
+    if (cp == '+' || cp == '-') return BIDI_ES;
+    if (cp == '#' || cp == '$' || cp == '%' || cp == 0x00A2 || cp == 0x00A3 || cp == 0x00A4 || cp == 0x00A5 || cp == 0x00B0 || cp == 0x20AC) return BIDI_ET;
+    if (cp == ',' || cp == '.' || cp == ':' || cp == '/' || cp == 0x00A0) return BIDI_CS;
+    if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x0591 && cp <= 0x05BD) || cp == 0x05BF ||
+        cp == 0x05C1 || cp == 0x05C2 || cp == 0x05C4 || cp == 0x05C5 || cp == 0x05C7 ||
+        (cp >= 0x0610 && cp <= 0x061A) || (cp >= 0x064B && cp <= 0x065F) || cp == 0x0670) return BIDI_NSM;
+    if ((cp >= 0x0660 && cp <= 0x0669) || cp == 0x066B || cp == 0x066C) return BIDI_AN;
+    if (cp >= 0x06F0 && cp <= 0x06F9) return BIDI_EN;
+    if ((cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0x0700 && cp <= 0x074F) || (cp >= 0x0780 && cp <= 0x085F) ||
+        (cp >= 0xFB1D && cp <= 0xFB4F)) return BIDI_R;
+    if ((cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) || (cp >= 0x0870 && cp <= 0x08FF) ||
+        (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF)) return BIDI_AL;
+    if ((cp >= 0x0021 && cp <= 0x002F) || (cp >= 0x003A && cp <= 0x0040) || (cp >= 0x005B && cp <= 0x0060) ||
+        (cp >= 0x007B && cp <= 0x007E) || (cp >= 0x00A1 && cp <= 0x00BF) || (cp >= 0x2010 && cp <= 0x205E)) return BIDI_ON;
+    return BIDI_L;
+}
+static int bidiMirror(int cp) {
+    switch (cp) {
+        case '(': return ')'; case ')': return '(';
+        case '[': return ']'; case ']': return '[';
+        case '{': return '}'; case '}': return '{';
+        case '<': return '>'; case '>': return '<';
+        case 0x00AB: return 0x00BB; case 0x00BB: return 0x00AB;
+        case 0x2039: return 0x203A; case 0x203A: return 0x2039;
+        default: return cp;
+    }
+}
+static void bidiResolveParagraph(const std::vector<TextGlyph>& glyphs, TextDirection dir, uint8_t& outBase,
+                                 std::vector<uint8_t>& charLevel, std::vector<uint8_t>& charClass) {
+    const size_t n = glyphs.size();
+    std::vector<BidiClass> cls(n);
+    for (size_t i = 0; i < n; ++i) {
+        cls[i] = bidiClassify((uint32_t)glyphs[i].codepoint);
+        if (glyphs[i].character < charClass.size()) charClass[glyphs[i].character] = (uint8_t)cls[i];
+    }
+    if (dir == TextDirection::Ltr) outBase = 0;
+    else if (dir == TextDirection::Rtl) outBase = 1;
+    else {
+        outBase = 0;
+        for (BidiClass c : cls) {
+            if (c == BIDI_L) { outBase = 0; break; }
+            if (c == BIDI_R || c == BIDI_AL) { outBase = 1; break; }
+        }
+    }
+    if (n == 0) return;
+    const BidiClass sos = outBase ? BIDI_R : BIDI_L;
+    const BidiClass eos = sos;
+    BidiClass prev = sos;
+    for (size_t i = 0; i < n; ++i) {
+        if (cls[i] == BIDI_NSM) cls[i] = prev;
+        else if (cls[i] != BIDI_BN) prev = cls[i];
+    }
+    BidiClass lastStrong = sos;
+    for (size_t i = 0; i < n; ++i) {
+        if (cls[i] == BIDI_L || cls[i] == BIDI_R || cls[i] == BIDI_AL) lastStrong = cls[i];
+        else if (cls[i] == BIDI_EN && lastStrong == BIDI_AL) cls[i] = BIDI_AN;
+    }
+    for (size_t i = 0; i < n; ++i) if (cls[i] == BIDI_AL) cls[i] = BIDI_R;
+    for (size_t i = 1; i + 1 < n; ++i) {
+        if (cls[i] == BIDI_ES && cls[i - 1] == BIDI_EN && cls[i + 1] == BIDI_EN) cls[i] = BIDI_EN;
+        else if (cls[i] == BIDI_CS && cls[i - 1] == cls[i + 1] && (cls[i - 1] == BIDI_EN || cls[i - 1] == BIDI_AN)) cls[i] = cls[i - 1];
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (cls[i] != BIDI_ET) continue;
+        size_t j = i;
+        while (j < n && cls[j] == BIDI_ET) ++j;
+        const bool touch = (i > 0 && cls[i - 1] == BIDI_EN) || (j < n && cls[j] == BIDI_EN);
+        if (touch) for (size_t k = i; k < j; ++k) cls[k] = BIDI_EN;
+        i = j - 1;
+    }
+    for (size_t i = 0; i < n; ++i)
+        if (cls[i] == BIDI_ES || cls[i] == BIDI_ET || cls[i] == BIDI_CS) cls[i] = BIDI_ON;
+    lastStrong = sos;
+    for (size_t i = 0; i < n; ++i) {
+        if (cls[i] == BIDI_L || cls[i] == BIDI_R) lastStrong = cls[i];
+        else if (cls[i] == BIDI_EN && lastStrong == BIDI_L) cls[i] = BIDI_L;
+    }
+    auto strongOf = [](BidiClass c) -> BidiClass { return c == BIDI_L ? BIDI_L : BIDI_R; };
+    auto isNeutral = [](BidiClass c) { return c == BIDI_WS || c == BIDI_ON || c == BIDI_BN; };
+    for (size_t i = 0; i < n; ++i) {
+        if (!isNeutral(cls[i])) continue;
+        size_t j = i;
+        while (j < n && isNeutral(cls[j])) ++j;
+        const BidiClass before = i > 0 ? strongOf(cls[i - 1]) : sos;
+        const BidiClass after = j < n ? strongOf(cls[j]) : eos;
+        const BidiClass resolved = (before == after) ? before : sos;
+        for (size_t k = i; k < j; ++k) cls[k] = resolved;
+        i = j - 1;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t lvl = outBase;
+        if (outBase == 0) {
+            if (cls[i] == BIDI_R) lvl = 1;
+            else if (cls[i] == BIDI_AN || cls[i] == BIDI_EN) lvl = 2;
+        } else {
+            if (cls[i] == BIDI_L || cls[i] == BIDI_EN || cls[i] == BIDI_AN) lvl = 2;
+        }
+        if (glyphs[i].character < charLevel.size()) charLevel[glyphs[i].character] = lvl;
+    }
+}
+static void bidiLineVisualOrder(const std::vector<TextGlyph>& line, uint8_t baseLevel,
+                                const std::vector<uint8_t>& charLevel, const std::vector<uint8_t>& charClass,
+                                std::vector<size_t>& outOrder, std::vector<bool>& outRtl) {
+    const size_t n = line.size();
+    outOrder.resize(n);
+    outRtl.resize(n);
+    if (n == 0) return;
+    std::vector<uint8_t> lvls(n, baseLevel);
+    uint8_t maxLvl = baseLevel;
+    for (size_t i = 0; i < n; ++i) {
+        if (line[i].character < charLevel.size()) lvls[i] = charLevel[line[i].character];
+        outOrder[i] = i;
+    }
+    for (size_t i = n; i > 0; --i) {
+        const uint8_t c = line[i - 1].character < charClass.size() ? charClass[line[i - 1].character] : (uint8_t)BIDI_L;
+        if (c == BIDI_WS || c == BIDI_BN) lvls[i - 1] = baseLevel;
+        else break;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        outRtl[i] = (lvls[i] & 1) != 0;
+        if (lvls[i] > maxLvl) maxLvl = lvls[i];
+    }
+    for (uint8_t lvl = maxLvl; lvl >= 1; --lvl) {
+        size_t i = 0;
+        while (i < n) {
+            if (lvls[outOrder[i]] < lvl) { ++i; continue; }
+            size_t j = i;
+            while (j < n && lvls[outOrder[j]] >= lvl) ++j;
+            std::reverse(outOrder.begin() + (std::ptrdiff_t)i, outOrder.begin() + (std::ptrdiff_t)j);
+            i = j;
+        }
+    }
+}
+
 // the text drawn without Warp Text; logical: its lines' extent in text space before the layer's transform (PhotoCraft's
 // TextLayout::bounds: each line from its start to its end, ascent above the baseline to descent below)
 static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& cov, float box[4], float dpi, float logical[4],
@@ -1066,7 +1219,7 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
         logical[2] = std::max(logical[2], std::max(x0, x1)); logical[3] = std::max(logical[3], std::max(y0, y1));
     };
     if (rasterize) cov.assign((size_t)w * h, 0.0f);
-    if (layoutOut) { layoutOut->lines.clear(); layoutOut->glyphPos.clear(); }
+    if (layoutOut) { layoutOut->lines.clear(); layoutOut->clusters.clear(); layoutOut->glyphPos.clear(); }
     box[0] = t.x; box[1] = t.y; box[2] = t.x; box[3] = t.y;
     Loaded* F = fontFor(t.font.empty() ? defaultFont() : t.font);
     if (!F) return false;
@@ -1109,6 +1262,26 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
         byte = nextByte;
     }
     paraByteRanges.push_back({paraStartByte, t.str.size()});
+    std::vector<uint8_t> charBidiLevel(styles.size(), 0);
+    std::vector<uint8_t> charBidiClass(styles.size(), 0);
+    std::vector<uint8_t> paraBaseLevel(lines.size(), 0);
+    if (!t.vertical) {
+        for (size_t pi = 0; pi < lines.size(); ++pi) {
+            TextDirection dir = TextDirection::Auto;
+            if (!lines[pi].empty() && lines[pi].front().character < paragraphStyles.size()) {
+                dir = paragraphStyles[lines[pi].front().character].direction;
+            } else {
+                const size_t pStart = pi < paraByteRanges.size() ? paraByteRanges[pi].first : t.str.size();
+                size_t acc = 0;
+                for (const auto& pr : normalizedParagraphs) {
+                    dir = pr.style.direction;
+                    if (pStart < acc + pr.bytes) break;
+                    acc += pr.bytes;
+                }
+            }
+            bidiResolveParagraph(lines[pi], dir, paraBaseLevel[pi], charBidiLevel, charBidiClass);
+        }
+    }
     const std::optional<AreaShape> areaShape = (t.areaText && !t.pathText)
         ? AreaShape::create(t.path, t.vertical, t.areaEvenOdd)
         : std::nullopt;
@@ -1124,6 +1297,7 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
                     bool fauxBold, bool fauxItalic, bool underline, bool strikethrough,
                     float pathCenter = std::numeric_limits<float>::quiet_NaN()) {   // one glyph, its origin at (gx, gy) (the baseline)
         if (!rasterize) return;
+        if (cp == 0x200E || cp == 0x200F || cp == 0x061C) return;
         const float sx = gx - std::floor(gx);
         int x0, y0, x1, y1;
         const float rasterScaleX=glyphScale*horizontalScale,rasterScaleY=glyphScale*verticalScale;
@@ -1505,16 +1679,26 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
                 }
                 const float slack = std::max(0.0f, sl.avail - wsum);
                 const float lineStart = sl.spanX0 + startIndent + lineFirstIndent + (align == 1 ? slack * 0.5f : align == 2 ? slack : 0.0f);
+                const size_t emittedLine = layoutOut ? layoutOut->lines.size() : 0;
                 if (layoutOut) {
                     layoutOut->lines.push_back({sl.startByte, sl.endByte, sl.paragraph, lineStart, lineStart + wsum, sl.baseline, sl.ascent, sl.descent});
                 }
                 if (!t.vertical) {
+                    std::vector<size_t> visualOrder;
+                    std::vector<bool> rtlFlags;
+                    const uint8_t baseLvl = sl.paragraph < paraBaseLevel.size() ? paraBaseLevel[sl.paragraph] : 0;
+                    bidiLineVisualOrder(L, baseLvl, charBidiLevel, charBidiClass, visualOrder, rtlFlags);
                     float localX = lineStart;
                     const float localY = sl.baseline;
                     extend(t.x + lineStart, t.y + localY - sl.ascent, t.x + lineStart + wsum, t.y + localY + sl.descent);
-                    for (size_t i = 0; i < L.size(); ++i) {
+                    for (size_t vi = 0; vi < visualOrder.size(); ++vi) {
+                        const size_t i = visualOrder[vi];
                         const float adv = advances[i];
-                        if (layoutOut) layoutOut->glyphPos.push_back({localX, localY});
+                        const bool rtl = rtlFlags[i];
+                        if (layoutOut) {
+                            layoutOut->glyphPos.push_back({localX, localY});
+                            layoutOut->clusters.push_back({L[i].byteStart, L[i].byteEnd, emittedLine, localX, adv, rtl});
+                        }
                         if (L[i].codepoint == '\t') { localX += adv; continue; }
                         Loaded* glyphFont = loadedForGlyph(L[i]);
                         if (!glyphFont) { localX += adv; continue; }
@@ -1522,7 +1706,8 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
                         const float hs = std::isfinite(st.horizontalScale) && st.horizontalScale > 0 ? st.horizontalScale : 1.0f;
                         const float vs = std::isfinite(st.verticalScale) && st.verticalScale > 0 ? st.verticalScale : 1.0f;
                         const auto strike = strikeMetrics(*glyphFont);
-                        blit(L[i].codepoint, t.x + localX, t.y + localY, &glyphFont->info, scaleForGlyph(L[i]), st.size * L[i].sizeScale, L[i].character, adv,
+                        const int drawCp = rtl ? bidiMirror(L[i].codepoint) : L[i].codepoint;
+                        blit(drawCp, t.x + localX, t.y + localY, &glyphFont->info, scaleForGlyph(L[i]), st.size * L[i].sizeScale, L[i].character, adv,
                              strike.first, strike.second, hs, vs, st.baselineShift * pointsToPixels, false,
                              st.bold, st.italic, st.underline, st.strikethrough);
                         localX += adv;
@@ -1643,22 +1828,33 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
             float gx = anchorX - (align == 1 ? wsum / 2 : align == 2 ? wsum : 0);
             const float gy = baselines[li];
             extend(gx, gy - metrics[li].ascent, gx + wsum, gy + metrics[li].descent);
+            const size_t emittedLine = layoutOut ? layoutOut->lines.size() : 0;
             if (layoutOut) {
                 const size_t sb = L.empty() ? (lineParagraphs[li] < paraByteRanges.size() ? paraByteRanges[lineParagraphs[li]].first : 0) : L.front().byteStart;
                 const size_t eb = L.empty() ? sb : L.back().byteEnd;
                 layoutOut->lines.push_back({sb, eb, lineParagraphs[li], gx, gx + wsum, gy, metrics[li].ascent, metrics[li].descent});
             }
-            for (size_t i = 0; i < L.size(); ++i) {
+            std::vector<size_t> visualOrder;
+            std::vector<bool> rtlFlags;
+            const uint8_t baseLvl = lineParagraphs[li] < paraBaseLevel.size() ? paraBaseLevel[lineParagraphs[li]] : 0;
+            bidiLineVisualOrder(L, baseLvl, charBidiLevel, charBidiClass, visualOrder, rtlFlags);
+            for (size_t vi = 0; vi < visualOrder.size(); ++vi) {
+                const size_t i = visualOrder[vi];
                 const float adv=advances[i];
-                if (layoutOut) layoutOut->glyphPos.push_back({gx, gy});
+                const bool rtl = rtlFlags[i];
+                if (layoutOut) {
+                    layoutOut->glyphPos.push_back({gx, gy});
+                    layoutOut->clusters.push_back({L[i].byteStart, L[i].byteEnd, emittedLine, gx, adv, rtl});
+                }
                 if(L[i].codepoint=='\t'){gx+=adv;continue;}
                 Loaded* glyphFont=loadedForGlyph(L[i]);
-                if(!glyphFont)continue;
+                if(!glyphFont){gx+=adv;continue;}
                 const TextStyle& style=styleForCharacter(styles,L[i].character,fallback);
                 const float horizontalScale=std::isfinite(style.horizontalScale)&&style.horizontalScale>0?style.horizontalScale:1.0f;
                 const float verticalScale=std::isfinite(style.verticalScale)&&style.verticalScale>0?style.verticalScale:1.0f;
                 const auto strike=strikeMetrics(*glyphFont);
-                blit(L[i].codepoint, gx, gy, &glyphFont->info, scaleForGlyph(L[i]),style.size*L[i].sizeScale,L[i].character,adv,strike.first,strike.second,horizontalScale,verticalScale,
+                const int drawCp = rtl ? bidiMirror(L[i].codepoint) : L[i].codepoint;
+                blit(drawCp, gx, gy, &glyphFont->info, scaleForGlyph(L[i]),style.size*L[i].sizeScale,L[i].character,adv,strike.first,strike.second,horizontalScale,verticalScale,
                      style.baselineShift*pointsToPixels,false,style.bold,style.italic,style.underline,style.strikethrough,
                      pathOn ? gx - t.x + adv * 0.5f : std::numeric_limits<float>::quiet_NaN());
                 gx += adv;
@@ -1702,6 +1898,55 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
     else { box[0] = t.x; box[1] = t.y; box[2] = t.x + t.size * 0.6f; box[3] = t.y + t.size; }
     if (logical[0] > logical[2]) { logical[0] = box[0]; logical[1] = box[1]; logical[2] = box[2]; logical[3] = box[3]; }
     return true;
+}
+
+// after PhotoCraft (crates/text/src/layout.rs TextLayout::hit_test_line, caret): visual bidi-aware
+// hit testing and caret placement over laid-out clusters and lines.
+size_t TextLayoutInfo::hitTestLine(float x, float y) const {
+    if (lines.empty()) return 0;
+    size_t bestLine = 0;
+    float bestDist = std::numeric_limits<float>::max();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const auto& l = lines[i];
+        float d = 0.0f;
+        if (y < l.baseline - l.ascent) d = (l.baseline - l.ascent) - y;
+        else if (y > l.baseline + l.descent) d = y - (l.baseline + l.descent);
+        if (d < bestDist) { bestDist = d; bestLine = i; }
+    }
+    float bestX = std::numeric_limits<float>::max();
+    size_t bestOff = lines[bestLine].endByte;
+    for (const auto& c : clusters) {
+        if (c.line != bestLine) continue;
+        const float mid = c.x + c.advance * 0.5f;
+        const size_t before = c.rtl ? c.endByte : c.startByte;
+        const size_t after = c.rtl ? c.startByte : c.endByte;
+        const float d = x < mid ? std::fabs(x - c.x) : std::fabs(x - c.x - c.advance);
+        const size_t off = x < mid ? before : after;
+        if (d < bestX) { bestX = d; bestOff = off; }
+    }
+    return bestOff;
+}
+void TextLayoutInfo::caret(size_t offset, float& outX, float& outTop, float& outBottom) const {
+    for (const auto& c : clusters) {
+        if (c.startByte == offset && c.line < lines.size()) {
+            const auto& l = lines[c.line];
+            outX = c.rtl ? c.x + c.advance : c.x;
+            outTop = l.baseline - l.ascent;
+            outBottom = l.baseline + l.descent;
+            return;
+        }
+    }
+    if (lines.empty()) { outX = outTop = outBottom = 0.0f; return; }
+    size_t li = lines.size() - 1;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (offset >= lines[i].startByte && offset <= lines[i].endByte) { li = i; break; }
+    }
+    const auto& l = lines[li];
+    float x = l.x1;
+    for (const auto& c : clusters) {
+        if (c.line == li && c.endByte == offset) { x = c.rtl ? c.x : c.x + c.advance; break; }
+    }
+    outX = x; outTop = l.baseline - l.ascent; outBottom = l.baseline + l.descent;
 }
 
 bool textLayout(const Text& t, TextLayoutInfo& out, float dpi) {

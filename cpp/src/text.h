@@ -28,7 +28,19 @@ struct TextStyle {
     }
 };
 struct TextRun { size_t bytes = 0; TextStyle style; };
-struct ParagraphStyle { int align = 0; float firstIndent = 0, startIndent = 0, endIndent = 0, spaceBefore = 0, spaceAfter = 0, autoLeading = 1.2f; };
+// after PhotoCraft (crates/doc/src/text.rs TextDirection, ParagraphStyle): base bidi direction per paragraph.
+enum class TextDirection : uint8_t { Auto = 0, Ltr = 1, Rtl = 2 };
+struct ParagraphStyle {
+    int align = 0;
+    float firstIndent = 0, startIndent = 0, endIndent = 0, spaceBefore = 0, spaceAfter = 0, autoLeading = 1.2f;
+    TextDirection direction = TextDirection::Auto;
+    bool operator==(const ParagraphStyle& o) const {
+        return align == o.align && firstIndent == o.firstIndent && startIndent == o.startIndent &&
+            endIndent == o.endIndent && spaceBefore == o.spaceBefore && spaceAfter == o.spaceAfter &&
+            autoLeading == o.autoLeading && direction == o.direction;
+    }
+    bool operator!=(const ParagraphStyle& o) const { return !(*this == o); }
+};
 struct ParagraphRun { size_t bytes = 0; ParagraphStyle style; };
 
 struct Text {
@@ -82,9 +94,19 @@ struct TextLineInfo {
     size_t startByte = 0, endByte = 0, paragraph = 0;
     float x0 = 0, x1 = 0, baseline = 0, ascent = 0, descent = 0;
 };
+// after PhotoCraft (crates/text/src/layout.rs ClusterInfo): one visual cluster on a laid-out line.
+struct TextClusterInfo {
+    size_t startByte = 0, endByte = 0, line = 0;
+    float x = 0, advance = 0;
+    bool rtl = false;
+};
 struct TextLayoutInfo {
     std::vector<TextLineInfo> lines;
+    std::vector<TextClusterInfo> clusters;
     std::vector<std::pair<float, float>> glyphPos;
+    // after PhotoCraft (crates/text/src/layout.rs TextLayout::hit_test_line, caret)
+    size_t hitTestLine(float x, float y) const;
+    void caret(size_t offset, float& outX, float& outTop, float& outBottom) const;
 };
 bool textLayout(const Text& t, TextLayoutInfo& out, float dpi = 72.0f);
 

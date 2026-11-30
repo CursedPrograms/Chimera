@@ -3551,7 +3551,7 @@ static ParagraphStyle typeParagraphStyleAt(const Text& text,size_t character){
     return runs.back().style;
 }
 bool typeSetParagraphStyle(Text& text,size_t start,size_t end,int property,float value){
-    if(property<0||property>6||!std::isfinite(value))return false;
+    if(property<0||property>7||!std::isfinite(value))return false;
     auto set=[&](ParagraphStyle& style){
         if(property==0)style.align=(int)std::lround(std::clamp(value,0.0f,6.0f));
         else if(property==1)style.firstIndent=std::clamp(value,-1296.0f,1296.0f);
@@ -3559,7 +3559,8 @@ bool typeSetParagraphStyle(Text& text,size_t start,size_t end,int property,float
         else if(property==3)style.endIndent=std::clamp(value,-1296.0f,1296.0f);
         else if(property==4)style.spaceBefore=std::clamp(value,0.0f,1296.0f);
         else if(property==5)style.spaceAfter=std::clamp(value,0.0f,1296.0f);
-        else style.autoLeading=std::clamp(value,.1f,10.0f);
+        else if(property==6)style.autoLeading=std::clamp(value,.1f,10.0f);
+        else style.direction=(TextDirection)std::lround(std::clamp(value,0.0f,2.0f));
     };
     const size_t count=text.characterStyles().size();
     start=std::min(start,count);end=std::min(end,count);
@@ -3583,14 +3584,9 @@ bool typeSetParagraphStyle(Text& text,size_t start,size_t end,int property,float
         const bool selected=start==end
             ? (byteStart>=range.first&&(byteStart<range.second||range.first==range.second))
             : (byteStart<range.second&&byteEnd>range.first);
-        if(selected){const ParagraphStyle before=style;set(style);changed|=before.align!=style.align||before.firstIndent!=style.firstIndent||
-            before.startIndent!=style.startIndent||before.endIndent!=style.endIndent||before.spaceBefore!=style.spaceBefore||
-            before.spaceAfter!=style.spaceAfter||before.autoLeading!=style.autoLeading;}
+        if(selected){const ParagraphStyle before=style;set(style);changed|=before!=style;}
         const size_t bytes=range.second-range.first;
-        if(!updated.empty()&&updated.back().style.align==style.align&&updated.back().style.firstIndent==style.firstIndent&&
-           updated.back().style.startIndent==style.startIndent&&updated.back().style.endIndent==style.endIndent&&
-           updated.back().style.spaceBefore==style.spaceBefore&&updated.back().style.spaceAfter==style.spaceAfter&&
-           updated.back().style.autoLeading==style.autoLeading)updated.back().bytes+=bytes;
+        if(!updated.empty()&&updated.back().style==style)updated.back().bytes+=bytes;
         else updated.push_back({bytes,style});
     }
     if(!changed)return false;
@@ -5191,6 +5187,40 @@ static bool sliderI(const char* label, int* v, int lo, int hi) {
     ImGui::PushID(label); const bool r = ImGui::SliderInt("##v", v, lo, hi); ImGui::PopID(); return r;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/options_bar.rs direction_items, direction_glyph,
+// direction_button): a pilcrow over an arrow pointing the paragraph direction; Auto points both ways.
+static bool directionButton(const char* id, TextDirection d, bool selected, const char* tip, float width = 24.0f) {
+    ImGui::PushID(id);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool clicked = ImGui::InvisibleButton("##dir", ImVec2(width, 24.0f));
+    const bool hovered = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 bg = selected ? C_PINK : (hovered ? C_DEEP : IM_COL32(0x33, 0x33, 0x33, 255));
+    dl->AddRectFilled(p, ImVec2(p.x + width, p.y + 24.0f), bg, 3.0f);
+    const ImU32 col = selected ? IM_COL32(255, 255, 255, 255) : IM_COL32(220, 220, 220, 255);
+    const float cx = p.x + width * 0.5f, cy = p.y + 12.0f;
+    const float x0 = cx - 7.0f, x1 = cx + 7.0f, top = cy - 8.0f, bot = cy + 8.0f;
+    // Pilcrow in the upper half
+    dl->AddLine(ImVec2(cx + 0.5f, top + 1.5f), ImVec2(cx + 0.5f, top + 10.0f), col, 1.3f);
+    dl->AddLine(ImVec2(cx + 3.0f, top + 1.5f), ImVec2(cx + 3.0f, top + 10.0f), col, 1.3f);
+    dl->AddLine(ImVec2(cx - 1.5f, top + 1.5f), ImVec2(cx + 3.8f, top + 1.5f), col, 1.3f);
+    dl->AddCircleFilled(ImVec2(cx - 1.0f, top + 4.0f), 2.5f, col, 12);
+    // Direction arrow below
+    const float y = bot - 2.0f;
+    dl->AddLine(ImVec2(x0, y), ImVec2(x1, y), col, 1.3f);
+    if (d != TextDirection::Rtl) {
+        dl->AddLine(ImVec2(x1, y), ImVec2(x1 - 3.0f, y - 3.0f), col, 1.3f);
+        dl->AddLine(ImVec2(x1, y), ImVec2(x1 - 3.0f, y + 3.0f), col, 1.3f);
+    }
+    if (d != TextDirection::Ltr) {
+        dl->AddLine(ImVec2(x0, y), ImVec2(x0 + 3.0f, y - 3.0f), col, 1.3f);
+        dl->AddLine(ImVec2(x0, y), ImVec2(x0 + 3.0f, y + 3.0f), col, 1.3f);
+    }
+    if (hovered && tip) ImGui::SetTooltip("%s", tip);
+    ImGui::PopID();
+    return clicked;
+}
+
 static void optionsBar() {
     ImGui::AlignTextToFramePadding();
     {   // the tool: its icon and name
@@ -5576,6 +5606,29 @@ static void optionsBar() {
                 }
             }
             if (on) ImGui::PopStyleColor();
+        }
+        // after PhotoCraft (crates/ui-egui/src/tools/type_tool/options_bar.rs): paragraph direction buttons
+        // set both the targeted text layer and the tool default for new type layers.
+        ImGui::SameLine(0, 10);
+        const TextDirection shownDir = live ? typeParagraphStyleAt(t, alignStart).direction : typeParagraphStyleAt(typeNext, 0).direction;
+        const struct { TextDirection d; const char* id; const char* tip; } dirItems[3] = {
+            {TextDirection::Auto, "odir_auto", "Automatic paragraph direction"},
+            {TextDirection::Ltr,  "odir_ltr",  "Left-to-right paragraph direction"},
+            {TextDirection::Rtl,  "odir_rtl",  "Right-to-left paragraph direction"},
+        };
+        for (int k = 0; k < 3; ++k) {
+            if (k) ImGui::SameLine(0, 2);
+            if (directionButton(dirItems[k].id, dirItems[k].d, shownDir == dirItems[k].d, dirItems[k].tip)) {
+                typeSetParagraphStyle(typeNext, 0, 0, 7, (float)(int)dirItems[k].d);
+                if (live) {
+                    Text updated = t;
+                    if (typeSetParagraphStyle(updated, alignStart, alignEnd, 7, (float)(int)dirItems[k].d)) {
+                        typeRemember("Paragraph Direction");
+                        t = std::move(updated);
+                        ch = true;
+                    }
+                }
+            }
         }
         ImGui::SameLine(0, 14);
         float shownTracking=hasCharacterSelection?characterStyles[characterStart].tracking:t.tracking;
@@ -6025,6 +6078,27 @@ static void fillPanel() {
                 typeRememberDiscrete("Paragraph Alignment");text=std::move(updated);ch=true;
             }
         }
+        // after PhotoCraft (crates/ui-egui/src/tools/type_tool/panel.rs): Paragraph panel direction
+        // buttons edit the selected text layer's paragraphs without changing the new-type default.
+        {
+            const struct { TextDirection d; const char* id; const char* tip; } dirItems[3] = {
+                {TextDirection::Auto, "pdir_auto", "Automatic paragraph direction"},
+                {TextDirection::Ltr,  "pdir_ltr",  "Left-to-right paragraph direction"},
+                {TextDirection::Rtl,  "pdir_rtl",  "Right-to-left paragraph direction"},
+            };
+            const float cw = std::max(28.0f, (ImGui::GetContentRegionAvail().x - 4.0f) / 3.0f);
+            for (int k = 0; k < 3; ++k) {
+                if (k) ImGui::SameLine(0, 2);
+                if (directionButton(dirItems[k].id, dirItems[k].d, paragraph.direction == dirItems[k].d, dirItems[k].tip, cw)) {
+                    Text updated = text;
+                    if (typeSetParagraphStyle(updated, paragraphStart, paragraphEnd, 7, (float)(int)dirItems[k].d)) {
+                        typeRememberDiscrete("Paragraph Direction");
+                        text = std::move(updated);
+                        ch = true;
+                    }
+                }
+            }
+        }
         auto paragraphSlider=[&](const char* label,int property,float value,float lo,float hi,const char* format){
             if(sliderF(label,&value,lo,hi,format)){
                 Text updated=text;if(typeSetParagraphStyle(updated,paragraphStart,paragraphEnd,property,value)){
@@ -6090,6 +6164,21 @@ static void typeDefaultsPanel() {
     if(ImGui::Combo("Alignment",&align,alignments,3)){
         Text updated=text;
         if(typeSetParagraphStyle(updated,0,0,0,(float)align)){updated.align=align;text=std::move(updated);}
+    }
+    {
+        const struct { TextDirection d; const char* id; const char* tip; } dirItems[3] = {
+            {TextDirection::Auto, "ddir_auto", "Automatic paragraph direction"},
+            {TextDirection::Ltr,  "ddir_ltr",  "Left-to-right paragraph direction"},
+            {TextDirection::Rtl,  "ddir_rtl",  "Right-to-left paragraph direction"},
+        };
+        const float cw = std::max(28.0f, (ImGui::GetContentRegionAvail().x - 4.0f) / 3.0f);
+        for (int k = 0; k < 3; ++k) {
+            if (k) ImGui::SameLine(0, 2);
+            if (directionButton(dirItems[k].id, dirItems[k].d, paragraph.direction == dirItems[k].d, dirItems[k].tip, cw)) {
+                Text updated = text;
+                if (typeSetParagraphStyle(updated, 0, 0, 7, (float)(int)dirItems[k].d)) text = std::move(updated);
+            }
+        }
     }
     auto paragraphSlider=[&](const char* label,int property,float value,float lo,float hi,const char* format){
         if(sliderF(label,&value,lo,hi,format)){
@@ -7778,6 +7867,16 @@ void script(const std::string& what) {
         Doc back;
         if (!saveProject(doc, tmp, err) || !openDoc(tmp, back, err)) { fprintf(stderr, "clipfill: %s\n", err.c_str()); return; }
         fprintf(stderr, "clipfill: %d layers back, top clip=%d fill=%d style=%d\n", (int)back.layers.size(), back.layers.back().clip ? 1 : 0, back.layers.back().fill.kind, back.layers.back().fill.style);
+        changed();
+    }
+    if (what == "direction") {
+        Toolbar::select(Toolbar::TYPE_H); syncTool();
+        Text t; t.x = 60; t.y = 80; t.size = 42; t.str = "abc \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D def\n\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D abc";
+        typeSetParagraphStyle(t, 13, 13, 7, (float)(int)TextDirection::Rtl);
+        Fill f; f.kind = FILL_SOLID; f.colour[0] = 1; f.colour[1] = 1; f.colour[2] = 0.85f;
+        addTextLayer(doc, t, f);
+        TextLayoutInfo info; textLayout(doc.cur().text, info, doc.dpi);
+        fprintf(stderr, "direction: %zu lines, %zu clusters\n", info.lines.size(), info.clusters.size());
         changed();
     }
     if (what == "ops") {
