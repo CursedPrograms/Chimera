@@ -5417,9 +5417,411 @@ static bool openTypeButtonRow(const char* idPrefix, const TextStyle& style, floa
     return clickedAny;
 }
 
+static bool directionButton(const char* id, TextDirection d, bool selected, const char* tip, float width = 24.0f);
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/options_bar.rs align_glyph): four text
+// bars whose widths/offsets show Left, Center, Right and the four Justify modes.
+static bool alignButton(const char* id, int align, bool selected, bool enabled, const char* tip, float width) {
+    ImGui::PushID(id);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool clicked = ImGui::InvisibleButton("##al", ImVec2(width, 24.0f)) && enabled;
+    const bool hovered = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 bg = !enabled ? IM_COL32(0x28, 0x28, 0x28, 255)
+                              : (selected ? C_PINK : (hovered ? C_DEEP : IM_COL32(0x33, 0x33, 0x33, 255)));
+    dl->AddRectFilled(p, ImVec2(p.x + width, p.y + 24.0f), bg, 3.0f);
+    const ImU32 col = !enabled ? IM_COL32(105, 105, 105, 255)
+                               : (selected ? IM_COL32(255, 255, 255, 255) : IM_COL32(220, 220, 220, 255));
+    const float gw = 12.0f, gh = 10.0f;
+    const float xLeft = p.x + (width - gw) * 0.5f, yTop = p.y + (24.0f - gh) * 0.5f;
+    const float widths[4] = {1.0f, 0.62f, 1.0f, 0.62f};
+    for (int i = 0; i < 4; ++i) {
+        const float y = yTop + (float)i * gh / 3.0f;
+        float len = gw * widths[i], x0 = xLeft;
+        if (align == 1) { x0 = xLeft + (gw - len) * 0.5f; }
+        else if (align == 2) { x0 = xLeft + gw - len; }
+        else if (align == 6) { len = gw; x0 = xLeft; }
+        else if (align >= 3) {
+            if (i < 3) { len = gw; x0 = xLeft; }
+            else if (align == 3) { len = gw * 0.55f; x0 = xLeft; }
+            else if (align == 4) { len = gw * 0.55f; x0 = xLeft + (gw - len) * 0.5f; }
+            else { len = gw * 0.55f; x0 = xLeft + gw - len; }
+        }
+        dl->AddLine(ImVec2(x0, y), ImVec2(x0 + len, y), col, 1.5f);
+    }
+    if (hovered && tip) ImGui::SetTooltip("%s", tip);
+    ImGui::PopID();
+    return clicked;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/panel.rs type_sections): Photoshop's 6
+// Character faux-style toggle cells in one row: Faux Bold, Faux Italic, All Caps, Small Caps, Underline, Strikethrough.
+static bool fauxStyleButtonRow(const char* idPrefix, const bool on[6], float availWidth, int& outStyleIndex) {
+    static const int kToggleMap[6] = {0, 1, 4, 5, 2, 3};
+    static const char* kTips[6] = {"Faux Bold", "Faux Italic", "All Caps", "Small Caps", "Underline", "Strikethrough"};
+    ImGui::PushID(idPrefix);
+    const float cw = std::max(22.0f, std::floor((availWidth - 5.0f * 2.0f) / 6.0f));
+    bool clickedAny = false;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    for (int i = 0; i < 6; ++i) {
+        if (i) ImGui::SameLine(0, 2);
+        ImGui::PushID(i);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const bool clicked = ImGui::InvisibleButton("##fs", ImVec2(cw, 24.0f));
+        const bool hovered = ImGui::IsItemHovered();
+        const ImU32 bg = on[i] ? C_PINK : (hovered ? C_DEEP : IM_COL32(0x33, 0x33, 0x33, 255));
+        dl->AddRectFilled(p, ImVec2(p.x + cw, p.y + 24.0f), bg, 3.0f);
+        const ImU32 col = on[i] ? IM_COL32(255, 255, 255, 255) : IM_COL32(220, 220, 220, 255);
+        const float cx = p.x + cw * 0.5f, cy = p.y + 12.0f;
+        if (i == 0) {
+            const ImVec2 ts = ImGui::CalcTextSize("T");
+            const ImVec2 pos(cx - ts.x * 0.5f, cy - ts.y * 0.5f);
+            dl->AddText(pos, col, "T");
+            dl->AddText(ImVec2(pos.x + 1.0f, pos.y), col, "T");
+        } else if (i == 1) {
+            const float top = cy - 5.0f, bot = cy + 5.0f, slant = (bot - top) * 0.25f;
+            dl->AddLine(ImVec2(cx - 4.0f + slant * 0.5f, top), ImVec2(cx + 4.0f + slant * 0.5f, top), col, 1.4f);
+            dl->AddLine(ImVec2(cx + slant * 0.5f, top), ImVec2(cx - slant * 0.5f, bot), col, 1.4f);
+        } else if (i == 2) {
+            const ImVec2 ts = ImGui::CalcTextSize("TT");
+            dl->AddText(ImVec2(cx - ts.x * 0.5f, cy - ts.y * 0.5f), col, "TT");
+        } else if (i == 3) {
+            const ImVec2 ts = ImGui::CalcTextSize("T");
+            const ImVec2 pos(cx - ts.x * 0.9f, cy - ts.y * 0.5f);
+            dl->AddText(pos, col, "T");
+            const float sx = pos.x + ts.x + 1.0f, st = cy - 2.0f, sb = cy + 5.0f;
+            dl->AddLine(ImVec2(sx, st), ImVec2(sx + 6.0f, st), col, 1.3f);
+            dl->AddLine(ImVec2(sx + 3.0f, st), ImVec2(sx + 3.0f, sb), col, 1.3f);
+        } else if (i == 4) {
+            const ImVec2 ts = ImGui::CalcTextSize("T");
+            const ImVec2 pos(cx - ts.x * 0.5f, cy - ts.y * 0.5f - 1.0f);
+            dl->AddText(pos, col, "T");
+            dl->AddLine(ImVec2(pos.x - 1.0f, pos.y + ts.y - 1.0f), ImVec2(pos.x + ts.x + 1.0f, pos.y + ts.y - 1.0f), col, 1.2f);
+        } else {
+            const ImVec2 ts = ImGui::CalcTextSize("T");
+            const ImVec2 pos(cx - ts.x * 0.5f, cy - ts.y * 0.5f);
+            dl->AddText(pos, col, "T");
+            dl->AddLine(ImVec2(pos.x - 2.0f, cy), ImVec2(pos.x + ts.x + 2.0f, cy), col, 1.2f);
+        }
+        if (hovered) ImGui::SetTooltip("%s", kTips[i]);
+        if (clicked) { outStyleIndex = kToggleMap[i]; clickedAny = true; }
+        ImGui::PopID();
+    }
+    ImGui::PopID();
+    return clickedAny;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/panel.rs metric_field, preset_items):
+// compact chevron popup offering Photoshop's Size, Leading (with Auto), and Tracking presets.
+static bool metricPresetChevron(const char* id, const std::vector<std::vector<float>>& groups,
+                                float current, const char* unit, bool hasAuto, bool isAuto,
+                                float& outVal, bool& outAuto) {
+    ImGui::PushID(id);
+    const bool open = ImGui::Button("v", ImVec2(20.0f, 0.0f));
+    if (open) ImGui::OpenPopup("##presets");
+    bool chosen = false;
+    outAuto = false;
+    if (ImGui::BeginPopup("##presets")) {
+        if (hasAuto) {
+            if (ImGui::Selectable("Auto", isAuto)) { outAuto = true; chosen = true; }
+            ImGui::Separator();
+        }
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            if (gi > 0) ImGui::Separator();
+            for (float v : groups[gi]) {
+                const bool isNear = !isAuto && std::fabs(v - current) <= 1e-3f * std::max(1.0f, std::fabs(current));
+                const std::string lbl = typePresetLabel(v, unit);
+                if (ImGui::Selectable(lbl.c_str(), isNear)) { outVal = v; chosen = true; }
+            }
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+    return chosen;
+}
+
+static const char* textAntiAliasName(TextAntiAlias aa) {
+    static const char* kNames[5] = {"None", "Sharp", "Crisp", "Strong", "Smooth"};
+    return kNames[std::clamp((int)aa, 0, 4)];
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/panel.rs type_sections, type_options):
+// complete Character, Paragraph and Type Options sections shared by Properties and Type Defaults.
+static void drawTypeSections(Text& text, bool live, bool& ch) {
+    const auto styles = text.characterStyles();
+    const auto runs = text.normalizedRuns();
+    size_t start = 0, end = live ? styles.size() : 0;
+    if (live && typeLayer == doc.active && typeStyleSelectionValid && typeStyleSelectionLayer == typeLayer) {
+        start = std::min(typeStyleSelectionStart, styles.size());
+        end = std::min(typeStyleSelectionEnd, styles.size());
+    }
+    const size_t metricAt = start < end ? start : (start ? start - 1 : 0);
+    auto commit = [&](const char* what) { if (live) typeRememberDiscrete(what); ch = true; };
+    const char* idPfx = live ? "p" : "d";
+    const float full = ImGui::GetContentRegionAvail().x;
+    auto sliderRow = [&](const char* label, const char* id, float* v, float lo, float hi, const char* fmt, ImGuiSliderFlags flags = 0) {
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label); ImGui::SameLine(0, 5);
+        ImGui::PushID(id);
+        ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - 24.0f));
+        const bool r = ImGui::SliderFloat("##v", v, lo, hi, fmt, flags);
+        ImGui::PopID();
+        return r;
+    };
+
+    if (!styles.empty() || !runs.empty()) {
+        ImGui::SeparatorText("Character");
+        const TextStyle& shownStyle = styles.empty() ? runs.front().style : styles[std::min(metricAt, styles.size() - 1)];
+        const std::string shownFontPath = shownStyle.font.empty() ? text.font : shownStyle.font;
+        std::string pickedFont;
+        if (fontFamilyAndStylePicker(live ? "pchar_font" : "dchar_font", shownFontPath, pickedFont, 0.0f, 0.0f, false)) {
+            Text updated = text;
+            if (typeSetCharacterFont(updated, start, end, pickedFont)) { text = std::move(updated); commit("Font"); }
+        }
+        const float rawScale = std::sqrt(std::abs(text.scaleX * text.scaleY));
+        const float sizeScale = std::isfinite(rawScale) && rawScale > 1e-3f ? rawScale : 1.0f;
+        const float metricDpi = std::max(1.0f, doc.dpi);
+        const float pxToPt = 72.0f / metricDpi;
+        // Size (with Photoshop's 17-item preset chevron)
+        float shownSizePt = shownStyle.size * sizeScale * pxToPt;
+        if (sliderRow("Size", live ? "pcsize" : "dcsize", &shownSizePt, 0.1f, 1296.0f, "%.1f pt", ImGuiSliderFlags_Logarithmic)) {
+            Text updated = text;
+            if (typeSetCharacterSize(updated, start, end, shownSizePt / (sizeScale * pxToPt))) { text = std::move(updated); commit("Font Size"); }
+        }
+        ImGui::SameLine(0, 4);
+        {
+            float presetPt = 0; bool isAuto = false;
+            const std::vector<std::vector<float>> szGroups = {typeSizePresets()};
+            if (metricPresetChevron(live ? "psz" : "dsz", szGroups, shownSizePt, "pt", false, false, presetPt, isAuto)) {
+                Text updated = text;
+                if (typeSetCharacterSize(updated, start, end, presetPt / (sizeScale * pxToPt))) { text = std::move(updated); commit("Font Size"); }
+            }
+        }
+        // Leading (with Auto + 17-item preset chevron)
+        const ParagraphStyle paraAt = typeParagraphStyleAt(text, live ? start : 0);
+        const float metricSize = std::max(1.0f, shownStyle.size);
+        const float metricVScale = std::max(0.01f, shownStyle.verticalScale);
+        const float metricLayerScale = std::max(0.01f, text.scaleY);
+        float leadingPt = shownStyle.leading * metricSize * metricVScale * metricLayerScale * pxToPt;
+        const bool leadingIsAuto = std::fabs(shownStyle.leading - paraAt.autoLeading) < 1e-3f;
+        if (sliderRow("Leading", live ? "pclead" : "dclead", &leadingPt, 0.1f, 5000.0f, leadingIsAuto ? "(%.1f pt)" : "%.1f pt")) {
+            Text updated = text;
+            if (typeSetCharacterMetricValue(updated, start, end, 0, leadingPt, doc.dpi, text.scaleY)) { text = std::move(updated); commit("Leading"); }
+        }
+        ImGui::SameLine(0, 4);
+        {
+            float presetPt = 0; bool wantAuto = false;
+            const std::vector<std::vector<float>> ldGroups = {typeSizePresets()};
+            if (metricPresetChevron(live ? "pld" : "dld", ldGroups, leadingPt, "pt", true, leadingIsAuto, presetPt, wantAuto)) {
+                Text updated = text;
+                const float targetPt = wantAuto ? (paraAt.autoLeading * metricSize * metricVScale * metricLayerScale * pxToPt) : presetPt;
+                if (typeSetCharacterMetricValue(updated, start, end, 0, targetPt, doc.dpi, text.scaleY)) { text = std::move(updated); commit("Leading"); }
+            }
+        }
+        // Kerning (Metrics / 0 / manual)
+        {
+            float kernVal = shownStyle.kerningOff ? shownStyle.kern : 0.0f;
+            if (sliderRow("Kerning", live ? "pckern" : "dckern", &kernVal, -1000.0f, 10000.0f, shownStyle.kerningOff ? "%.0f" : "Metrics")) {
+                Text updated = text;
+                if (textSetKerning(updated, start, end, true, kernVal)) { text = std::move(updated); commit("Kerning"); }
+            }
+            ImGui::SameLine(0, 4);
+            ImGui::PushID(live ? "pkr" : "dkr");
+            if (ImGui::Button("v", ImVec2(20.0f, 0.0f))) ImGui::OpenPopup("##kmenu");
+            if (ImGui::BeginPopup("##kmenu")) {
+                if (ImGui::Selectable("Metrics", !shownStyle.kerningOff)) {
+                    Text updated = text;
+                    if (textSetKerning(updated, start, end, false, 0.0f)) { text = std::move(updated); commit("Kerning"); }
+                }
+                if (ImGui::Selectable("0", shownStyle.kerningOff && std::fabs(shownStyle.kern) < 0.5f)) {
+                    Text updated = text;
+                    if (textSetKerning(updated, start, end, true, 0.0f)) { text = std::move(updated); commit("Kerning"); }
+                }
+                ImGui::Separator();
+                for (float kv : {-100.0f, -50.0f, -25.0f, -10.0f, 10.0f, 25.0f, 50.0f, 100.0f}) {
+                    const std::string lbl = typePresetLabel(kv, "");
+                    if (ImGui::Selectable(lbl.c_str(), shownStyle.kerningOff && std::fabs(shownStyle.kern - kv) < 0.5f)) {
+                        Text updated = text;
+                        if (textSetKerning(updated, start, end, true, kv)) { text = std::move(updated); commit("Kerning"); }
+                    }
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+        }
+        // Tracking (with Photoshop's 3-group preset chevron)
+        float tracking = shownStyle.tracking;
+        if (sliderRow("Tracking", live ? "pctrk" : "dctrk", &tracking, -1000.0f, 10000.0f, "%.0f")) {
+            Text updated = text;
+            if (typeSetCharacterTracking(updated, start, end, tracking)) { text = std::move(updated); commit("Tracking"); }
+        }
+        ImGui::SameLine(0, 4);
+        {
+            float presetTrk = 0; bool isAuto = false;
+            if (metricPresetChevron(live ? "ptrk" : "dtrk", typeTrackingPresets(), tracking, "", false, false, presetTrk, isAuto)) {
+                Text updated = text;
+                if (typeSetCharacterTracking(updated, start, end, presetTrk)) { text = std::move(updated); commit("Tracking"); }
+            }
+        }
+        // Vertical Scale, Horizontal Scale, Baseline Shift
+        ImGui::PushItemWidth(-1);
+        float vscale = shownStyle.verticalScale * 100.0f;
+        if (sliderF("Vertical Scale", &vscale, 1.0f, 1000.0f, "%.0f%%")) {
+            Text updated = text;
+            if (typeSetCharacterMetricValue(updated, start, end, 3, vscale, doc.dpi, text.scaleY)) { text = std::move(updated); commit("Vertical Scale"); }
+        }
+        float hscale = shownStyle.horizontalScale * 100.0f;
+        if (sliderF("Horizontal Scale", &hscale, 1.0f, 1000.0f, "%.0f%%")) {
+            Text updated = text;
+            if (typeSetCharacterMetricValue(updated, start, end, 2, hscale, doc.dpi, text.scaleY)) { text = std::move(updated); commit("Horizontal Scale"); }
+        }
+        float baseline = shownStyle.baselineShift;
+        if (sliderF("Baseline Shift", &baseline, -1296.0f, 1296.0f, "%.1f pt")) {
+            Text updated = text;
+            if (typeSetCharacterMetricValue(updated, start, end, 1, baseline, doc.dpi, text.scaleY)) { text = std::move(updated); commit("Baseline Shift"); }
+        }
+        ImGui::PopItemWidth();
+        // Faux Style row (6 toggle cells in Photoshop's order)
+        auto styleShown = [&](int idx) -> bool {
+            auto pred = [&](const TextStyle& s) {
+                if (idx == 0) return s.bold;
+                if (idx == 1) return s.italic;
+                if (idx == 2) return s.caps == TextCaps::All;
+                if (idx == 3) return s.caps == TextCaps::Small;
+                if (idx == 4) return s.underline;
+                return s.strikethrough;
+            };
+            if (styles.empty()) return !runs.empty() && pred(runs.front().style);
+            if (start < end) { for (size_t i = start; i < end; ++i) if (!pred(styles[i])) return false; return true; }
+            return pred(styles[std::min(start ? start - 1 : 0, styles.size() - 1)]);
+        };
+        const bool fsOn[6] = {styleShown(0), styleShown(1), styleShown(2), styleShown(3), styleShown(4), styleShown(5)};
+        int toggledStyle = -1;
+        if (fauxStyleButtonRow(live ? "pchar_fs" : "dchar_fs", fsOn, full, toggledStyle)) {
+            static const char* kStyleAction[6] = {"Faux Bold", "Faux Italic", "Underline", "Strikethrough", "All Caps", "Small Caps"};
+            Text updated = text;
+            if (typeToggleCharacterStyle(updated, start, end, toggledStyle)) { text = std::move(updated); commit(kStyleAction[toggledStyle]); }
+        }
+        // OpenType row (8 toggle cells in Photoshop's order)
+        {
+            const char *otTag = nullptr, *otTip = nullptr; bool otOn = false;
+            if (openTypeButtonRow(live ? "pchar_ot" : "dchar_ot", shownStyle, full, otTag, otTip, otOn)) {
+                Text updated = text;
+                if (textSetOpenTypeFeature(updated, start, end, otTag, otOn)) { text = std::move(updated); commit(otTip); }
+            }
+        }
+    }
+
+    ImGui::SeparatorText("Paragraph");
+    size_t paragraphStart = 0, paragraphEnd = 0;
+    if (live && typeLayer == doc.active && typeStyleSelectionValid && typeStyleSelectionLayer == typeLayer) {
+        paragraphStart = std::min(typeStyleSelectionStart, styles.size());
+        paragraphEnd = std::min(typeStyleSelectionEnd, styles.size());
+    }
+    const ParagraphStyle paragraph = typeParagraphStyleAt(text, paragraphStart);
+    const bool isPoint = live && text.boxWidth <= 0 && !text.areaText;
+    // 7 Alignment toggle cells with align_glyph; justify cells disabled on point text (#7713)
+    {
+        static const char* kAlignTips[7] = {
+            "Left align text", "Center text", "Right align text",
+            "Justify last left", "Justify last centered", "Justify last right", "Justify all"
+        };
+        const float cw = std::max(20.0f, std::floor((full - 6.0f * 2.0f) / 7.0f));
+        for (int a = 0; a < 7; ++a) {
+            if (a) ImGui::SameLine(0, 2);
+            const bool en = !(isPoint && a >= 3) && (live || a < 3);
+            char id[24]; snprintf(id, sizeof id, "%sal_%d", idPfx, a);
+            if (alignButton(id, a, paragraph.align == a, en, kAlignTips[a], cw)) {
+                Text updated = text;
+                if (typeSetParagraphStyle(updated, paragraphStart, paragraphEnd, 0, (float)a)) {
+                    if (!live) updated.align = std::min(a, 2);
+                    text = std::move(updated); commit("Paragraph Alignment");
+                }
+            }
+        }
+    }
+    // 3 Direction toggle cells (Auto / LTR / RTL)
+    {
+        const struct { TextDirection d; const char* id; const char* tip; } dirItems[3] = {
+            {TextDirection::Auto, live ? "pdir_auto" : "ddir_auto", "Automatic paragraph direction"},
+            {TextDirection::Ltr,  live ? "pdir_ltr"  : "ddir_ltr",  "Left-to-right paragraph direction"},
+            {TextDirection::Rtl,  live ? "pdir_rtl"  : "ddir_rtl",  "Right-to-left paragraph direction"},
+        };
+        const float cw = std::max(28.0f, std::floor((full - 4.0f) / 3.0f));
+        for (int k = 0; k < 3; ++k) {
+            if (k) ImGui::SameLine(0, 2);
+            if (directionButton(dirItems[k].id, dirItems[k].d, paragraph.direction == dirItems[k].d, dirItems[k].tip, cw)) {
+                Text updated = text;
+                if (typeSetParagraphStyle(updated, paragraphStart, paragraphEnd, 7, (float)(int)dirItems[k].d)) {
+                    text = std::move(updated); commit("Paragraph Direction");
+                }
+            }
+        }
+    }
+    ImGui::PushItemWidth(-1);
+    auto paragraphSlider = [&](const char* label, int property, float value, float lo, float hi, const char* format) {
+        if (sliderF(label, &value, lo, hi, format)) {
+            Text updated = text;
+            if (typeSetParagraphStyle(updated, paragraphStart, paragraphEnd, property, value)) {
+                text = std::move(updated); commit(label);
+            }
+        }
+    };
+    paragraphSlider("Start indent", 2, paragraph.startIndent, -1296, 1296, "%.1f pt");
+    paragraphSlider("End indent", 3, paragraph.endIndent, -1296, 1296, "%.1f pt");
+    paragraphSlider("First line indent", 1, paragraph.firstIndent, -1296, 1296, "%.1f pt");
+    paragraphSlider("Space before", 4, paragraph.spaceBefore, 0, 1296, "%.1f pt");
+    paragraphSlider("Space after", 5, paragraph.spaceAfter, 0, 1296, "%.1f pt");
+    paragraphSlider("Auto leading", 6, paragraph.autoLeading, 0.1f, 10, "%.2f");
+    ImGui::PopItemWidth();
+
+    // after PhotoCraft (crates/ui-egui/src/tools/type_tool/panel.rs type_options):
+    // Type Options section: Anti-Aliasing method and Horizontal/Vertical orientation toggles.
+    if (live) {
+        ImGui::SeparatorText("Type Options");
+        const float orientW = 2.0f * 28.0f + 2.0f;
+        const float ddW = std::max(60.0f, full - orientW - 8.0f);
+        ImGui::SetNextItemWidth(ddW);
+        if (ImGui::BeginCombo("##taa", textAntiAliasName(text.antiAlias))) {
+            for (int k = 0; k < 5; ++k) {
+                const auto aa = (TextAntiAlias)k;
+                if (ImGui::Selectable(textAntiAliasName(aa), text.antiAlias == aa)) {
+                    text.antiAlias = aa;
+                    commit("Anti-Aliasing");
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Anti-aliasing method");
+        ImGui::SameLine(0, 6);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        for (int o = 0; o < 2; ++o) {
+            if (o) ImGui::SameLine(0, 2);
+            const bool on = (o == 1) == text.vertical;
+            ImGui::PushID(o ? "tor_v" : "tor_h");
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const bool clicked = ImGui::InvisibleButton("##or", ImVec2(28.0f, 24.0f));
+            const bool hovered = ImGui::IsItemHovered();
+            const ImU32 bg = on ? C_PINK : (hovered ? C_DEEP : IM_COL32(0x33, 0x33, 0x33, 255));
+            dl->AddRectFilled(p, ImVec2(p.x + 28.0f, p.y + 24.0f), bg, 3.0f);
+            const ImU32 col = on ? IM_COL32(255, 255, 255, 255) : IM_COL32(220, 220, 220, 255);
+            const float gx0 = p.x + 8.0f, gy0 = p.y + 6.0f, gx1 = p.x + 20.0f, gy1 = p.y + 18.0f;
+            if (o == 0) {
+                dl->AddLine(ImVec2(gx0, gy0), ImVec2(gx1, gy0), col, 1.5f);
+                dl->AddLine(ImVec2((gx0 + gx1) * 0.5f, gy0), ImVec2((gx0 + gx1) * 0.5f, gy1), col, 1.5f);
+            } else {
+                dl->AddLine(ImVec2(gx0, gy0), ImVec2(gx0, gy1), col, 1.5f);
+                dl->AddLine(ImVec2(gx0, (gy0 + gy1) * 0.5f), ImVec2(gx1, (gy0 + gy1) * 0.5f), col, 1.5f);
+            }
+            if (hovered) ImGui::SetTooltip("%s", o == 0 ? "Horizontal type" : "Vertical type");
+            if (clicked && !on) { text.vertical = (o == 1); commit("Type Orientation"); }
+            ImGui::PopID();
+        }
+    }
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/options_bar.rs direction_items, direction_glyph,
 // direction_button): a pilcrow over an arrow pointing the paragraph direction; Auto points both ways.
-static bool directionButton(const char* id, TextDirection d, bool selected, const char* tip, float width = 24.0f) {
+static bool directionButton(const char* id, TextDirection d, bool selected, const char* tip, float width) {
     ImGui::PushID(id);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const bool clicked = ImGui::InvisibleButton("##dir", ImVec2(width, 24.0f));
@@ -6222,213 +6624,18 @@ static void fillPanel() {
         if (adjSlider("##gsc", &sc, 10, 1000, "Scale %.0f%%")) { f.scale = sc / 100; ch = true; }
         ch |= adjCheck("Reverse", &f.reverse);
     }
-    if(l.isText()&&showTypePanels){
-        Text& text=l.text;const auto styles=text.characterStyles();size_t start=0,end=styles.size();
-        if(typeLayer==doc.active&&typeStyleSelectionValid&&typeStyleSelectionLayer==typeLayer){start=std::min(typeStyleSelectionStart,styles.size());end=std::min(typeStyleSelectionEnd,styles.size());}
-        const size_t metricAt=start<end?start:(start?start-1:0);const auto runs=text.normalizedRuns();
-        if(!styles.empty()||!runs.empty()){
-            ImGui::SeparatorText("Character");
-            const TextStyle& shownStyle=styles.empty()?runs.front().style:styles[std::min(metricAt,styles.size()-1)];
-            const std::string shownFontPath = shownStyle.font.empty() ? text.font : shownStyle.font;
-            std::string pickedFont;
-            if (fontFamilyAndStylePicker("pchar_font", shownFontPath, pickedFont, 0.0f, 0.0f, false)) {
-                Text updated = text;
-                if (typeSetCharacterFont(updated, start, end, pickedFont)) { typeRememberDiscrete("Font"); text = std::move(updated); ch = true; }
-            }
-            const float metricSize=std::max(1.0f,shownStyle.size);
-            const float metricVScale=std::max(.01f,shownStyle.verticalScale);
-            const float metricLayerScale=std::max(.01f,text.scaleY);
-            const float metricDpi=std::max(1.0f,doc.dpi);
-            float leading=shownStyle.leading*metricSize*metricVScale*metricLayerScale*72.0f/metricDpi;
-            if(adjSlider("Leading",&leading,.1f,5000,"%.1f pt")){Text updated=text;if(typeSetCharacterMetricValue(updated,start,end,0,leading,doc.dpi,text.scaleY)){typeRememberDiscrete("Leading");text=std::move(updated);ch=true;}}
-            float baseline=shownStyle.baselineShift;
-            if(adjSlider("Baseline Shift",&baseline,-1296,1296,"%.1f pt")){Text updated=text;if(typeSetCharacterMetricValue(updated,start,end,1,baseline,doc.dpi,text.scaleY)){typeRememberDiscrete("Baseline Shift");text=std::move(updated);ch=true;}}
-            float hscale=shownStyle.horizontalScale*100;
-            if(adjSlider("Horizontal Scale",&hscale,1,1000,"%.0f%%")){Text updated=text;if(typeSetCharacterMetricValue(updated,start,end,2,hscale,doc.dpi,text.scaleY)){typeRememberDiscrete("Horizontal Scale");text=std::move(updated);ch=true;}}
-            float vscale=shownStyle.verticalScale*100;
-            if(adjSlider("Vertical Scale",&vscale,1,1000,"%.0f%%")){Text updated=text;if(typeSetCharacterMetricValue(updated,start,end,3,vscale,doc.dpi,text.scaleY)){typeRememberDiscrete("Vertical Scale");text=std::move(updated);ch=true;}}
-        }
-        auto styleValue=[&](const TextStyle& style,int index){
-            if(index==0)return style.bold;
-            if(index==1)return style.italic;
-            if(index==2)return style.underline;
-            return style.strikethrough;
-        };
-        auto styleShown=[&](int index){
-            if(styles.empty())return !runs.empty()&&styleValue(runs.front().style,index);
-            if(start<end){for(size_t i=start;i<end;++i)if(!styleValue(styles[i],index))return false;return true;}
-            return styleValue(styles[std::min(start?start-1:0,styles.size()-1)],index);
-        };
-        const char* styleNames[]={"Faux Bold","Faux Italic","Underline","Strikethrough"};
-        for(int index=0;index<4;++index){
-            bool enabled=styleShown(index);
-            if(ImGui::Checkbox(styleNames[index],&enabled)){
-                Text updated=text;
-                if(typeToggleCharacterStyle(updated,start,end,index)){
-                    typeRememberDiscrete(styleNames[index]);text=std::move(updated);ch=true;
-                }
-            }
-        }
-        auto shown=[&](TextCaps caps){
-            if(styles.empty()){const auto runs=text.normalizedRuns();return !runs.empty()&&runs.front().style.caps==caps;}
-            if(start<end){for(size_t i=start;i<end;++i)if(styles[i].caps!=caps)return false;return true;}
-            const size_t at=start?start-1:0;return styles[std::min(at,styles.size()-1)].caps==caps;
-        };
-        bool allCaps=shown(TextCaps::All);if(ImGui::Checkbox("All Caps",&allCaps)){Text updated=text;if(typeToggleCharacterStyle(updated,start,end,4)){typeRememberDiscrete("All Caps");text=std::move(updated);ch=true;}}
-        bool smallCaps=shown(TextCaps::Small);if(ImGui::Checkbox("Small Caps",&smallCaps)){Text updated=text;if(typeToggleCharacterStyle(updated,start,end,5)){typeRememberDiscrete("Small Caps");text=std::move(updated);ch=true;}}
-        {
-            const TextStyle& otStyle = styles.empty() ? runs.front().style : styles[std::min(metricAt, styles.size() - 1)];
-            const char *otTag = nullptr, *otTip = nullptr; bool otOn = false;
-            if (openTypeButtonRow("pchar_ot", otStyle, ImGui::GetContentRegionAvail().x, otTag, otTip, otOn)) {
-                Text updated = text;
-                if (textSetOpenTypeFeature(updated, start, end, otTag, otOn)) {
-                    typeRememberDiscrete(otTip); text = std::move(updated); ch = true;
-                }
-            }
-        }
-        ImGui::SeparatorText("Paragraph");
-        size_t paragraphStart=0,paragraphEnd=0;
-        if(typeLayer==doc.active&&typeStyleSelectionValid&&typeStyleSelectionLayer==typeLayer){
-            paragraphStart=std::min(typeStyleSelectionStart,styles.size());
-            paragraphEnd=std::min(typeStyleSelectionEnd,styles.size());
-        }
-        const ParagraphStyle paragraph=typeParagraphStyleAt(text,paragraphStart);
-        const char* alignments[]={"Left","Center","Right","Justify Last Left","Justify Last Center","Justify Last Right","Justify All"};
-        const int alignmentCount=(text.boxWidth>0||text.areaText)?IM_ARRAYSIZE(alignments):3;
-        int alignment=std::clamp(paragraph.align,0,alignmentCount-1);
-        if(ImGui::Combo("Alignment",&alignment,alignments,alignmentCount)){
-            Text updated=text;if(typeSetParagraphStyle(updated,paragraphStart,paragraphEnd,0,(float)alignment)){
-                typeRememberDiscrete("Paragraph Alignment");text=std::move(updated);ch=true;
-            }
-        }
-        // after PhotoCraft (crates/ui-egui/src/tools/type_tool/panel.rs): Paragraph panel direction
-        // buttons edit the selected text layer's paragraphs without changing the new-type default.
-        {
-            const struct { TextDirection d; const char* id; const char* tip; } dirItems[3] = {
-                {TextDirection::Auto, "pdir_auto", "Automatic paragraph direction"},
-                {TextDirection::Ltr,  "pdir_ltr",  "Left-to-right paragraph direction"},
-                {TextDirection::Rtl,  "pdir_rtl",  "Right-to-left paragraph direction"},
-            };
-            const float cw = std::max(28.0f, (ImGui::GetContentRegionAvail().x - 4.0f) / 3.0f);
-            for (int k = 0; k < 3; ++k) {
-                if (k) ImGui::SameLine(0, 2);
-                if (directionButton(dirItems[k].id, dirItems[k].d, paragraph.direction == dirItems[k].d, dirItems[k].tip, cw)) {
-                    Text updated = text;
-                    if (typeSetParagraphStyle(updated, paragraphStart, paragraphEnd, 7, (float)(int)dirItems[k].d)) {
-                        typeRememberDiscrete("Paragraph Direction");
-                        text = std::move(updated);
-                        ch = true;
-                    }
-                }
-            }
-        }
-        auto paragraphSlider=[&](const char* label,int property,float value,float lo,float hi,const char* format){
-            if(sliderF(label,&value,lo,hi,format)){
-                Text updated=text;if(typeSetParagraphStyle(updated,paragraphStart,paragraphEnd,property,value)){
-                    typeRememberDiscrete(label);text=std::move(updated);ch=true;
-                }
-            }
-        };
-        paragraphSlider("First line indent",1,paragraph.firstIndent,-1296,1296,"%.1f pt");
-        paragraphSlider("Start indent",2,paragraph.startIndent,-1296,1296,"%.1f pt");
-        paragraphSlider("End indent",3,paragraph.endIndent,-1296,1296,"%.1f pt");
-        paragraphSlider("Space before",4,paragraph.spaceBefore,0,1296,"%.1f pt");
-        paragraphSlider("Space after",5,paragraph.spaceAfter,0,1296,"%.1f pt");
-        paragraphSlider("Auto leading",6,paragraph.autoLeading,.1f,10,"%.2f");
+    if (l.isText() && showTypePanels) {
+        drawTypeSections(l.text, true, ch);
     }
     ImGui::PopItemWidth();
     if (ch) { renderFill(doc, l); changed(); }
     ImGui::Spacing(); ImGui::Separator();
 }
 static void typeDefaultsPanel() {
-    Text& text=typeNext;
-    ImGui::TextColored(col4(C_PINK),"TYPE DEFAULTS");
+    ImGui::TextColored(col4(C_PINK), "TYPE DEFAULTS");
     ImGui::PushItemWidth(-1);
-    auto runs=text.normalizedRuns();
-    if(!runs.empty()){
-        ImGui::SeparatorText("Character");
-        TextStyle style=runs.front().style;
-        {
-            std::string pickedFont;
-            if (fontFamilyAndStylePicker("dchar_font", style.font.empty() ? text.font : style.font, pickedFont, 0.0f, 0.0f, false)) {
-                Text updated = text;
-                if (typeSetCharacterFont(updated, 0, 0, pickedFont)) text = std::move(updated);
-            }
-        }
-        auto metric=[&](const char* label,int property,float value,float lo,float hi,const char* format){
-            if(sliderF(label,&value,lo,hi,format)){
-                Text updated=text;
-                if(typeSetCharacterMetricValue(updated,0,0,property,value,doc.dpi,text.scaleY))text=std::move(updated);
-            }
-        };
-        float size=style.size;
-        if(sliderF("Size",&size,4,1000,"%.0f px")){
-            Text updated=text;if(typeSetCharacterSize(updated,0,0,size))text=std::move(updated);
-        }
-        float leading=style.leading*std::max(1.0f,style.size)*std::max(.01f,style.verticalScale)*
-            std::max(.01f,text.scaleY)*72.0f/std::max(1.0f,doc.dpi);
-        metric("Leading",0,leading,.1f,5000,"%.1f pt");
-        metric("Baseline Shift",1,style.baselineShift,-1296,1296,"%.1f pt");
-        float tracking=style.tracking;
-        if(sliderF("Tracking",&tracking,-1000,10000,"%.0f")){
-            Text updated=text;if(typeSetCharacterTracking(updated,0,0,tracking))text=std::move(updated);
-        }
-        float horizontal=style.horizontalScale*100;
-        metric("Horizontal Scale",2,horizontal,1,1000,"%.0f%%");
-        float vertical=style.verticalScale*100;
-        metric("Vertical Scale",3,vertical,1,1000,"%.0f%%");
-        const char* names[]={"Faux Bold","Faux Italic","Underline","Strikethrough","All Caps","Small Caps"};
-        for(int i=0;i<6;++i){
-            const TextStyle current=text.normalizedRuns().front().style;
-            bool enabled=i==0?current.bold:i==1?current.italic:i==2?current.underline:i==3?current.strikethrough:
-                i==4?current.caps==TextCaps::All:current.caps==TextCaps::Small;
-            if(ImGui::Checkbox(names[i],&enabled)){
-                Text updated=text;if(typeToggleCharacterStyle(updated,0,0,i))text=std::move(updated);
-            }
-        }
-        {
-            const TextStyle current = text.normalizedRuns().front().style;
-            const char *otTag = nullptr, *otTip = nullptr; bool otOn = false;
-            if (openTypeButtonRow("dchar_ot", current, ImGui::GetContentRegionAvail().x, otTag, otTip, otOn)) {
-                Text updated = text;
-                if (textSetOpenTypeFeature(updated, 0, 0, otTag, otOn)) text = std::move(updated);
-            }
-        }
-    }
-    ImGui::SeparatorText("Paragraph");
-    const ParagraphStyle paragraph=typeParagraphStyleAt(text,0);
-    const char* alignments[]={"Left","Center","Right","Justify Last Left","Justify Last Center","Justify Last Right","Justify All"};
-    int align=std::clamp(paragraph.align,0,2);
-    if(ImGui::Combo("Alignment",&align,alignments,3)){
-        Text updated=text;
-        if(typeSetParagraphStyle(updated,0,0,0,(float)align)){updated.align=align;text=std::move(updated);}
-    }
-    {
-        const struct { TextDirection d; const char* id; const char* tip; } dirItems[3] = {
-            {TextDirection::Auto, "ddir_auto", "Automatic paragraph direction"},
-            {TextDirection::Ltr,  "ddir_ltr",  "Left-to-right paragraph direction"},
-            {TextDirection::Rtl,  "ddir_rtl",  "Right-to-left paragraph direction"},
-        };
-        const float cw = std::max(28.0f, (ImGui::GetContentRegionAvail().x - 4.0f) / 3.0f);
-        for (int k = 0; k < 3; ++k) {
-            if (k) ImGui::SameLine(0, 2);
-            if (directionButton(dirItems[k].id, dirItems[k].d, paragraph.direction == dirItems[k].d, dirItems[k].tip, cw)) {
-                Text updated = text;
-                if (typeSetParagraphStyle(updated, 0, 0, 7, (float)(int)dirItems[k].d)) text = std::move(updated);
-            }
-        }
-    }
-    auto paragraphSlider=[&](const char* label,int property,float value,float lo,float hi,const char* format){
-        if(sliderF(label,&value,lo,hi,format)){
-            Text updated=text;if(typeSetParagraphStyle(updated,0,0,property,value))text=std::move(updated);
-        }
-    };
-    paragraphSlider("First line indent",1,paragraph.firstIndent,-1296,1296,"%.1f pt");
-    paragraphSlider("Start indent",2,paragraph.startIndent,-1296,1296,"%.1f pt");
-    paragraphSlider("End indent",3,paragraph.endIndent,-1296,1296,"%.1f pt");
-    paragraphSlider("Space before",4,paragraph.spaceBefore,0,1296,"%.1f pt");
-    paragraphSlider("Space after",5,paragraph.spaceAfter,0,1296,"%.1f pt");
-    paragraphSlider("Auto leading",6,paragraph.autoLeading,.1f,10,"%.2f");
+    bool dummy = false;
+    drawTypeSections(typeNext, false, dummy);
     ImGui::PopItemWidth();
     ImGui::Separator();
 }
@@ -6813,6 +7020,30 @@ static void menus() {
                     }
                 }
                 ImGui::EndMenu();
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Anti-Alias", hasText)) {
+            for (int k = 0; k < 5; ++k) {
+                const auto aa = (TextAntiAlias)k;
+                if (ImGui::MenuItem(textAntiAliasName(aa), nullptr, doc.cur().text.antiAlias == aa)) {
+                    typeRememberDiscrete("Anti-Aliasing");
+                    doc.cur().text.antiAlias = aa;
+                    renderFill(doc, doc.cur()); changed();
+                }
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Orientation", hasText)) {
+            if (ImGui::MenuItem("Horizontal", nullptr, !doc.cur().text.vertical)) {
+                typeRememberDiscrete("Type Orientation");
+                doc.cur().text.vertical = false;
+                renderFill(doc, doc.cur()); changed();
+            }
+            if (ImGui::MenuItem("Vertical", nullptr, doc.cur().text.vertical)) {
+                typeRememberDiscrete("Type Orientation");
+                doc.cur().text.vertical = true;
+                renderFill(doc, doc.cur()); changed();
             }
             ImGui::EndMenu();
         }
@@ -8167,6 +8398,18 @@ void script(const std::string& what) {
         Doc back;
         if (!saveProject(doc, tmp, err) || !openDoc(tmp, back, err)) { fprintf(stderr, "clipfill: %s\n", err.c_str()); return; }
         fprintf(stderr, "clipfill: %d layers back, top clip=%d fill=%d style=%d\n", (int)back.layers.size(), back.layers.back().clip ? 1 : 0, back.layers.back().fill.kind, back.layers.back().fill.style);
+        changed();
+    }
+    if (what == "panels") {
+        Toolbar::select(Toolbar::TYPE_H); syncTool(); showTypePanels = true;
+        Text t; t.x = 50; t.y = 70; t.size = 36; t.boxWidth = 340; t.boxHeight = 160;
+        t.str = "Character and Paragraph panels match PhotoCraft's layout, presets, alignment and anti-aliasing.";
+        typeSetParagraphStyle(t, 0, 0, 0, 3.0f); // Justify Last Left
+        t.antiAlias = TextAntiAlias::Crisp;
+        Fill f; f.kind = FILL_SOLID; f.colour[0] = 1; f.colour[1] = 1; f.colour[2] = 0.95f;
+        addTextLayer(doc, t, f);
+        fprintf(stderr, "panels: %zu size presets, %zu tracking groups, aa=%s\n",
+                typeSizePresets().size(), typeTrackingPresets().size(), textAntiAliasName(doc.cur().text.antiAlias));
         changed();
     }
     if (what == "opentype") {

@@ -187,17 +187,19 @@ std::string Text::save() const {
         runData += q + hex(r.style.font) + "," + hex(featStr) + ";";
     }
     for (const ParagraphRun& r : paragraphs) { char q[200]; snprintf(q, sizeof q, "%zu,%d,%g,%g,%g,%g,%g,%g,%d;", r.bytes, r.style.align, r.style.firstIndent, r.style.startIndent, r.style.endIndent, r.style.spaceBefore, r.style.spaceAfter, r.style.autoLeading, (int)r.style.direction); paraData += q; }
-    char wb[192];
-    snprintf(wb, sizeof wb, " %g %g %g %d %d %d", warpBend, warpHDistort, warpVDistort, warpHorizontal ? 1 : 0, areaText ? 1 : 0, areaEvenOdd ? 1 : 0);
-    return "text9 " + hex(str) + " " + hex(font) + " " + hex(pathData) + b + " " + hex(runData) + " " + hex(paraData) + " " + hex(warpStyle) + wb;
+    char wb[220];
+    snprintf(wb, sizeof wb, " %g %g %g %d %d %d %d", warpBend, warpHDistort, warpVDistort, warpHorizontal ? 1 : 0, areaText ? 1 : 0, areaEvenOdd ? 1 : 0, (int)antiAlias);
+    return "text10 " + hex(str) + " " + hex(font) + " " + hex(pathData) + b + " " + hex(runData) + " " + hex(paraData) + " " + hex(warpStyle) + wb;
 }
 bool Text::load(const std::string& blob) {
     auto unhex = [](const std::string& h) { std::string o; if (h.empty() || h[0] == '-') return o; for (size_t i = 0; i + 1 < h.size(); i += 2) { char b[3] = {h[i], h[i + 1], 0}; o += (char)strtol(b, nullptr, 16); } return o; };
     std::string version, textHex, fontHex; int al = 0, v = 0;
     warpStyle = "warpNone"; warpBend = warpHDistort = warpVDistort = 0; warpHorizontal = true;
     areaText = false; areaEvenOdd = false;
-    if (blob.rfind("text9 ", 0) == 0 || blob.rfind("text8 ", 0) == 0 || blob.rfind("text7 ", 0) == 0 || blob.rfind("text6 ", 0) == 0 || blob.rfind("text5 ", 0) == 0 || blob.rfind("text4 ", 0) == 0 || blob.rfind("text3 ", 0) == 0 || blob.rfind("text2 ", 0) == 0) {
-        const bool v9 = blob.rfind("text9 ", 0) == 0;
+    antiAlias = TextAntiAlias::Smooth;
+    if (blob.rfind("text10 ", 0) == 0 || blob.rfind("text9 ", 0) == 0 || blob.rfind("text8 ", 0) == 0 || blob.rfind("text7 ", 0) == 0 || blob.rfind("text6 ", 0) == 0 || blob.rfind("text5 ", 0) == 0 || blob.rfind("text4 ", 0) == 0 || blob.rfind("text3 ", 0) == 0 || blob.rfind("text2 ", 0) == 0) {
+        const bool v10 = blob.rfind("text10 ", 0) == 0;
+        const bool v9 = v10 || blob.rfind("text9 ", 0) == 0;
         const bool v8 = v9 || blob.rfind("text8 ", 0) == 0;
         const bool v7 = v8 || blob.rfind("text7 ", 0) == 0;
         const bool v6 = v7 || blob.rfind("text6 ", 0) == 0;
@@ -269,6 +271,11 @@ bool Text::load(const std::string& blob) {
             if (!(in >> areaOn >> areaEO)) return false;
             areaText = areaOn != 0;
             areaEvenOdd = areaEO != 0;
+        }
+        if (v10) {
+            int aa = 4;
+            if (!(in >> aa)) return false;
+            antiAlias = (TextAntiAlias)std::clamp(aa, 0, 4);
         }
     } else {
         char s1[65536], s2[4096];
@@ -2455,6 +2462,15 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
     if (minX <= maxX) { box[0] = minX; box[1] = minY; box[2] = maxX; box[3] = maxY; }
     else { box[0] = t.x; box[1] = t.y; box[2] = t.x + t.size * 0.6f; box[3] = t.y + t.size; }
     if (logical[0] > logical[2]) { logical[0] = box[0]; logical[1] = box[1]; logical[2] = box[2]; logical[3] = box[3]; }
+    if (rasterize && t.antiAlias != TextAntiAlias::Smooth) {
+        for (float& a : cov) {
+            if (a <= 0.0f || a >= 1.0f) continue;
+            if (t.antiAlias == TextAntiAlias::None) a = a >= 0.5f ? 1.0f : 0.0f;
+            else if (t.antiAlias == TextAntiAlias::Sharp) a = std::pow(a, 0.90f);
+            else if (t.antiAlias == TextAntiAlias::Crisp) a = std::clamp((a - 0.06f) / 0.88f, 0.0f, 1.0f);
+            else if (t.antiAlias == TextAntiAlias::Strong) a = std::pow(a, 0.78f);
+        }
+    }
     return true;
 }
 
@@ -2631,6 +2647,44 @@ bool textAdjustKerningPair(Text& text,size_t caret,float by){
         byte=end;
     }
     text.syncSummary();return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/options_bar.rs apply_kerning): set kerning mode/value.
+bool textSetKerning(Text& text, size_t start, size_t end, bool kerningOff, float kern) {
+    if (!std::isfinite(kern)) return false;
+    const float clamped = std::clamp(kern, -1000.0f, 10000.0f);
+    return textMutateStyleRange(text, start, end, [&](TextStyle& st) {
+        st.kerningOff = kerningOff;
+        st.kern = clamped;
+    });
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/panel.rs SIZE_PRESETS, TRACKING_PRESETS, preset_label):
+// the reference application's exact Character panel size, leading and tracking preset lists.
+const std::vector<float>& typeSizePresets() {
+    static const std::vector<float> kSizes = {
+        6.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 14.0f, 16.0f, 18.0f,
+        24.0f, 30.0f, 36.0f, 48.0f, 60.0f, 72.0f, 150.0f, 300.0f
+    };
+    return kSizes;
+}
+const std::vector<std::vector<float>>& typeTrackingPresets() {
+    static const std::vector<std::vector<float>> kTracking = {
+        {-100.0f, -75.0f, -50.0f, -25.0f, -10.0f, -5.0f},
+        {0.0f},
+        {5.0f, 10.0f, 25.0f, 50.0f, 75.0f, 100.0f, 200.0f}
+    };
+    return kTracking;
+}
+std::string typePresetLabel(float value, const char* unit) {
+    char buf[64];
+    snprintf(buf, sizeof buf, "%.2f", value);
+    std::string n = buf;
+    while (!n.empty() && n.back() == '0') n.pop_back();
+    if (!n.empty() && n.back() == '.') n.pop_back();
+    if (n == "-0") n = "0";
+    if (!unit || !*unit) return n;
+    return n + " " + unit;
 }
 
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs ime_offsets): resolve UTF-8

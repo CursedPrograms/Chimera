@@ -1730,6 +1730,47 @@ static bool openTypeGsubShapingChangesGlyphs() {
     return !sawAnyLiga || sawMerged;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/canvas_tests.rs character_panel_preset_menus_list_the_reference_values,
+// panel.rs SIZE_PRESETS, TRACKING_PRESETS, preset_label): exact preset lists and label formatting.
+static bool characterPanelPresetsAndLabelsMatchPhotoCraft() {
+    const auto& sizes = typeSizePresets();
+    static const float expectedSizes[17] = {6, 8, 9, 10, 11, 12, 14, 16, 18, 24, 30, 36, 48, 60, 72, 150, 300};
+    if (sizes.size() != 17) return false;
+    for (size_t i = 0; i < 17; ++i) if (sizes[i] != expectedSizes[i]) return false;
+    const auto& trk = typeTrackingPresets();
+    if (trk.size() != 3 || trk[0].size() != 6 || trk[1].size() != 1 || trk[2].size() != 7) return false;
+    if (trk[0].front() != -100.0f || trk[0].back() != -5.0f || trk[1][0] != 0.0f || trk[2].front() != 5.0f || trk[2].back() != 200.0f) return false;
+    if (typePresetLabel(12.0f, "pt") != "12 pt" || typePresetLabel(12.50f, "pt") != "12.5 pt" ||
+        typePresetLabel(-0.001f, "") != "0" || typePresetLabel(25.0f, "") != "25") return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/panel.rs type_options, options_bar.rs apply_kerning):
+// Kerning modes, Anti-Alias coverage modes (None binary edges vs Smooth/Strong) and text10 persistence.
+static bool typeKerningAndAntiAliasModesAndPersistence() {
+    Text t; t.size = 40; t.x = 10; t.y = 20; t.str = "AVATAR";
+    if (!textSetKerning(t, 1, 3, true, -80.0f)) return false;
+    const auto st = t.characterStyles();
+    if (st[0].kerningOff || !st[1].kerningOff || st[1].kern != -80.0f || !st[2].kerningOff || st[3].kerningOff) return false;
+    if (!textSetKerning(t, 1, 3, false, 0.0f)) return false;
+    if (t.characterStyles()[1].kerningOff) return false;
+
+    Text smooth = t; smooth.antiAlias = TextAntiAlias::Smooth;
+    Text none = t; none.antiAlias = TextAntiAlias::None;
+    Text strong = t; strong.antiAlias = TextAntiAlias::Strong;
+    std::vector<float> cSmooth, cNone, cStrong; float b1[4], b2[4], b3[4];
+    if (!textCoverage(smooth, 240, 100, cSmooth, b1) || !textCoverage(none, 240, 100, cNone, b2) || !textCoverage(strong, 240, 100, cStrong, b3)) return false;
+    for (float v : cNone) if (v != 0.0f && v != 1.0f) return false;
+    float sSmooth = 0, sStrong = 0;
+    for (float v : cSmooth) sSmooth += v;
+    for (float v : cStrong) sStrong += v;
+    if (!(sStrong > sSmooth)) return false;
+
+    Text decoded;
+    if (!decoded.load(none.save()) || decoded.antiAlias != TextAntiAlias::None) return false;
+    return true;
+}
+
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -1829,6 +1870,8 @@ int runSelfTests() {
         {"font family style discovery, sorting and face selection", fontFamilyStylesDiscoveryAndSelection},
         {"OpenType feature toggles, Numerals presets and persistence", openTypeFeatureTogglesNumeralsAndPersistence},
         {"OpenType GSUB table inspection and live glyph shaping", openTypeGsubShapingChangesGlyphs},
+        {"Character panel size and tracking presets match PhotoCraft", characterPanelPresetsAndLabelsMatchPhotoCraft},
+        {"Type kerning modes, anti-alias coverage and text10 persistence", typeKerningAndAntiAliasModesAndPersistence},
     };
     int failed = 0;
     for (const Test& test : tests) {

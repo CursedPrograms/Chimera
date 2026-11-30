@@ -55,6 +55,8 @@ struct ParagraphStyle {
 };
 struct ParagraphRun { size_t bytes = 0; ParagraphStyle style; };
 
+// after PhotoCraft (crates/doc/src/text.rs AntiAlias): text rasterization anti-aliasing mode.
+enum class TextAntiAlias : uint8_t { None = 0, Sharp = 1, Crisp = 2, Strong = 3, Smooth = 4 };
 struct Text {
     std::string str;                 // UTF-8, lines split by '\n'
     std::string font;                // a .ttf / .otf / .ttc path ("" the default: Segoe UI)
@@ -79,6 +81,7 @@ struct Text {
     std::string warpStyle = "warpNone";
     float warpBend = 0, warpHDistort = 0, warpVDistort = 0;
     bool warpHorizontal = true;
+    TextAntiAlias antiAlias = TextAntiAlias::Smooth;
     bool warped() const { return warpStyle != "warpNone"; }
     float box[4] = {0, 0, 0, 0};     // where it was last drawn (canvas), for clicking on it (not saved)
     bool active() const { return !str.empty() || !font.empty(); }
@@ -194,6 +197,11 @@ void noteRecentFont(std::vector<std::string>& recent, const std::string& font, s
 void trimRecentFonts(std::vector<std::string>& recent, size_t cap);
 // after PhotoCraft (crates/engine/src/cmd/type_cmds.rs type.edit kernPair): adjust the pair before a caret.
 bool textAdjustKerningPair(Text& text, size_t caret, float by);
+bool textSetKerning(Text& text, size_t start, size_t end, bool kerningOff, float kern);
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/panel.rs SIZE_PRESETS, TRACKING_PRESETS, preset_label)
+const std::vector<float>& typeSizePresets();
+const std::vector<std::vector<float>>& typeTrackingPresets();
+std::string typePresetLabel(float value, const char* unit);
 
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs, ime.rs): IME preedit / composition
 // state in Unicode character indices, validated against the live text before mutating or underlining.
