@@ -5285,6 +5285,138 @@ static bool sliderI(const char* label, int* v, int lo, int hi) {
     ImGui::PushID(label); const bool r = ImGui::SliderInt("##v", v, lo, hi); ImGui::PopID(); return r;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/fonts.rs, panel.rs): font family picker
+// with recent families + search, paired with a style dropdown listing the family's own face files.
+static bool fontFamilyAndStylePicker(const char* idPrefix, const std::string& curPath, std::string& outPath,
+                                     float famW, float styW, bool sameLine) {
+    const auto& families = systemFontFamilies();
+    const std::string resolved = curPath.empty() ? defaultFont() : curPath;
+    const std::string curFamily = fontFamilyOf(resolved);
+    const std::string curStyle = fontStyleOf(resolved);
+    bool picked = false;
+    ImGui::PushID(idPrefix);
+    if (famW > 0) ImGui::SetNextItemWidth(famW);
+    else ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##fam", curFamily.c_str(), ImGuiComboFlags_HeightLarge)) {
+        static char find[64] = "";
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputTextWithHint("##ff", "Find a font", find, sizeof find);
+        std::string q = find;
+        for (auto& c : q) c = (char)tolower((unsigned char)c);
+        std::vector<std::string> recentFams;
+        for (const std::string& rp : recentTypeFonts) {
+            const std::string rf = fontFamilyOf(rp);
+            if (!rf.empty() && std::find(recentFams.begin(), recentFams.end(), rf) == recentFams.end())
+                recentFams.push_back(rf);
+        }
+        if (q.empty() && !recentFams.empty()) {
+            ImGui::TextDisabled("Recent");
+            for (const std::string& rf : recentFams) {
+                if (ImGui::Selectable(rf.c_str(), rf == curFamily)) {
+                    outPath = fontPathForFamilyStyle(rf, curStyle);
+                    noteRecentFont(recentTypeFonts, outPath, (size_t)recentTypeFontCap);
+                    saveTypePreferences();
+                    picked = true;
+                }
+            }
+            ImGui::Separator();
+        }
+        for (const auto& fam : families) {
+            std::string low = fam.family;
+            for (auto& c : low) c = (char)tolower((unsigned char)c);
+            if (!q.empty() && low.find(q) == std::string::npos) continue;
+            if (ImGui::Selectable(fam.family.c_str(), fam.family == curFamily)) {
+                outPath = fontPathForFamilyStyle(fam.family, curStyle);
+                noteRecentFont(recentTypeFonts, outPath, (size_t)recentTypeFontCap);
+                saveTypePreferences();
+                picked = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (sameLine) ImGui::SameLine(0, 6);
+    const auto styles = fontStylesForFamily(curFamily);
+    if (styW > 0) ImGui::SetNextItemWidth(styW);
+    else ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##sty", curStyle.c_str(), ImGuiComboFlags_HeightLarge)) {
+        for (const std::string& st : styles) {
+            if (ImGui::Selectable(st.c_str(), st == curStyle)) {
+                outPath = fontPathForFamilyStyle(curFamily, st);
+                noteRecentFont(recentTypeFonts, outPath, (size_t)recentTypeFontCap);
+                saveTypePreferences();
+                picked = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::PopID();
+    return picked;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/panel.rs OPENTYPE_BUTTONS, opentype_row, opentype_glyph):
+// the 8 OpenType feature buttons in Photoshop's order, with vector-accented glyph labels.
+struct OpenTypeButtonSpec { const char* tag; const char* tip; };
+static const OpenTypeButtonSpec kOpenTypeButtons[8] = {
+    {"liga", "Standard Ligatures"},
+    {"calt", "Contextual Alternates"},
+    {"dlig", "Discretionary Ligatures"},
+    {"swsh", "Swash"},
+    {"salt", "Stylistic Alternates"},
+    {"titl", "Titling Alternates"},
+    {"ordn", "Ordinals"},
+    {"frac", "Fractions"},
+};
+static bool openTypeButtonRow(const char* idPrefix, const TextStyle& style, float availWidth,
+                              const char*& outTag, const char*& outTip, bool& outNewState) {
+    ImGui::PushID(idPrefix);
+    const float cw = std::max(20.0f, std::floor((availWidth - 7.0f * 2.0f) / 8.0f));
+    bool clickedAny = false;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    for (int i = 0; i < 8; ++i) {
+        if (i) ImGui::SameLine(0, 2);
+        const char* tag = kOpenTypeButtons[i].tag;
+        const char* tip = kOpenTypeButtons[i].tip;
+        const bool on = textFeatureOn(style, tag);
+        ImGui::PushID(i);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const bool clicked = ImGui::InvisibleButton("##ot", ImVec2(cw, 24.0f));
+        const bool hovered = ImGui::IsItemHovered();
+        const ImU32 bg = on ? C_PINK : (hovered ? C_DEEP : IM_COL32(0x33, 0x33, 0x33, 255));
+        dl->AddRectFilled(p, ImVec2(p.x + cw, p.y + 24.0f), bg, 3.0f);
+        const ImU32 col = on ? IM_COL32(255, 255, 255, 255) : IM_COL32(220, 220, 220, 255);
+        auto drawCentred = [&](const char* txt, float yOff = 0.0f) -> ImVec2 {
+            const ImVec2 ts = ImGui::CalcTextSize(txt);
+            const ImVec2 pos(p.x + (cw - ts.x) * 0.5f, p.y + (24.0f - ts.y) * 0.5f + yOff);
+            dl->AddText(pos, col, txt);
+            return pos;
+        };
+        if (std::strcmp(tag, "liga") == 0) drawCentred("fi");
+        else if (std::strcmp(tag, "calt") == 0) drawCentred("st");
+        else if (std::strcmp(tag, "dlig") == 0) {
+            const ImVec2 pos = drawCentred("ct", 1.0f);
+            const ImVec2 ts = ImGui::CalcTextSize("ct");
+            const ImVec2 a(pos.x + ts.x * 0.3f, pos.y + 4.0f);
+            const ImVec2 b(pos.x + ts.x * 0.8f, pos.y + 3.0f);
+            const ImVec2 mid((a.x + b.x) * 0.5f, pos.y - 0.5f);
+            dl->AddLine(a, mid, col, 1.0f);
+            dl->AddLine(mid, b, col, 1.0f);
+        } else if (std::strcmp(tag, "swsh") == 0) {
+            const ImVec2 pos = drawCentred("A");
+            const ImVec2 ts = ImGui::CalcTextSize("A");
+            const float y = pos.y + ts.y - 2.0f;
+            dl->AddLine(ImVec2(pos.x - 3.0f, y + 1.5f), ImVec2(pos.x + ts.x + 2.0f, y - 0.5f), col, 1.0f);
+        } else if (std::strcmp(tag, "salt") == 0) drawCentred("aa");
+        else if (std::strcmp(tag, "titl") == 0) drawCentred("T");
+        else if (std::strcmp(tag, "ordn") == 0) drawCentred("1st");
+        else drawCentred("\xC2\xBD");
+        if (hovered) ImGui::SetTooltip("%s", tip);
+        if (clicked) { outTag = tag; outTip = tip; outNewState = !on; clickedAny = true; }
+        ImGui::PopID();
+    }
+    ImGui::PopID();
+    return clickedAny;
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/options_bar.rs direction_items, direction_glyph,
 // direction_button): a pilcrow over an arrow pointing the paragraph direction; Auto points both ways.
 static bool directionButton(const char* id, TextDirection d, bool selected, const char* tip, float width = 24.0f) {
@@ -5613,36 +5745,13 @@ static void optionsBar() {
         const size_t characterEnd=hasCharacterSelection?std::min(typeStyleSelectionEnd,characterStyles.size()):0;
         const std::string selectedFont=hasCharacterSelection?(characterStyles[characterStart].font.empty()?t.font:characterStyles[characterStart].font):t.font;
         auto edited = [&](bool c) { if (live && ImGui::IsItemActivated()) typeRemember("Text"); ch |= c; };
-        // the font: the fonts on this PC, by name
-        const auto& fonts = systemFonts();
+        // the font family and style (Regular, Bold, Italic...) from the family's files
         const std::string cur = selectedFont.empty() ? defaultFont() : selectedFont;
-        std::string curName = "Segoe UI";
-        for (const auto& f : fonts) if (f.path == cur) curName = f.name;
-        ImGui::SetNextItemWidth(200);
-        if (ImGui::BeginCombo("##font", curName.c_str(), ImGuiComboFlags_HeightLarge)) {
-            static char find[64] = "";
-            ImGui::SetNextItemWidth(-1); ImGui::InputTextWithHint("##ff", "Find a font", find, sizeof find);
-            std::string q = find; for (auto& c : q) c = (char)tolower((unsigned char)c);
-            if (!q.empty()) ImGui::SeparatorText("Recent");
-            else if (!recentTypeFonts.empty()) {
-                ImGui::TextDisabled("Recent");
-                const auto recent=recentTypeFonts;
-                for (const std::string& path : recent) {
-                    auto it=std::find_if(fonts.begin(),fonts.end(),[&](const FontFile& f){return f.path==path;});
-                    if(it!=fonts.end() && ImGui::Selectable(it->name.c_str(),path==cur)) {
-                        if(live) typeRemember("Font");Text updated=t;if(typeSetCharacterFont(updated,characterStart,characterEnd,path)){t=std::move(updated);ch=true;}
-                        noteRecentFont(recentTypeFonts,path,(size_t)recentTypeFontCap);saveTypePreferences();
-                    }
-                }
-                ImGui::Separator();
-            }
-            for (const auto& f : fonts) {
-                std::string n = f.name; for (auto& c : n) c = (char)tolower((unsigned char)c);
-                if (!q.empty() && n.find(q) == std::string::npos) continue;
-                if (!q.empty() && std::find(recentTypeFonts.begin(),recentTypeFonts.end(),f.path)!=recentTypeFonts.end()) continue;
-                if (ImGui::Selectable(f.name.c_str(), f.path == cur)) { if (live) typeRemember("Font");Text updated=t;if(typeSetCharacterFont(updated,characterStart,characterEnd,f.path)){t=std::move(updated);ch=true;}noteRecentFont(recentTypeFonts,f.path,(size_t)recentTypeFontCap);saveTypePreferences(); }
-            }
-            ImGui::EndCombo();
+        std::string pickedFont;
+        if (fontFamilyAndStylePicker("obar_font", cur, pickedFont, 175.0f, 115.0f, true)) {
+            if (live) typeRemember("Font");
+            Text updated = t;
+            if (typeSetCharacterFont(updated, characterStart, characterEnd, pickedFont)) { t = std::move(updated); ch = true; }
         }
         if (live && t.pathText) {
             ImGui::SameLine(0, 8);
@@ -6120,6 +6229,12 @@ static void fillPanel() {
         if(!styles.empty()||!runs.empty()){
             ImGui::SeparatorText("Character");
             const TextStyle& shownStyle=styles.empty()?runs.front().style:styles[std::min(metricAt,styles.size()-1)];
+            const std::string shownFontPath = shownStyle.font.empty() ? text.font : shownStyle.font;
+            std::string pickedFont;
+            if (fontFamilyAndStylePicker("pchar_font", shownFontPath, pickedFont, 0.0f, 0.0f, false)) {
+                Text updated = text;
+                if (typeSetCharacterFont(updated, start, end, pickedFont)) { typeRememberDiscrete("Font"); text = std::move(updated); ch = true; }
+            }
             const float metricSize=std::max(1.0f,shownStyle.size);
             const float metricVScale=std::max(.01f,shownStyle.verticalScale);
             const float metricLayerScale=std::max(.01f,text.scaleY);
@@ -6161,6 +6276,16 @@ static void fillPanel() {
         };
         bool allCaps=shown(TextCaps::All);if(ImGui::Checkbox("All Caps",&allCaps)){Text updated=text;if(typeToggleCharacterStyle(updated,start,end,4)){typeRememberDiscrete("All Caps");text=std::move(updated);ch=true;}}
         bool smallCaps=shown(TextCaps::Small);if(ImGui::Checkbox("Small Caps",&smallCaps)){Text updated=text;if(typeToggleCharacterStyle(updated,start,end,5)){typeRememberDiscrete("Small Caps");text=std::move(updated);ch=true;}}
+        {
+            const TextStyle& otStyle = styles.empty() ? runs.front().style : styles[std::min(metricAt, styles.size() - 1)];
+            const char *otTag = nullptr, *otTip = nullptr; bool otOn = false;
+            if (openTypeButtonRow("pchar_ot", otStyle, ImGui::GetContentRegionAvail().x, otTag, otTip, otOn)) {
+                Text updated = text;
+                if (textSetOpenTypeFeature(updated, start, end, otTag, otOn)) {
+                    typeRememberDiscrete(otTip); text = std::move(updated); ch = true;
+                }
+            }
+        }
         ImGui::SeparatorText("Paragraph");
         size_t paragraphStart=0,paragraphEnd=0;
         if(typeLayer==doc.active&&typeStyleSelectionValid&&typeStyleSelectionLayer==typeLayer){
@@ -6223,6 +6348,13 @@ static void typeDefaultsPanel() {
     if(!runs.empty()){
         ImGui::SeparatorText("Character");
         TextStyle style=runs.front().style;
+        {
+            std::string pickedFont;
+            if (fontFamilyAndStylePicker("dchar_font", style.font.empty() ? text.font : style.font, pickedFont, 0.0f, 0.0f, false)) {
+                Text updated = text;
+                if (typeSetCharacterFont(updated, 0, 0, pickedFont)) text = std::move(updated);
+            }
+        }
         auto metric=[&](const char* label,int property,float value,float lo,float hi,const char* format){
             if(sliderF(label,&value,lo,hi,format)){
                 Text updated=text;
@@ -6252,6 +6384,14 @@ static void typeDefaultsPanel() {
                 i==4?current.caps==TextCaps::All:current.caps==TextCaps::Small;
             if(ImGui::Checkbox(names[i],&enabled)){
                 Text updated=text;if(typeToggleCharacterStyle(updated,0,0,i))text=std::move(updated);
+            }
+        }
+        {
+            const TextStyle current = text.normalizedRuns().front().style;
+            const char *otTag = nullptr, *otTip = nullptr; bool otOn = false;
+            if (openTypeButtonRow("dchar_ot", current, ImGui::GetContentRegionAvail().x, otTag, otTip, otOn)) {
+                Text updated = text;
+                if (textSetOpenTypeFeature(updated, 0, 0, otTag, otOn)) text = std::move(updated);
             }
         }
     }
@@ -6613,6 +6753,68 @@ static void menus() {
         if (item("Release from Path", nullptr, canRelease)) {
             typeRemember("Release Type from Path");
             if (typeDetachFromPath(doc.cur().text)) { renderFill(doc, doc.cur()); changed(); }
+        }
+        // after PhotoCraft (crates/ui-egui/src/menu_catalog.rs, crates/engine/src/cmd/type_extra_cmds.rs):
+        // Type > OpenType menu: 10 toggles, Numerals radio set, and Stylistic Sets 1..20.
+        const bool hasText = !noDoc && doc.cur().isText();
+        if (ImGui::BeginMenu("OpenType", hasText)) {
+            Text& tx = doc.cur().text;
+            const auto styles = tx.characterStyles();
+            size_t s0 = 0, s1 = styles.size();
+            if (typeLayer == doc.active && typeStyleSelectionValid && typeStyleSelectionLayer == typeLayer) {
+                s0 = std::min(typeStyleSelectionStart, styles.size());
+                s1 = std::min(typeStyleSelectionEnd, styles.size());
+            }
+            const size_t at = s0 < s1 ? s0 : (s0 ? s0 - 1 : 0);
+            const struct { const char* tag; const char* label; } otMenu[10] = {
+                {"liga", "Standard Ligatures"}, {"calt", "Contextual Alternates"}, {"dlig", "Discretionary Ligatures"},
+                {"swsh", "Swash"}, {"onum", "Oldstyle"}, {"salt", "Stylistic Alternates"},
+                {"titl", "Titling Alternates"}, {"ornm", "Ornaments"}, {"ordn", "Ordinals"}, {"frac", "Fractions"},
+            };
+            for (const auto& m : otMenu) {
+                const bool on = textFeatureOnAt(tx, at, m.tag);
+                if (ImGui::MenuItem(m.label, nullptr, on)) {
+                    Text updated = tx;
+                    if (textSetOpenTypeFeature(updated, s0, s1, m.tag, !on)) {
+                        typeRememberDiscrete(m.label); tx = std::move(updated); renderFill(doc, doc.cur()); changed();
+                    }
+                }
+            }
+            ImGui::Separator();
+            if (ImGui::BeginMenu("Numerals")) {
+                const auto curNum = textNumeralsStyleAt(tx, at);
+                const struct { NumeralsStyle s; const char* label; } nums[9] = {
+                    {NumeralsStyle::Default, "Default"}, {NumeralsStyle::Lining, "Lining"}, {NumeralsStyle::Oldstyle, "Oldstyle"},
+                    {NumeralsStyle::Proportional, "Proportional"}, {NumeralsStyle::Tabular, "Tabular"},
+                    {NumeralsStyle::ProportionalLining, "Proportional Lining"}, {NumeralsStyle::TabularLining, "Tabular Lining"},
+                    {NumeralsStyle::ProportionalOldstyle, "Proportional Oldstyle"}, {NumeralsStyle::TabularOldstyle, "Tabular Oldstyle"},
+                };
+                for (const auto& n : nums) {
+                    if (ImGui::MenuItem(n.label, nullptr, curNum.has_value() && *curNum == n.s)) {
+                        Text updated = tx;
+                        if (textSetOpenTypeNumerals(updated, s0, s1, n.s)) {
+                            typeRememberDiscrete("OpenType Numerals"); tx = std::move(updated); renderFill(doc, doc.cur()); changed();
+                        }
+                    }
+                }
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Stylistic Sets")) {
+                for (int i = 1; i <= 20; ++i) {
+                    char tag[8], label[16];
+                    snprintf(tag, sizeof tag, "ss%02d", i);
+                    snprintf(label, sizeof label, "Set %d", i);
+                    const bool on = textFeatureOnAt(tx, at, tag);
+                    if (ImGui::MenuItem(label, nullptr, on)) {
+                        Text updated = tx;
+                        if (textSetOpenTypeFeature(updated, s0, s1, tag, !on)) {
+                            typeRememberDiscrete(label); tx = std::move(updated); renderFill(doc, doc.cur()); changed();
+                        }
+                    }
+                }
+                ImGui::EndMenu();
+            }
+            ImGui::EndMenu();
         }
         if (ImGui::MenuItem("Character and Paragraph Panels", nullptr, showTypePanels)) showTypePanels = !showTypePanels;
         ImGui::EndMenu();
@@ -7965,6 +8167,22 @@ void script(const std::string& what) {
         Doc back;
         if (!saveProject(doc, tmp, err) || !openDoc(tmp, back, err)) { fprintf(stderr, "clipfill: %s\n", err.c_str()); return; }
         fprintf(stderr, "clipfill: %d layers back, top clip=%d fill=%d style=%d\n", (int)back.layers.size(), back.layers.back().clip ? 1 : 0, back.layers.back().fill.kind, back.layers.back().fill.style);
+        changed();
+    }
+    if (what == "opentype") {
+        Toolbar::select(Toolbar::TYPE_H); syncTool();
+        Text t; t.x = 50; t.y = 70; t.size = 44;
+        t.font = fontPathForFamilyStyle("Segoe UI", "Bold");
+        t.str = "Bold & Italic\nfi fl 1234567890";
+        typeSetCharacterFont(t, 7, 13, fontPathForFamilyStyle("Segoe UI", "Italic"));
+        textSetOpenTypeFeature(t, 14, t.str.size(), "liga", true);
+        textSetOpenTypeNumerals(t, 14, t.str.size(), NumeralsStyle::Oldstyle);
+        Fill f; f.kind = FILL_SOLID; f.colour[0] = 1; f.colour[1] = 1; f.colour[2] = 0.9f;
+        addTextLayer(doc, t, f);
+        const auto styles = fontStylesForFamily("Segoe UI");
+        fprintf(stderr, "opentype: %zu families, Segoe UI has %zu styles, liga=%d, onum=%d\n",
+                systemFontFamilies().size(), styles.size(),
+                fontHasOpenTypeFeature(t.font, "liga") ? 1 : 0, fontHasOpenTypeFeature(t.font, "onum") ? 1 : 0);
         changed();
     }
     if (what == "ime") {

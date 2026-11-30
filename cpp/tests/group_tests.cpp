@@ -1626,6 +1626,110 @@ static bool imeDeleteSurroundingAndDirectionalOffsets() {
     return sum > 10.0f;
 }
 
+// after PhotoCraft (crates/text/src/fonts.rs FaceInfo, crates/ui-egui/src/tools/type_tool/fonts.rs style_names):
+// families group faces by typographic family, sort styles lightest-first, and resolve Bold/Italic files.
+static bool fontFamilyStylesDiscoveryAndSelection() {
+    const auto& fams = systemFontFamilies();
+    if (fams.empty()) return false;
+    const std::string defPath = defaultFont();
+    const std::string defFam = fontFamilyOf(defPath);
+    const auto styles = fontStylesForFamily(defFam);
+    if (styles.empty()) return false;
+    // Check sorting order within every family: non-decreasing weight, upright before italic at same weight.
+    for (const auto& f : fams) {
+        for (size_t i = 1; i < f.faces.size(); ++i) {
+            const auto& a = f.faces[i - 1], &b = f.faces[i];
+            if (a.weight > b.weight) return false;
+            if (a.weight == b.weight && a.italic && !b.italic) return false;
+        }
+    }
+    const std::string reg = fontPathForFamilyStyle(defFam, "Regular");
+    const std::string bold = fontPathForFamilyStyle(defFam, "Bold");
+    if (fontFamilyOf(reg) != defFam || fontFamilyOf(bold) != defFam) return false;
+    const bool hasBold = std::find(styles.begin(), styles.end(), "Bold") != styles.end();
+    if (hasBold && (reg == bold || fontStyleOf(bold) != "Bold")) return false;
+    // Fallback to Regular when an unknown style is requested.
+    if (fontPathForFamilyStyle(defFam, "NoSuchStyle123") != reg) return false;
+    // Bold face produces more ink than Regular face.
+    if (hasBold) {
+        Text tr; tr.size = 36; tr.x = 10; tr.y = 20; tr.font = reg; tr.str = "Hello";
+        Text tb = tr; tb.font = bold;
+        std::vector<float> cr, cb; float br[4], bb[4];
+        if (!textCoverage(tr, 200, 100, cr, br) || !textCoverage(tb, 200, 100, cb, bb)) return false;
+        float sr = 0, sb = 0; for (float v : cr) sr += v; for (float v : cb) sb += v;
+        if (!(sb > sr * 1.05f)) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/type_extra_cmds.rs feature_on/numerals_style_of,
+// crates/ui-egui/src/tools/type_tool/canvas_tests.rs character_panel_opentype_buttons_toggle_and_show_the_feature):
+// OpenType feature toggles, selection scoping, Numerals radio states and text9 round-trip.
+static bool openTypeFeatureTogglesNumeralsAndPersistence() {
+    Text t; t.size = 24; t.str = "hello";
+    if (!textFeatureOnAt(t, 0, "liga") || textFeatureOnAt(t, 0, "frac") || textFeatureOnAt(t, 0, "dlig")) return false;
+    // Toggle frac on whole text, turn off liga, toggle swsh only on selection [1, 3).
+    if (!textSetOpenTypeFeature(t, 0, 0, "frac", true) || !textFeatureOnAt(t, 0, "frac")) return false;
+    if (!textSetOpenTypeFeature(t, 0, 0, "liga", false) || textFeatureOnAt(t, 0, "liga")) return false;
+    if (!textSetOpenTypeFeature(t, 1, 3, "swsh", true)) return false;
+    if (textFeatureOnAt(t, 0, "swsh") || !textFeatureOnAt(t, 1, "swsh") || !textFeatureOnAt(t, 2, "swsh") || textFeatureOnAt(t, 3, "swsh")) return false;
+    // All 9 Numerals radio states round-trip cleanly.
+    for (int i = 0; i <= (int)NumeralsStyle::TabularOldstyle; ++i) {
+        const auto ns = (NumeralsStyle)i;
+        Text n; n.str = "1234";
+        textSetOpenTypeNumerals(n, 0, 0, ns);
+        const auto got = textNumeralsStyleAt(n, 0);
+        if (!got.has_value() || *got != ns) return false;
+    }
+    // Conflicting lnum + onum matches no Numerals preset.
+    Text conflict; conflict.str = "1234";
+    textSetOpenTypeFeature(conflict, 0, 0, "lnum", true);
+    textSetOpenTypeFeature(conflict, 0, 0, "onum", true);
+    if (textNumeralsStyleAt(conflict, 0).has_value()) return false;
+    // Project serialization round-trips OpenType features and ligatures.
+    if (!textSetOpenTypeFeature(t, 0, 5, "ss02", true)) return false;
+    Text decoded;
+    if (!decoded.load(t.save())) return false;
+    return !textFeatureOnAt(decoded, 0, "liga") && textFeatureOnAt(decoded, 0, "frac") &&
+           !textFeatureOnAt(decoded, 0, "swsh") && textFeatureOnAt(decoded, 1, "swsh") &&
+           textFeatureOnAt(decoded, 2, "swsh") && !textFeatureOnAt(decoded, 3, "swsh") &&
+           textFeatureOnAt(decoded, 4, "ss02");
+}
+
+// after PhotoCraft (crates/text/src/fonts.rs feature_records, crates/text/src/layout/style.rs):
+// OpenType GSUB table inspection and real glyph substitution (Single / Ligature) on installed fonts.
+static bool openTypeGsubShapingChangesGlyphs() {
+    // Check Single substitution (onum vs lnum) on an installed font that exposes both or onum.
+    std::string onumFont;
+    for (const char* fam : {"Segoe UI", "Calibri", "Cambria", "Constantia", "Candara", "Georgia"}) {
+        const std::string p = fontPathForFamilyStyle(fam, "Regular");
+        if (fontHasOpenTypeFeature(p, "onum")) { onumFont = p; break; }
+    }
+    if (!onumFont.empty()) {
+        Text lining; lining.font = onumFont; lining.size = 44; lining.x = 10; lining.y = 20; lining.str = "0123456789";
+        textSetOpenTypeNumerals(lining, 0, 0, NumeralsStyle::Lining);
+        Text oldstyle = lining;
+        textSetOpenTypeNumerals(oldstyle, 0, 0, NumeralsStyle::Oldstyle);
+        std::vector<float> c1, c2; float b1[4], b2[4];
+        if (!textCoverage(lining, 320, 120, c1, b1) || !textCoverage(oldstyle, 320, 120, c2, b2)) return false;
+        if (c1 == c2) return false;
+    }
+    // Check Ligature substitution (liga on vs off) on any installed font with Latin fi/fl ligatures.
+    bool sawAnyLiga = false, sawMerged = false;
+    for (const char* fam : {"Calibri", "Cambria", "Constantia", "Candara", "Corbel", "Gabriola", "Georgia", "Times New Roman", "Arial"}) {
+        const std::string p = fontPathForFamilyStyle(fam, "Regular");
+        if (!fontHasOpenTypeFeature(p, "liga")) continue;
+        sawAnyLiga = true;
+        Text on; on.font = p; on.size = 44; on.x = 10; on.y = 20; on.str = "fi fl ffi";
+        Text off = on;
+        textSetOpenTypeFeature(off, 0, 0, "liga", false);
+        TextLayoutInfo lOn, lOff;
+        if (!textLayout(on, lOn) || !textLayout(off, lOff)) return false;
+        if (lOn.clusters.size() < lOff.clusters.size()) { sawMerged = true; break; }
+    }
+    return !sawAnyLiga || sawMerged;
+}
+
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -1722,6 +1826,9 @@ int runSelfTests() {
         {"IME preedit updates replace in place and commit finalises", imePreeditReplacedAndCommitFinalises},
         {"empty IME events never delete the active selection", emptyImeEventsNeverDeleteSelection},
         {"IME surrounding deletion, directional offsets and CJK fallback", imeDeleteSurroundingAndDirectionalOffsets},
+        {"font family style discovery, sorting and face selection", fontFamilyStylesDiscoveryAndSelection},
+        {"OpenType feature toggles, Numerals presets and persistence", openTypeFeatureTogglesNumeralsAndPersistence},
+        {"OpenType GSUB table inspection and live glyph shaping", openTypeGsubShapingChangesGlyphs},
     };
     int failed = 0;
     for (const Test& test : tests) {

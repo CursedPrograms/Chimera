@@ -176,22 +176,29 @@ std::string Text::save() const {
     snprintf(b, sizeof b, " %g %g %g %d %d %g %g %g %g %g %g %g %g %d %d %g", size, x, y, align, vertical ? 1 : 0, tracking, leading, boxWidth, boxHeight, scaleX, scaleY, rotation, pathStart, pathText ? 1 : 0, pathFlip ? 1 : 0, pathEnd);
     std::string runData, paraData;
     for (const TextRun& r : runs) {
-        char q[256]; snprintf(q, sizeof q, "%zu,%g,%g,%g,%g,%g,%g,%d,%d,%d,%d,%d,%g,%d,", r.bytes, r.style.size, r.style.tracking, r.style.leading,
-            r.style.baselineShift, r.style.horizontalScale, r.style.verticalScale, r.style.bold, r.style.italic, r.style.underline, r.style.strikethrough, r.style.kerningOff, r.style.kern, (int)r.style.caps);
-        runData += q + hex(r.style.font) + ";";
+        std::string featStr;
+        for (const FontFeature& f : r.style.features) {
+            if (!featStr.empty()) featStr += '|';
+            featStr += f.tag + ":" + std::to_string(f.value);
+        }
+        char q[256]; snprintf(q, sizeof q, "%zu,%g,%g,%g,%g,%g,%g,%d,%d,%d,%d,%d,%g,%d,%d,%d,", r.bytes, r.style.size, r.style.tracking, r.style.leading,
+            r.style.baselineShift, r.style.horizontalScale, r.style.verticalScale, r.style.bold, r.style.italic, r.style.underline, r.style.strikethrough, r.style.kerningOff, r.style.kern, (int)r.style.caps,
+            r.style.ligatures ? 1 : 0, r.style.discretionaryLigatures ? 1 : 0);
+        runData += q + hex(r.style.font) + "," + hex(featStr) + ";";
     }
     for (const ParagraphRun& r : paragraphs) { char q[200]; snprintf(q, sizeof q, "%zu,%d,%g,%g,%g,%g,%g,%g,%d;", r.bytes, r.style.align, r.style.firstIndent, r.style.startIndent, r.style.endIndent, r.style.spaceBefore, r.style.spaceAfter, r.style.autoLeading, (int)r.style.direction); paraData += q; }
     char wb[192];
     snprintf(wb, sizeof wb, " %g %g %g %d %d %d", warpBend, warpHDistort, warpVDistort, warpHorizontal ? 1 : 0, areaText ? 1 : 0, areaEvenOdd ? 1 : 0);
-    return "text8 " + hex(str) + " " + hex(font) + " " + hex(pathData) + b + " " + hex(runData) + " " + hex(paraData) + " " + hex(warpStyle) + wb;
+    return "text9 " + hex(str) + " " + hex(font) + " " + hex(pathData) + b + " " + hex(runData) + " " + hex(paraData) + " " + hex(warpStyle) + wb;
 }
 bool Text::load(const std::string& blob) {
     auto unhex = [](const std::string& h) { std::string o; if (h.empty() || h[0] == '-') return o; for (size_t i = 0; i + 1 < h.size(); i += 2) { char b[3] = {h[i], h[i + 1], 0}; o += (char)strtol(b, nullptr, 16); } return o; };
     std::string version, textHex, fontHex; int al = 0, v = 0;
     warpStyle = "warpNone"; warpBend = warpHDistort = warpVDistort = 0; warpHorizontal = true;
     areaText = false; areaEvenOdd = false;
-    if (blob.rfind("text8 ", 0) == 0 || blob.rfind("text7 ", 0) == 0 || blob.rfind("text6 ", 0) == 0 || blob.rfind("text5 ", 0) == 0 || blob.rfind("text4 ", 0) == 0 || blob.rfind("text3 ", 0) == 0 || blob.rfind("text2 ", 0) == 0) {
-        const bool v8 = blob.rfind("text8 ", 0) == 0;
+    if (blob.rfind("text9 ", 0) == 0 || blob.rfind("text8 ", 0) == 0 || blob.rfind("text7 ", 0) == 0 || blob.rfind("text6 ", 0) == 0 || blob.rfind("text5 ", 0) == 0 || blob.rfind("text4 ", 0) == 0 || blob.rfind("text3 ", 0) == 0 || blob.rfind("text2 ", 0) == 0) {
+        const bool v9 = blob.rfind("text9 ", 0) == 0;
+        const bool v8 = v9 || blob.rfind("text8 ", 0) == 0;
         const bool v7 = v8 || blob.rfind("text7 ", 0) == 0;
         const bool v6 = v7 || blob.rfind("text6 ", 0) == 0;
         const bool v5 = v6 || blob.rfind("text5 ", 0) == 0;
@@ -209,13 +216,34 @@ bool Text::load(const std::string& blob) {
             std::string rh, ph; if (!(in >> rh >> ph)) return false;
             std::istringstream ri(unhex(rh)); std::string item;
             while (std::getline(ri, item, ';')) { if (item.empty()) continue; std::istringstream fields(item); TextRun r; std::string fhex; int bo=0,it=0,un=0,st=0; char comma;
-                int ko=0,caps=0;
+                int ko=0,caps=0,lig=1,dlig=0;
                 if (!(fields >> r.bytes >> comma >> r.style.size >> comma >> r.style.tracking >> comma >> r.style.leading >> comma >> r.style.baselineShift >> comma >> r.style.horizontalScale >> comma >> r.style.verticalScale >> comma >> bo >> comma >> it >> comma >> un >> comma >> st >> comma)) return false;
                 if(v4 && !(fields >> ko >> comma >> r.style.kern >> comma))return false;
                 if(v5 && !(fields >> caps >> comma))return false;
+                if(v9 && !(fields >> lig >> comma >> dlig >> comma))return false;
                 r.style.kerningOff=ko!=0;
                 r.style.caps=(TextCaps)std::clamp(caps,0,2);
-                if (!(fields >> fhex)) return false; r.style.font = unhex(fhex); r.style.bold=bo!=0; r.style.italic=it!=0; r.style.underline=un!=0; r.style.strikethrough=st!=0; runs.push_back(std::move(r));
+                r.style.ligatures=lig!=0;
+                r.style.discretionaryLigatures=dlig!=0;
+                if (v9) {
+                    std::string rest;
+                    if (!(fields >> rest)) return false;
+                    const size_t sep = rest.find(',');
+                    if (sep == std::string::npos) return false;
+                    fhex = rest.substr(0, sep);
+                    const std::string featDec = unhex(rest.substr(sep + 1));
+                    std::istringstream fi(featDec); std::string fitem;
+                    while (std::getline(fi, fitem, '|')) {
+                        const size_t col = fitem.find(':');
+                        if (col == std::string::npos || col == 0) continue;
+                        const std::string tag = fitem.substr(0, col);
+                        const unsigned long val = strtoul(fitem.substr(col + 1).c_str(), nullptr, 10);
+                        r.style.features.push_back({tag, (uint32_t)val});
+                    }
+                } else {
+                    if (!(fields >> fhex)) return false;
+                }
+                r.style.font = unhex(fhex); r.style.bold=bo!=0; r.style.italic=it!=0; r.style.underline=un!=0; r.style.strikethrough=st!=0; runs.push_back(std::move(r));
             }
             std::istringstream pi(unhex(ph));
             while (std::getline(pi, item, ';')) { if (item.empty()) continue; std::istringstream fields(item); ParagraphRun r; char comma;
@@ -434,15 +462,398 @@ static Loaded* fontFor(const std::string& path) {
     auto it = cache.find(path);
     if (it != cache.end()) return it->second.ok ? &it->second : nullptr;
     Loaded& L = cache[path];
+    std::string filePath = path;
+    int ttcIndex = 0;
+    const size_t hash = path.rfind('#');
+    if (hash != std::string::npos && hash + 1 < path.size()) {
+        bool allDigits = true;
+        for (size_t i = hash + 1; i < path.size(); ++i) if (!isdigit((unsigned char)path[i])) { allDigits = false; break; }
+        if (allDigits) {
+            std::error_code ec;
+            const std::string cand = path.substr(0, hash);
+            if (fs::exists(fs::u8path(cand), ec)) {
+                filePath = cand;
+                ttcIndex = std::atoi(path.c_str() + hash + 1);
+            }
+        }
+    }
     // read whole in one go (a byte-at-a-time stream was slow on big fonts); u8path keeps non-English folders working
-    std::ifstream f(fs::u8path(path), std::ios::binary | std::ios::ate);
+    std::ifstream f(fs::u8path(filePath), std::ios::binary | std::ios::ate);
     if (f) {
         const std::streamoff size = f.tellg();
         if (size > 0) { L.data.resize((size_t)size); f.seekg(0); f.read((char*)L.data.data(), size); if (!f) L.data.clear(); }
     }
-    const int off = L.data.empty() ? -1 : stbtt_GetFontOffsetForIndex(L.data.data(), 0);
+    const int off = L.data.empty() ? -1 : stbtt_GetFontOffsetForIndex(L.data.data(), ttcIndex);
     L.ok = off >= 0 && stbtt_InitFont(&L.info, L.data.data(), off);
     return L.ok ? &L : nullptr;
+}
+
+// after PhotoCraft (crates/text/src/fonts.rs FaceInfo, crates/ui-egui/src/tools/type_tool/fonts.rs style_names):
+// scan installed font files and TTC collections, grouping faces by OpenType typographic family (name 16 / 1)
+// and sorting styles lightest weight first, upright before italic.
+static std::string fontLower(std::string s) {
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+static std::string fontNormPath(std::string p) {
+    for (char& c : p) { if (c == '\\') c = '/'; c = (char)tolower((unsigned char)c); }
+    return p;
+}
+const std::vector<FontFamilyInfo>& systemFontFamilies() {
+    static std::vector<FontFamilyInfo> families;
+    static bool done = false;
+    if (done) return families;
+    done = true;
+    std::vector<fs::path> dirs;
+    if (const char* w = std::getenv("WINDIR")) dirs.push_back(fs::path(w) / "Fonts");
+    if (const char* l = std::getenv("LOCALAPPDATA")) dirs.push_back(fs::path(l) / "Microsoft" / "Windows" / "Fonts");
+    dirs.push_back("/usr/share/fonts"); dirs.push_back("/usr/local/share/fonts");
+    std::map<std::string, std::vector<FontFaceInfo>> grouped;
+    std::map<std::string, std::string> canonicalName;
+    std::error_code ec;
+    for (const auto& d : dirs) {
+        for (auto it = fs::recursive_directory_iterator(d, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            std::string ext = fontLower(it->path().extension().u8string());
+            if (ext != ".ttf" && ext != ".otf" && ext != ".ttc") continue;
+            std::ifstream f(it->path(), std::ios::binary | std::ios::ate);
+            if (!f) continue;
+            const std::streamoff sz = f.tellg();
+            if (sz <= 0 || sz > 64 * 1024 * 1024) continue;
+            std::vector<unsigned char> data((size_t)sz);
+            f.seekg(0); f.read((char*)data.data(), sz);
+            if (!f) continue;
+            const int nFaces = std::clamp(stbtt_GetNumberOfFonts(data.data()), 0, 32);
+            const std::string basePath = it->path().u8string();
+            for (int fiIdx = 0; fiIdx < nFaces; ++fiIdx) {
+                const int off = stbtt_GetFontOffsetForIndex(data.data(), fiIdx);
+                stbtt_fontinfo fi;
+                if (off < 0 || !stbtt_InitFont(&fi, data.data(), off)) continue;
+                auto getName = [&](int id) {
+                    int len = 0;
+                    const char* n = stbtt_GetFontNameString(&fi, &len, STBTT_PLATFORM_ID_MICROSOFT, STBTT_MS_EID_UNICODE_BMP, STBTT_MS_LANG_ENGLISH, id);
+                    std::string o;
+                    for (int i = 0; n && i + 1 < len; i += 2) {
+                        const int c = ((unsigned char)n[i] << 8) | (unsigned char)n[i + 1];
+                        if (c >= 32 && c < 127) o += (char)c;
+                    }
+                    return o;
+                };
+                std::string fam = getName(16);
+                if (fam.empty()) fam = getName(1);
+                if (fam.empty()) fam = it->path().stem().u8string();
+                std::string sty = getName(17);
+                if (sty.empty()) sty = getName(2);
+                if (sty.empty()) sty = "Regular";
+                int weight = 400;
+                bool italic = false;
+                const stbtt_uint32 os2 = stbtt__find_table(fi.data, fi.fontstart, "OS/2");
+                if (os2 && os2 + 64 <= data.size()) {
+                    const int w = ttUSHORT(data.data() + os2 + 4);
+                    if (w >= 100 && w <= 1000) weight = w;
+                    const int sel = ttUSHORT(data.data() + os2 + 62);
+                    italic = (sel & 1) != 0 || (sel & 512) != 0;
+                }
+                const std::string styLow = fontLower(sty);
+                if (styLow.find("italic") != std::string::npos || styLow.find("oblique") != std::string::npos) italic = true;
+                const std::string key = fontLower(fam);
+                if (canonicalName.find(key) == canonicalName.end()) canonicalName[key] = fam;
+                const std::string facePath = fiIdx == 0 ? basePath : (basePath + "#" + std::to_string(fiIdx));
+                grouped[key].push_back({facePath, canonicalName[key], sty, weight, italic, fiIdx});
+            }
+        }
+        ec.clear();
+    }
+    for (auto& kv : grouped) {
+        auto& faces = kv.second;
+        std::sort(faces.begin(), faces.end(), [](const FontFaceInfo& a, const FontFaceInfo& b) {
+            if (a.weight != b.weight) return a.weight < b.weight;
+            if (a.italic != b.italic) return !a.italic && b.italic;
+            return a.style < b.style;
+        });
+        std::vector<FontFaceInfo> dedup;
+        for (auto& face : faces) {
+            const bool exists = std::any_of(dedup.begin(), dedup.end(),
+                [&](const FontFaceInfo& e) { return fontLower(e.style) == fontLower(face.style); });
+            if (!exists) dedup.push_back(std::move(face));
+        }
+        if (!dedup.empty()) families.push_back({canonicalName[kv.first], std::move(dedup)});
+    }
+    std::sort(families.begin(), families.end(), [](const FontFamilyInfo& a, const FontFamilyInfo& b) {
+        return fontLower(a.family) < fontLower(b.family);
+    });
+    return families;
+}
+std::string fontFamilyOf(const std::string& path) {
+    const std::string target = fontNormPath(path.empty() ? defaultFont() : path);
+    for (const auto& fam : systemFontFamilies()) {
+        for (const auto& face : fam.faces) {
+            if (fontNormPath(face.path) == target) return fam.family;
+        }
+    }
+    return "Segoe UI";
+}
+std::string fontStyleOf(const std::string& path) {
+    const std::string target = fontNormPath(path.empty() ? defaultFont() : path);
+    for (const auto& fam : systemFontFamilies()) {
+        for (const auto& face : fam.faces) {
+            if (fontNormPath(face.path) == target) return face.style;
+        }
+    }
+    return "Regular";
+}
+std::vector<std::string> fontStylesForFamily(const std::string& family) {
+    const std::string key = fontLower(family);
+    for (const auto& fam : systemFontFamilies()) {
+        if (fontLower(fam.family) == key) {
+            std::vector<std::string> out;
+            out.reserve(fam.faces.size());
+            for (const auto& face : fam.faces) out.push_back(face.style);
+            if (!out.empty()) return out;
+        }
+    }
+    return {"Regular"};
+}
+std::string fontPathForFamilyStyle(const std::string& family, const std::string& style) {
+    const std::string fkey = fontLower(family), skey = fontLower(style);
+    for (const auto& fam : systemFontFamilies()) {
+        if (fontLower(fam.family) != fkey) continue;
+        for (const auto& face : fam.faces) {
+            if (fontLower(face.style) == skey) return face.path;
+        }
+        for (const auto& face : fam.faces) {
+            if (fontLower(face.style) == "regular") return face.path;
+        }
+        if (!fam.faces.empty()) return fam.faces.front().path;
+    }
+    return defaultFont();
+}
+
+// after PhotoCraft (crates/text/src/fonts.rs feature_records, crates/text/src/layout/style.rs):
+// OpenType GSUB FeatureList inspection and LookupType 1 (Single) + LookupType 4 (Ligature) shaping.
+static uint16_t otBe16(const unsigned char* p, size_t len, size_t off) {
+    return off + 2 <= len ? (uint16_t)((p[off] << 8) | p[off + 1]) : 0;
+}
+static uint32_t otBe32(const unsigned char* p, size_t len, size_t off) {
+    return off + 4 <= len ? (((uint32_t)p[off] << 24) | ((uint32_t)p[off + 1] << 16) | ((uint32_t)p[off + 2] << 8) | p[off + 3]) : 0;
+}
+static int gsubCoverageIndex(const unsigned char* d, size_t len, size_t covOff, uint16_t glyph) {
+    if (covOff + 4 > len) return -1;
+    const uint16_t fmt = otBe16(d, len, covOff);
+    const uint16_t cnt = otBe16(d, len, covOff + 2);
+    if (fmt == 1) {
+        if (covOff + 4 + (size_t)cnt * 2 > len) return -1;
+        int lo = 0, hi = (int)cnt - 1;
+        while (lo <= hi) {
+            const int mid = (lo + hi) / 2;
+            const uint16_t g = otBe16(d, len, covOff + 4 + (size_t)mid * 2);
+            if (g == glyph) return mid;
+            if (g < glyph) lo = mid + 1; else hi = mid - 1;
+        }
+    } else if (fmt == 2) {
+        if (covOff + 4 + (size_t)cnt * 6 > len) return -1;
+        int lo = 0, hi = (int)cnt - 1;
+        while (lo <= hi) {
+            const int mid = (lo + hi) / 2;
+            const size_t ro = covOff + 4 + (size_t)mid * 6;
+            const uint16_t g0 = otBe16(d, len, ro), g1 = otBe16(d, len, ro + 2), startIdx = otBe16(d, len, ro + 4);
+            if (glyph >= g0 && glyph <= g1) return (int)startIdx + (int)(glyph - g0);
+            if (glyph < g0) hi = mid - 1; else lo = mid + 1;
+        }
+    }
+    return -1;
+}
+static void gsubCollectLookups(const Loaded& loaded, const std::vector<std::string>& tags, std::vector<uint16_t>& outLookups) {
+    outLookups.clear();
+    if (tags.empty()) return;
+    const unsigned char* d = loaded.data.data();
+    const size_t len = loaded.data.size();
+    const stbtt_uint32 gsub = stbtt__find_table(loaded.info.data, loaded.info.fontstart, "GSUB");
+    if (!gsub || (size_t)gsub + 10 > len) return;
+    const size_t featList = (size_t)gsub + otBe16(d, len, (size_t)gsub + 6);
+    if (featList + 2 > len) return;
+    const uint16_t featCount = otBe16(d, len, featList);
+    if (featList + 2 + (size_t)featCount * 6 > len) return;
+    for (uint16_t i = 0; i < featCount; ++i) {
+        const size_t rec = featList + 2 + (size_t)i * 6;
+        const std::string tag((const char*)(d + rec), 4);
+        if (std::find(tags.begin(), tags.end(), tag) == tags.end()) continue;
+        const size_t fOff = featList + otBe16(d, len, rec + 4);
+        if (fOff + 4 > len) continue;
+        const uint16_t lCnt = otBe16(d, len, fOff + 2);
+        if (fOff + 4 + (size_t)lCnt * 2 > len) continue;
+        for (uint16_t k = 0; k < lCnt; ++k) outLookups.push_back(otBe16(d, len, fOff + 4 + (size_t)k * 2));
+    }
+    std::sort(outLookups.begin(), outLookups.end());
+    outLookups.erase(std::unique(outLookups.begin(), outLookups.end()), outLookups.end());
+}
+bool fontHasOpenTypeFeature(const std::string& path, const std::string& tag) {
+    if (tag.size() != 4) return false;
+    Loaded* loaded = fontFor(path.empty() ? defaultFont() : path);
+    if (!loaded) return false;
+    std::vector<uint16_t> lookups;
+    gsubCollectLookups(*loaded, {tag}, lookups);
+    return !lookups.empty();
+}
+static bool gsubApplySingleSubtable(const unsigned char* d, size_t len, size_t subOff, uint16_t& glyph) {
+    if (subOff + 6 > len) return false;
+    const uint16_t fmt = otBe16(d, len, subOff);
+    const size_t cov = subOff + otBe16(d, len, subOff + 2);
+    const int ci = gsubCoverageIndex(d, len, cov, glyph);
+    if (ci < 0) return false;
+    if (fmt == 1) {
+        const int16_t delta = (int16_t)otBe16(d, len, subOff + 4);
+        glyph = (uint16_t)((int)glyph + (int)delta);
+        return true;
+    }
+    if (fmt == 2) {
+        const uint16_t cnt = otBe16(d, len, subOff + 4);
+        if (ci < (int)cnt && subOff + 6 + (size_t)ci * 2 + 2 <= len) {
+            glyph = otBe16(d, len, subOff + 6 + (size_t)ci * 2);
+            return true;
+        }
+    }
+    return false;
+}
+static bool gsubApplyLigatureSubtable(const unsigned char* d, size_t len, size_t subOff,
+                                      const std::vector<uint16_t>& glyphs, size_t pos,
+                                      uint16_t& outLig, size_t& outConsumed) {
+    if (subOff + 6 > len || otBe16(d, len, subOff) != 1) return false;
+    const size_t cov = subOff + otBe16(d, len, subOff + 2);
+    const int ci = gsubCoverageIndex(d, len, cov, glyphs[pos]);
+    if (ci < 0) return false;
+    const uint16_t setCnt = otBe16(d, len, subOff + 4);
+    if (ci >= (int)setCnt || subOff + 6 + (size_t)ci * 2 + 2 > len) return false;
+    const size_t setOff = subOff + otBe16(d, len, subOff + 6 + (size_t)ci * 2);
+    if (setOff + 2 > len) return false;
+    const uint16_t ligCnt = otBe16(d, len, setOff);
+    for (uint16_t li = 0; li < ligCnt; ++li) {
+        if (setOff + 2 + (size_t)li * 2 + 2 > len) break;
+        const size_t ligOff = setOff + otBe16(d, len, setOff + 2 + (size_t)li * 2);
+        if (ligOff + 4 > len) continue;
+        const uint16_t ligGlyph = otBe16(d, len, ligOff);
+        const uint16_t compCnt = otBe16(d, len, ligOff + 2);
+        if (compCnt < 2 || pos + compCnt > glyphs.size()) continue;
+        if (ligOff + 4 + (size_t)(compCnt - 1) * 2 > len) continue;
+        bool match = true;
+        for (uint16_t c = 1; c < compCnt; ++c) {
+            if (glyphs[pos + c] != otBe16(d, len, ligOff + 4 + (size_t)(c - 1) * 2)) { match = false; break; }
+        }
+        if (match) { outLig = ligGlyph; outConsumed = compCnt; return true; }
+    }
+    return false;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/type_extra_cmds.rs feature_on, set_feature, numerals_style_of, apply_numerals)
+bool textFeatureOn(const TextStyle& st, const std::string& tag) {
+    if (tag == "liga") return st.ligatures;
+    if (tag == "dlig") return st.discretionaryLigatures;
+    for (const auto& f : st.features) if (f.tag == tag && f.value > 0) return true;
+    return false;
+}
+void textSetFeature(TextStyle& st, const std::string& tag, bool on) {
+    if (tag == "liga") { st.ligatures = on; return; }
+    if (tag == "dlig") { st.discretionaryLigatures = on; return; }
+    st.features.erase(std::remove_if(st.features.begin(), st.features.end(), [&](const FontFeature& f) { return f.tag == tag; }), st.features.end());
+    if (on) st.features.push_back({tag, 1});
+}
+bool textFeatureOnAt(const Text& t, size_t ci, const std::string& tag) {
+    const auto styles = t.characterStyles();
+    if (styles.empty()) {
+        const auto runs = t.normalizedRuns();
+        return !runs.empty() && textFeatureOn(runs.front().style, tag);
+    }
+    return textFeatureOn(styles[std::min(ci, styles.size() - 1)], tag);
+}
+static std::vector<const char*> numeralTagsFor(NumeralsStyle style) {
+    switch (style) {
+        case NumeralsStyle::Default: return {};
+        case NumeralsStyle::Lining: return {"lnum"};
+        case NumeralsStyle::Oldstyle: return {"onum"};
+        case NumeralsStyle::Proportional: return {"pnum"};
+        case NumeralsStyle::Tabular: return {"tnum"};
+        case NumeralsStyle::ProportionalLining: return {"pnum", "lnum"};
+        case NumeralsStyle::TabularLining: return {"tnum", "lnum"};
+        case NumeralsStyle::ProportionalOldstyle: return {"pnum", "onum"};
+        case NumeralsStyle::TabularOldstyle: return {"tnum", "onum"};
+    }
+    return {};
+}
+std::optional<NumeralsStyle> textNumeralsStyleOf(const TextStyle& st) {
+    static const char* kAllNumTags[4] = {"lnum", "onum", "pnum", "tnum"};
+    for (int i = 0; i <= (int)NumeralsStyle::TabularOldstyle; ++i) {
+        const auto candidate = (NumeralsStyle)i;
+        const auto want = numeralTagsFor(candidate);
+        bool ok = true;
+        for (const char* tag : kAllNumTags) {
+            const bool expect = std::any_of(want.begin(), want.end(), [&](const char* w) { return std::strcmp(w, tag) == 0; });
+            if (textFeatureOn(st, tag) != expect) { ok = false; break; }
+        }
+        if (ok) return candidate;
+    }
+    return std::nullopt;
+}
+std::optional<NumeralsStyle> textNumeralsStyleAt(const Text& t, size_t ci) {
+    const auto styles = t.characterStyles();
+    if (styles.empty()) {
+        const auto runs = t.normalizedRuns();
+        return runs.empty() ? std::nullopt : textNumeralsStyleOf(runs.front().style);
+    }
+    return textNumeralsStyleOf(styles[std::min(ci, styles.size() - 1)]);
+}
+void textApplyNumerals(TextStyle& st, NumeralsStyle style) {
+    static const char* kAllNumTags[4] = {"lnum", "onum", "pnum", "tnum"};
+    const auto want = numeralTagsFor(style);
+    for (const char* tag : kAllNumTags) {
+        const bool on = std::any_of(want.begin(), want.end(), [&](const char* w) { return std::strcmp(w, tag) == 0; });
+        textSetFeature(st, tag, on);
+    }
+}
+template <class Fn>
+static bool textMutateStyleRange(Text& t, size_t start, size_t end, const Fn& fn) {
+    auto styles = t.characterStyles();
+    if (styles.empty()) {
+        auto runs = t.normalizedRuns();
+        if (runs.empty()) return false;
+        TextStyle before = runs.front().style;
+        fn(runs.front().style);
+        if (runs.front().style == before) return false;
+        t.runs = std::move(runs);
+        t.syncSummary();
+        return true;
+    }
+    if (start > end) std::swap(start, end);
+    start = std::min(start, styles.size());
+    end = std::min(end, styles.size());
+    if (start == end) { start = 0; end = styles.size(); }
+    bool changed = false;
+    for (size_t i = start; i < end; ++i) {
+        TextStyle before = styles[i];
+        fn(styles[i]);
+        if (!(styles[i] == before)) changed = true;
+    }
+    if (!changed) return false;
+    std::vector<size_t> offsets;
+    size_t byte = 0;
+    while (byte < t.str.size()) {
+        offsets.push_back(byte);
+        size_t len = 0;
+        utf8CodePoint(t.str, byte, len);
+        byte += std::max<size_t>(1, len);
+    }
+    t.runs.clear();
+    for (size_t i = 0; i < styles.size() && i < offsets.size(); ++i) {
+        const size_t len = (i + 1 < offsets.size() ? offsets[i + 1] : t.str.size()) - offsets[i];
+        if (!t.runs.empty() && t.runs.back().style == styles[i]) t.runs.back().bytes += len;
+        else t.runs.push_back({len, styles[i]});
+    }
+    t.syncSummary();
+    return true;
+}
+bool textSetOpenTypeFeature(Text& t, size_t start, size_t end, const std::string& tag, bool on) {
+    return textMutateStyleRange(t, start, end, [&](TextStyle& st) { textSetFeature(st, tag, on); });
+}
+bool textSetOpenTypeNumerals(Text& t, size_t start, size_t end, NumeralsStyle style) {
+    return textMutateStyleRange(t, start, end, [&](TextStyle& st) { textApplyNumerals(st, style); });
 }
 // The OS/2 table stores strikeout size and position in font units. stb exposes the matching
 // underline metrics from the post table, so both decorations use the font's own measurements.
@@ -453,8 +864,8 @@ static std::pair<int,int> strikeMetrics(Loaded& loaded) {
 }
 
 // Keep the source character index with each glyph; wrapped lines must still resolve the
-// character style that was attached before layout.
-struct TextGlyph { int codepoint = 0; size_t character = 0; float sizeScale = 1.0f; size_t byteStart = 0, byteEnd = 0; };
+// character style that was attached before layout. `glyphId >= 0` holds an OpenType GSUB-shaped glyph.
+struct TextGlyph { int codepoint = 0; size_t character = 0; float sizeScale = 1.0f; size_t byteStart = 0, byteEnd = 0; int glyphId = -1; };
 static const TextStyle& styleForCharacter(const std::vector<TextStyle>& styles, size_t character, const TextStyle& fallback) {
     return character < styles.size() ? styles[character] : fallback;
 }
@@ -498,18 +909,131 @@ static float glyphAdvance(const TextGlyph& glyph, const TextGlyph* next, const s
     if (!loaded) return 0;
     const float size = std::max(1.0f, style.size*glyph.sizeScale);
     const float scale = stbtt_ScaleForPixelHeight(&loaded->info, size);
+    const int gid = glyph.glyphId >= 0 ? glyph.glyphId : stbtt_FindGlyphIndex(&loaded->info, glyph.codepoint);
     int advance = 0, bearing = 0;
-    stbtt_GetCodepointHMetrics(&loaded->info, glyph.codepoint, &advance, &bearing);
+    stbtt_GetGlyphHMetrics(&loaded->info, gid, &advance, &bearing);
     float kern = next && next->codepoint!='\t' && glyph.codepoint!='\t' ? style.kern / 1000.0f * size : 0.0f;
     if (next && next->codepoint!='\t' && glyph.codepoint!='\t' && !style.kerningOff) {
         const TextStyle& nextStyle = styleForCharacter(styles, next->character, fallback);
         const std::string& font = style.font.empty() ? fallbackFont : style.font;
         const std::string& nextFont = nextStyle.font.empty() ? fallbackFont : nextStyle.font;
-        if (font == nextFont && style.size == nextStyle.size)
-            kern += stbtt_GetCodepointKernAdvance(&loaded->info, glyph.codepoint, next->codepoint) * scale;
+        if (font == nextFont && style.size == nextStyle.size) {
+            const int nextGid = next->glyphId >= 0 ? next->glyphId : stbtt_FindGlyphIndex(&loaded->info, next->codepoint);
+            kern += stbtt_GetGlyphKernAdvance(&loaded->info, gid, nextGid) * scale;
+        }
     }
     const float horizontalScale=std::isfinite(style.horizontalScale)&&style.horizontalScale>0?style.horizontalScale:1.0f;
     return (advance * scale + kern + style.tracking / 1000.0f * size) * horizontalScale;
+}
+
+// after PhotoCraft (crates/text/src/layout/style.rs): apply active OpenType GSUB Single (Type 1)
+// and Ligature (Type 4) lookups per same-font/same-style run on a paragraph's glyphs.
+static void gsubShapeGlyphs(std::vector<TextGlyph>& line, const std::vector<TextStyle>& styles,
+                            const TextStyle& fallback, const std::string& fallbackFont) {
+    if (line.empty()) return;
+    std::vector<TextGlyph> out;
+    out.reserve(line.size());
+    size_t i = 0;
+    while (i < line.size()) {
+        const TextStyle& st = styleForCharacter(styles, line[i].character, fallback);
+        Loaded* loaded = fontForCodepoint(fontForStyle(st, fallbackFont), line[i].codepoint);
+        size_t j = i + 1;
+        while (j < line.size()) {
+            const TextStyle& st2 = styleForCharacter(styles, line[j].character, fallback);
+            if (!(st2 == st) || line[j].sizeScale != line[i].sizeScale) break;
+            if (fontForCodepoint(fontForStyle(st2, fallbackFont), line[j].codepoint) != loaded) break;
+            ++j;
+        }
+        std::vector<std::string> tags;
+        if (st.ligatures) { tags.push_back("liga"); tags.push_back("clig"); }
+        if (st.discretionaryLigatures) tags.push_back("dlig");
+        for (const auto& f : st.features) if (f.value > 0 && f.tag.size() == 4) tags.push_back(f.tag);
+        std::vector<uint16_t> lookups;
+        if (loaded && !tags.empty()) gsubCollectLookups(*loaded, tags, lookups);
+        if (!loaded || lookups.empty()) {
+            for (size_t k = i; k < j; ++k) out.push_back(line[k]);
+            i = j;
+            continue;
+        }
+        const unsigned char* d = loaded->data.data();
+        const size_t len = loaded->data.size();
+        const stbtt_uint32 gsub = stbtt__find_table(loaded->info.data, loaded->info.fontstart, "GSUB");
+        const size_t lookupList = gsub && (size_t)gsub + 10 <= len ? (size_t)gsub + otBe16(d, len, (size_t)gsub + 8) : 0;
+        const uint16_t lookupCount = lookupList && lookupList + 2 <= len ? otBe16(d, len, lookupList) : 0;
+        std::vector<TextGlyph> run(line.begin() + (std::ptrdiff_t)i, line.begin() + (std::ptrdiff_t)j);
+        std::vector<uint16_t> gids(run.size());
+        for (size_t k = 0; k < run.size(); ++k) {
+            const int g = run[k].glyphId >= 0 ? run[k].glyphId : stbtt_FindGlyphIndex(&loaded->info, run[k].codepoint);
+            gids[k] = (uint16_t)std::clamp(g, 0, 65535);
+            run[k].glyphId = gids[k];
+        }
+        for (uint16_t li : lookups) {
+            if (li >= lookupCount || lookupList + 2 + (size_t)li * 2 + 2 > len) continue;
+            const size_t lOff = lookupList + otBe16(d, len, lookupList + 2 + (size_t)li * 2);
+            if (lOff + 6 > len) continue;
+            const uint16_t lType = otBe16(d, len, lOff);
+            const uint16_t subCnt = otBe16(d, len, lOff + 4);
+            if (lOff + 6 + (size_t)subCnt * 2 > len) continue;
+            auto resolveSub = [&](uint16_t s, uint16_t& effType, size_t& effOff) -> bool {
+                const size_t so = lOff + otBe16(d, len, lOff + 6 + (size_t)s * 2);
+                if (lType == 7) {
+                    if (so + 8 > len || otBe16(d, len, so) != 1) return false;
+                    effType = otBe16(d, len, so + 2);
+                    effOff = so + otBe32(d, len, so + 4);
+                } else {
+                    effType = lType;
+                    effOff = so;
+                }
+                return effOff < len;
+            };
+            // Check effective type of first subtable
+            uint16_t firstType = 0; size_t firstOff = 0;
+            if (!subCnt || !resolveSub(0, firstType, firstOff)) continue;
+            if (firstType == 1) {
+                for (size_t k = 0; k < run.size(); ++k) {
+                    for (uint16_t s = 0; s < subCnt; ++s) {
+                        uint16_t et = 0; size_t eo = 0;
+                        if (resolveSub(s, et, eo) && et == 1 && gsubApplySingleSubtable(d, len, eo, gids[k])) {
+                            run[k].glyphId = gids[k];
+                            break;
+                        }
+                    }
+                }
+            } else if (firstType == 4 && run.size() >= 2) {
+                std::vector<TextGlyph> nextRun;
+                std::vector<uint16_t> nextGids;
+                nextRun.reserve(run.size()); nextGids.reserve(gids.size());
+                for (size_t k = 0; k < run.size(); ) {
+                    uint16_t lig = 0; size_t consumed = 0;
+                    bool applied = false;
+                    for (uint16_t s = 0; s < subCnt; ++s) {
+                        uint16_t et = 0; size_t eo = 0;
+                        if (resolveSub(s, et, eo) && et == 4 && gsubApplyLigatureSubtable(d, len, eo, gids, k, lig, consumed)) {
+                            applied = true;
+                            break;
+                        }
+                    }
+                    if (applied && consumed >= 2 && k + consumed <= run.size()) {
+                        TextGlyph merged = run[k];
+                        merged.byteEnd = run[k + consumed - 1].byteEnd;
+                        merged.glyphId = lig;
+                        nextRun.push_back(merged);
+                        nextGids.push_back(lig);
+                        k += consumed;
+                    } else {
+                        nextRun.push_back(run[k]);
+                        nextGids.push_back(gids[k]);
+                        ++k;
+                    }
+                }
+                run.swap(nextRun);
+                gids.swap(nextGids);
+            }
+        }
+        for (auto& g : run) out.push_back(g);
+        i = j;
+    }
+    line.swap(out);
 }
 // after PhotoCraft (crates/text/src/layout/paragraphs.rs next_tab_stop): tabs advance to
 // Photoshop's 36 point stops measured from the paragraph edge or point-text anchor.
@@ -1309,6 +1833,7 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
                 }
             }
             bidiResolveParagraph(lines[pi], dir, paraBaseLevel[pi], charBidiLevel, charBidiClass);
+            gsubShapeGlyphs(lines[pi], styles, fallback, t.font);
         }
     }
     const std::optional<AreaShape> areaShape = (t.areaText && !t.pathText)
@@ -1324,17 +1849,18 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
                     size_t characterIndex,float advanceWidth,int strikePosition,int strikeSize,
                     float horizontalScale, float verticalScale, float baselineShift, bool shiftAlongX,
                     bool fauxBold, bool fauxItalic, bool underline, bool strikethrough,
-                    float pathCenter = std::numeric_limits<float>::quiet_NaN()) {   // one glyph, its origin at (gx, gy) (the baseline)
+                    float pathCenter = std::numeric_limits<float>::quiet_NaN(), int glyphId = -1) {   // one glyph, its origin at (gx, gy) (the baseline)
         if (!rasterize) return;
         if (cp == 0x200E || cp == 0x200F || cp == 0x061C) return;
         const float sx = gx - std::floor(gx);
         int x0, y0, x1, y1;
         const float rasterScaleX=glyphScale*horizontalScale,rasterScaleY=glyphScale*verticalScale;
-        stbtt_GetCodepointBitmapBoxSubpixel(glyphFi, cp, rasterScaleX, rasterScaleY, sx, 0, &x0, &y0, &x1, &y1);
+        const int gid = glyphId >= 0 ? glyphId : stbtt_FindGlyphIndex(glyphFi, cp);
+        stbtt_GetGlyphBitmapBoxSubpixel(glyphFi, gid, rasterScaleX, rasterScaleY, sx, 0, &x0, &y0, &x1, &y1);
         const int bw = x1 - x0, bh = y1 - y0;
         if (bw <= 0 || bh <= 0) return;
         std::vector<unsigned char> bm((size_t)bw * bh);
-        stbtt_MakeCodepointBitmapSubpixel(glyphFi, bm.data(), bw, bh, bw, rasterScaleX, rasterScaleY, sx, 0, cp);
+        stbtt_MakeGlyphBitmapSubpixel(glyphFi, bm.data(), bw, bh, bw, rasterScaleX, rasterScaleY, sx, 0, gid);
         int italicLeft=0,italicRight=0;
         const float shear=fauxItalic?std::tan(12.0f*0.017453292519943295f):0.0f;
         if(fauxItalic){
@@ -1736,9 +2262,11 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
                         const float vs = std::isfinite(st.verticalScale) && st.verticalScale > 0 ? st.verticalScale : 1.0f;
                         const auto strike = strikeMetrics(*glyphFont);
                         const int drawCp = rtl ? bidiMirror(L[i].codepoint) : L[i].codepoint;
+                        const int drawGid = (rtl && drawCp != L[i].codepoint) ? -1 : L[i].glyphId;
                         blit(drawCp, t.x + localX, t.y + localY, &glyphFont->info, scaleForGlyph(L[i]), st.size * L[i].sizeScale, L[i].character, adv,
                              strike.first, strike.second, hs, vs, st.baselineShift * pointsToPixels, false,
-                             st.bold, st.italic, st.underline, st.strikethrough);
+                             st.bold, st.italic, st.underline, st.strikethrough,
+                             std::numeric_limits<float>::quiet_NaN(), drawGid);
                         localX += adv;
                     }
                 } else {
@@ -1883,9 +2411,10 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
                 const float verticalScale=std::isfinite(style.verticalScale)&&style.verticalScale>0?style.verticalScale:1.0f;
                 const auto strike=strikeMetrics(*glyphFont);
                 const int drawCp = rtl ? bidiMirror(L[i].codepoint) : L[i].codepoint;
+                const int drawGid = (rtl && drawCp != L[i].codepoint) ? -1 : L[i].glyphId;
                 blit(drawCp, gx, gy, &glyphFont->info, scaleForGlyph(L[i]),style.size*L[i].sizeScale,L[i].character,adv,strike.first,strike.second,horizontalScale,verticalScale,
                      style.baselineShift*pointsToPixels,false,style.bold,style.italic,style.underline,style.strikethrough,
-                     pathOn ? gx - t.x + adv * 0.5f : std::numeric_limits<float>::quiet_NaN());
+                     pathOn ? gx - t.x + adv * 0.5f : std::numeric_limits<float>::quiet_NaN(), drawGid);
                 gx += adv;
             }
             // an empty line still takes room in the box

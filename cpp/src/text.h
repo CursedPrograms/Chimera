@@ -9,9 +9,18 @@
 #include <utility>
 #include <vector>
 
-// after PhotoCraft (crates/doc/src/text.rs CharStyle): per-run settings stay editable even
-// when the renderer has not yet applied a particular character attribute.
+// after PhotoCraft (crates/doc/src/text.rs FontFeature, CharStyle): per-run settings stay editable
+// including OpenType feature toggles and numeral styles.
 enum class TextCaps : uint8_t { Normal = 0, Small = 1, All = 2 };
+struct FontFeature {
+    std::string tag;
+    uint32_t value = 1;
+    bool operator==(const FontFeature& o) const { return tag == o.tag && value == o.value; }
+};
+enum class NumeralsStyle : uint8_t {
+    Default = 0, Lining, Oldstyle, Proportional, Tabular,
+    ProportionalLining, TabularLining, ProportionalOldstyle, TabularOldstyle
+};
 struct TextStyle {
     std::string font;
     float size = 48, tracking = 0, leading = 1.2f;
@@ -20,11 +29,14 @@ struct TextStyle {
     bool kerningOff = false;
     TextCaps caps = TextCaps::Normal;
     bool bold = false, italic = false, underline = false, strikethrough = false;
+    bool ligatures = true, discretionaryLigatures = false;
+    std::vector<FontFeature> features;
     bool operator==(const TextStyle& o) const {
         return font == o.font && size == o.size && tracking == o.tracking && leading == o.leading &&
             baselineShift == o.baselineShift && horizontalScale == o.horizontalScale && verticalScale == o.verticalScale &&
             kern == o.kern && kerningOff == o.kerningOff && caps == o.caps &&
-            bold == o.bold && italic == o.italic && underline == o.underline && strikethrough == o.strikethrough;
+            bold == o.bold && italic == o.italic && underline == o.underline && strikethrough == o.strikethrough &&
+            ligatures == o.ligatures && discretionaryLigatures == o.discretionaryLigatures && features == o.features;
     }
 };
 struct TextRun { size_t bytes = 0; TextStyle style; };
@@ -87,6 +99,33 @@ struct Text {
 struct FontFile { std::string path, name; };
 const std::vector<FontFile>& systemFonts();
 std::string defaultFont();
+// after PhotoCraft (crates/text/src/fonts.rs FaceInfo, crates/ui-egui/src/tools/type_tool/fonts.rs):
+// system font faces grouped by OpenType typographic family with their styles sorted lightest first.
+struct FontFaceInfo {
+    std::string path, family, style;
+    int weight = 400;
+    bool italic = false;
+    int ttcIndex = 0;
+};
+struct FontFamilyInfo {
+    std::string family;
+    std::vector<FontFaceInfo> faces;
+};
+const std::vector<FontFamilyInfo>& systemFontFamilies();
+std::string fontFamilyOf(const std::string& path);
+std::string fontStyleOf(const std::string& path);
+std::vector<std::string> fontStylesForFamily(const std::string& family);
+std::string fontPathForFamilyStyle(const std::string& family, const std::string& style);
+bool fontHasOpenTypeFeature(const std::string& path, const std::string& tag);
+// after PhotoCraft (crates/engine/src/cmd/type_extra_cmds.rs feature_on, set_feature, numerals_style_of, apply_numerals)
+bool textFeatureOn(const TextStyle& st, const std::string& tag);
+void textSetFeature(TextStyle& st, const std::string& tag, bool on);
+bool textFeatureOnAt(const Text& t, size_t ci, const std::string& tag);
+std::optional<NumeralsStyle> textNumeralsStyleOf(const TextStyle& st);
+std::optional<NumeralsStyle> textNumeralsStyleAt(const Text& t, size_t ci);
+void textApplyNumerals(TextStyle& st, NumeralsStyle style);
+bool textSetOpenTypeFeature(Text& t, size_t start, size_t end, const std::string& tag, bool on);
+bool textSetOpenTypeNumerals(Text& t, size_t start, size_t end, NumeralsStyle style);
 
 // coverage (0..1) of the text over a w x h canvas; box: where it is (x0, y0, x1, y1), for picking and outlines
 bool textCoverage(const Text& t, int w, int h, std::vector<float>& cov, float box[4], float dpi = 72.0f);
