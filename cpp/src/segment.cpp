@@ -49,7 +49,7 @@ static bool fetchModel(const std::string& path, std::string& err) {
     return true;
 }
 
-static const OrtApi* loadOrt(std::string& err) {
+const OrtApi* loadOrt(std::string& err) {   // shared with style.cpp
     static const OrtApi* api = nullptr;
     static bool tried = false;
     if (tried) { if (!api) err = "ONNX Runtime (onnxruntime.dll) isn't next to Chimera"; return api; }

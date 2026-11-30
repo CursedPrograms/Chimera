@@ -6,6 +6,9 @@
 #include "fx.h"
 #include "bathos.h"
 #include "mimicplug.h"
+#include "style.h"
+#include <atomic>
+#include <thread>
 #include "inoculantplug.h"
 #include "changeling.h"
 #include "segment.h"
@@ -1417,6 +1420,98 @@ static void drawBathos() {
     ImGui::EndPopup();
 }
 
+// ---------- Filter > Style Transfer: repainted in a painting's style (four ready styles, or any picture's) ----------
+static bool stAsk = false;
+static int stSource = 0;                         // 0 the whole picture (merged), 1 this layer
+static Style::Options stOpt;
+static std::string stPicPath, stErr, stThreadErr;   // stThreadErr: the worker's, copied over when it's done
+static Image stPic;
+static std::thread stThread;
+static std::atomic<int> stState{0};              // 0 idle, 1 running, 2 done, 3 failed
+static Image stResult;
+static int stX = 0, stY = 0;
+static double stStarted = 0;
+
+static void styleStart() {
+    Image img;
+    if (stSource == 0) { img = Image(doc.w, doc.h); composite(doc, img, {0, 0, doc.w, doc.h}, false); stX = stY = 0; }
+    else {
+        const Layer& l = doc.cur();
+        img = l.img; stX = l.x; stY = l.y;
+        for (int y = 0; y < img.h; ++y) for (int x = 0; x < img.w; ++x) img.at(x, y)[3] = (uint8_t)(img.at(x, y)[3] * l.maskAt(x, y) / 255);
+    }
+    if (stThread.joinable()) stThread.join();
+    stErr.clear(); stThreadErr.clear(); stState = 1; stStarted = now();
+    stThread = std::thread([img = std::move(img)] {
+        Image out; std::string err;
+        const bool ok = Style::apply(img, out, stOpt, stOpt.style == Style::FROM_PICTURE ? &stPic : nullptr, err);
+        if (ok) stResult = std::move(out); else stThreadErr = err;
+        stState = ok ? 2 : 3;
+    });
+}
+
+static void drawStyle() {
+    if (stAsk) { stAsk = false; ImGui::OpenPopup("styletransfer"); }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("styletransfer", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) return;
+    if (stState == 2 || stState == 3) {
+        if (stThread.joinable()) stThread.join();
+        if (stState == 2) {
+            Layer l; l.name = std::string("Style: ") + Style::name(stOpt.style); l.img = std::move(stResult); l.x = stX; l.y = stY;
+            remember("Style Transfer");
+            addLayer(doc, std::move(l));
+            if (doc.hasSel()) { addMask(doc, 2); doc.editMask = false; }
+            changed();
+            say(std::string("Style Transfer (") + Style::name(stOpt.style) + "): a new layer");
+            stState = 0;
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
+        stErr = stThreadErr;
+        stState = 0;
+    }
+    const bool running = stState == 1;
+    ImGui::PushStyleColor(ImGuiCol_Text, col4(C_PINK)); ImGui::TextUnformatted("Style Transfer"); ImGui::PopStyleColor();
+    ImGui::SameLine(); ImGui::TextDisabled("repainted in a painting's style");
+    ImGui::Separator();
+    ImGui::BeginDisabled(running);
+    ImGui::PushItemWidth(260);
+    const char* sources[] = {"The whole picture (merged)", "This layer"};
+    ImGui::Combo("On", &stSource, sources, 2);
+    const char* names[Style::COUNT];
+    for (int i = 0; i < Style::COUNT; ++i) names[i] = Style::name(i);
+    ImGui::Combo("Style", &stOpt.style, names, Style::COUNT);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Candy, Mosaic, Rain Princess and Udnie are ready-made; From a picture takes the style of any picture you pick.");
+    if (stOpt.style == Style::FROM_PICTURE) {
+        if (ImGui::Button("Style picture...", ImVec2(130, 0))) {
+            const std::string f = fileDialog(false, "Pictures|*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.webp|", nullptr, stPicPath);
+            if (!f.empty()) { std::string err; Image im; if (loadImage(f, im, err)) { stPic = std::move(im); stPicPath = f; } else stErr = err; }
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", stPicPath.empty() ? "none yet" : u8path(stPicPath).filename().u8string().c_str());
+        ImGui::SliderFloat("Style scale", &stOpt.styleScale, 0.1f, 2.0f, "%.2f");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The style picture's size against the picture's: smaller gives finer patterns, bigger gives bolder ones.");
+    }
+    ImGui::SliderInt("Detail", &stOpt.detail, 256, 2048, "%d px");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("The size it paints at (the longest side): smaller makes bigger brush strokes and is quicker; it's scaled back up after.");
+    ImGui::SliderFloat("Strength", &stOpt.strength, 0.0f, 1.0f, "%.2f");
+    ImGui::SliderFloat("Keep colours", &stOpt.keepColours, 0.0f, 1.0f, "%.2f");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("0: the style's colours. 1: the picture's own colours, only the brushwork changes.");
+    ImGui::PopItemWidth();
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("%s", doc.hasSel() ? "It comes in as a new layer, masked to the selection." : "It comes in as a new layer.");
+    if (running) ImGui::Text("Painting... %.0f s (the first time fetches the style, a few MB)", now() - stStarted);
+    if (!stErr.empty()) ImGui::TextColored(col4(C_PINK), "%s", stErr.c_str());
+    ImGui::Separator();
+    if (running) ImGui::TextDisabled("It finishes by itself; the dialog closes when it's in.");
+    else {
+        if (ImGui::Button("Run", ImVec2(110, 0))) styleStart();
+        ImGui::SameLine();
+        if (ImGui::Button("Close", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
 // ---------- Filter > Mimic: one person's face onto the picture (Mimic, Atelier's face-swap app, as a plugin) ----------
 static bool mmAsk = false;
 static int mmSource = 0;
@@ -6191,6 +6286,8 @@ static void menus() {
         if (ImGui::BeginMenu("Changeling")) { changelingMenu(); ImGui::EndMenu(); }
         if (ImGui::BeginMenu("Bathos")) { bathosMenu(); ImGui::EndMenu(); }
         if (ImGui::BeginMenu("Mimic")) { mimicMenu(); ImGui::EndMenu(); }
+        if (item("Style Transfer...")) { stAsk = true; stErr.clear(); }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Repainted in a painting's style, as a new layer: four ready styles, or the style of any picture.");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("View")) {
@@ -6414,6 +6511,7 @@ void frame() {
     drawChangeling();
     drawBathos();
     drawMimic();
+    drawStyle();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -6489,6 +6587,26 @@ static bool jobRunning() { return !clOut.empty() || !btOut.empty() || !mmRun.out
 bool busy() { return jobRunning() || Changeling::stepsLoading(); }
 
 void script(const std::string& what) {
+    if (what == "style-transfer") {
+        // every style on the picture (the Candy result is the style picture for From a picture), each saved beside
+        // the work folder as style-<n>.png and added as a layer
+        Image src(doc.w, doc.h); composite(doc, src, {0, 0, doc.w, doc.h}, false);
+        bool all = true; Image candy;
+        for (int s = 0; s < Style::COUNT; ++s) {
+            Style::Options o; o.style = s; o.detail = 768;
+            Image out; std::string err; const double t0 = now();
+            const bool ok = Style::apply(src, out, o, s == Style::FROM_PICTURE ? &candy : nullptr, err);
+            fprintf(stderr, "style-transfer %s: %s in %.1f s %s\n", Style::name(s), ok ? "ok" : "FAILED", now() - t0, err.c_str());
+            if (!ok || out.w != src.w || out.h != src.h) { all = false; continue; }
+            if (s == Style::CANDY) candy = out;
+            Doc d = newDoc(out.w, out.h, false); d.layers[0].img = out;
+            std::string e2; saveImage(d, (u8path(Changeling::workDir()) / ("style-" + std::to_string(s) + ".png")).u8string(), e2);
+            Layer l; l.name = std::string("Style: ") + Style::name(s); l.img = std::move(out); addLayer(doc, std::move(l));
+        }
+        changed();
+        fprintf(stderr, "style-transfer: %s (pictures in %s)\n", all ? "passed" : "failed", Changeling::workDir().c_str());
+        return;
+    }
     if (what == "crop-handles") {
         Toolbar::select(Toolbar::CROP); syncTool();
         cropR[0]=doc.w*.2f; cropR[1]=doc.h*.2f; cropR[2]=doc.w*.8f; cropR[3]=doc.h*.8f;

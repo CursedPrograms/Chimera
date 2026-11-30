@@ -165,3 +165,5 @@ cpp/build-fresh/
 AGENTS.md
 READY.txt
 REVIEW.md
+tools/style/weights/
+tools/style/out/
