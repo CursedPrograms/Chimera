@@ -4,6 +4,7 @@
 #pragma once
 #include "shape.h"
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,6 +45,7 @@ struct Text {
     BezierPath path;                  // optional path the type follows, in canvas coordinates
     float pathStart = 0, pathEnd = -1; // path placement interval; a negative end follows the text length
     bool pathText = false, pathFlip = false;
+    bool areaText = false, areaEvenOdd = false; // area type: wraps inside closed subpaths of path (local text space)
     // Runs cover UTF-8 bytes; empty lists inherit the legacy layer-wide settings above.
     std::vector<TextRun> runs;
     std::vector<ParagraphRun> paragraphs;
@@ -76,6 +78,42 @@ std::string defaultFont();
 
 // coverage (0..1) of the text over a w x h canvas; box: where it is (x0, y0, x1, y1), for picking and outlines
 bool textCoverage(const Text& t, int w, int h, std::vector<float>& cov, float box[4], float dpi = 72.0f);
+struct TextLineInfo {
+    size_t startByte = 0, endByte = 0, paragraph = 0;
+    float x0 = 0, x1 = 0, baseline = 0, ascent = 0, descent = 0;
+};
+struct TextLayoutInfo {
+    std::vector<TextLineInfo> lines;
+    std::vector<std::pair<float, float>> glyphPos;
+};
+bool textLayout(const Text& t, TextLayoutInfo& out, float dpi = 72.0f);
+
+// after PhotoCraft (crates/text/src/area.rs): closed path flattened into edges for area type line fitting.
+struct AreaShape {
+    static constexpr size_t MAX_KNOTS = 4096;
+    static constexpr size_t MAX_EDGES = MAX_KNOTS * 17;
+    static constexpr size_t MAX_COMPONENTS = 4096;
+
+    struct Edge { float x0, y0, x1, y1, lo, hi; };
+    struct Component { int op; size_t start, end; float maxH; };
+
+    std::vector<Edge> edges;
+    std::vector<Component> comps;
+    bool evenOdd = false;
+    float bounds[4] = {0, 0, 0, 0};
+
+    static std::optional<AreaShape> create(const BezierPath& path, bool vertical, bool evenOdd = false, bool inverted = false);
+    std::vector<std::pair<float, float>> spans(float y0, float y1, float minWidth) const;
+    bool nextRow(float from, float ascent, float descent, float minWidth, float& outBaseline, std::vector<std::pair<float, float>>& outSpans) const;
+    bool contains(float x, float y) const;
+    bool containsPoint(float x, float y, bool vertical) const { return vertical ? contains(y, -x) : contains(x, y); }
+    static bool pathBounds(const BezierPath& path, float out[4]);
+    static std::vector<std::pair<float, float>> unionAll(std::vector<std::pair<float, float>> base, std::vector<std::pair<float, float>>& more);
+};
+
+// after PhotoCraft (crates/engine/src/cmd/type_area_cmds.rs fill_path and type_extra_cmds.rs detach_from_path)
+bool typeFillPath(Text& t, const BezierPath& source, bool evenOdd = false);
+bool typeDetachFromPath(Text& t);
 float textAdvance(const Text& t);     // the first line's advance in pixels, for path placement markers
 // after PhotoCraft (crates/text/src/layout/navigate.rs word_boundary): returns a character index.
 size_t textWordBoundary(const std::string& text, size_t index, bool forward);

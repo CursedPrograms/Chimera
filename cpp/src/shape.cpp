@@ -14,14 +14,19 @@ const char* shapeName(int k) {
 }
 
 std::string Shape::save() const {
+    bool hasOps = false;
+    for (const auto& sp : path) if (sp.op != PATH_COMBINE) { hasOps = true; break; }
     char b[320];
-    snprintf(b, sizeof b, "shape1 %d %g %g %g %g %g %d %g %g %d %d %g %g %g %g", kind, x0, y0, x1, y1, radius, sides, inner, weight,
+    snprintf(b, sizeof b, "%s %d %g %g %g %g %g %d %g %g %d %d %g %g %g %g", hasOps ? "shape2" : "shape1",
+             kind, x0, y0, x1, y1, radius, sides, inner, weight,
              fillOn ? 1 : 0, strokeOn ? 1 : 0, stroke[0], stroke[1], stroke[2], strokeWidth);
     std::string o = b;
-    if (kind == SHAPE_PATH) {   // then its path: subpaths, each "closed count" and its knots
+    if (kind == SHAPE_PATH) {   // then its path: subpaths, each "closed [op] count" and its knots
         o += " " + std::to_string(path.size());
         for (const auto& sp : path) {
-            o += " " + std::to_string(sp.closed ? 1 : 0) + " " + std::to_string(sp.knots.size());
+            o += " " + std::to_string(sp.closed ? 1 : 0);
+            if (hasOps) o += " " + std::to_string(sp.op);
+            o += " " + std::to_string(sp.knots.size());
             for (const auto& k : sp.knots) { snprintf(b, sizeof b, " %g %g %g %g %g %g %d", k.ax, k.ay, k.ix, k.iy, k.ox, k.oy, k.smooth ? 1 : 0); o += b; }
         }
     }
@@ -29,7 +34,10 @@ std::string Shape::save() const {
 }
 bool Shape::load(const std::string& blob) {
     int k = 0, f = 1, st = 0;
-    if (sscanf(blob.c_str(), "shape1 %d %f %f %f %f %f %d %f %f %d %d %f %f %f %f", &k, &x0, &y0, &x1, &y1, &radius, &sides, &inner, &weight,
+    const bool v2 = blob.rfind("shape2 ", 0) == 0;
+    const char* fmt = v2 ? "shape2 %d %f %f %f %f %f %d %f %f %d %d %f %f %f %f"
+                         : "shape1 %d %f %f %f %f %f %d %f %f %d %d %f %f %f %f";
+    if (sscanf(blob.c_str(), fmt, &k, &x0, &y0, &x1, &y1, &radius, &sides, &inner, &weight,
                &f, &st, &stroke[0], &stroke[1], &stroke[2], &strokeWidth) != 15) return false;
     kind = std::clamp(k, 0, SHAPE_COUNT - 1); fillOn = f != 0; strokeOn = st != 0;
     sides = std::clamp(sides, 3, 100);
@@ -39,7 +47,12 @@ bool Shape::load(const std::string& blob) {
         std::string w; for (int i = 0; i < 16 && (in >> w); ++i) {}   // past the fixed fields
         size_t n = 0; in >> n;
         for (size_t i = 0; i < n && in; ++i) {
-            Subpath sp; int c = 0; size_t m = 0; in >> c >> m; sp.closed = c != 0;
+            Subpath sp; int c = 0, op = PATH_COMBINE; size_t m = 0;
+            in >> c;
+            if (v2) in >> op;
+            in >> m;
+            sp.closed = c != 0;
+            sp.op = std::clamp(op, (int)PATH_COMBINE, (int)PATH_JOIN);
             for (size_t j = 0; j < m && in; ++j) { Knot kn; int sm = 0; in >> kn.ax >> kn.ay >> kn.ix >> kn.iy >> kn.ox >> kn.oy >> sm; kn.smooth = sm != 0; sp.knots.push_back(kn); }
             path.push_back(sp);
         }
@@ -110,6 +123,38 @@ std::vector<float> shapeOutline(const Shape& s) {
     }
     }
     return p;
+}
+
+BezierPath shapeToBezierPath(const Shape& s) {
+    if (s.kind == SHAPE_NONE) return {};
+    if (s.kind == SHAPE_PATH) return s.path;
+    if (s.kind == SHAPE_ELLIPSE) {
+        const float x0 = std::min(s.x0, s.x1), x1 = std::max(s.x0, s.x1);
+        const float y0 = std::min(s.y0, s.y1), y1 = std::max(s.y0, s.y1);
+        const float rx = (x1 - x0) * 0.5f, ry = (y1 - y0) * 0.5f;
+        if (rx <= 0.0f || ry <= 0.0f) return {};
+        const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+        const float kx = 0.55228475f * rx, ky = 0.55228475f * ry;
+        auto sm = [](float ax, float ay, float ix, float iy, float ox, float oy) {
+            Knot k; k.ax = ax; k.ay = ay; k.ix = ix; k.iy = iy; k.ox = ox; k.oy = oy; k.smooth = true; return k;
+        };
+        Subpath sp; sp.closed = true; sp.op = PATH_COMBINE;
+        sp.knots = {
+            sm(cx, y0, cx - kx, y0, cx + kx, y0),
+            sm(x1, cy, x1, cy - ky, x1, cy + ky),
+            sm(cx, y1, cx + kx, y1, cx - kx, y1),
+            sm(x0, cy, x0, cy + ky, x0, cy - ky),
+        };
+        return {sp};
+    }
+    const std::vector<float> poly = shapeOutline(s);
+    if (poly.size() < 4) return {};
+    Subpath sp; sp.closed = true; sp.op = PATH_COMBINE;
+    for (size_t i = 0; i + 1 < poly.size(); i += 2) {
+        Knot k; k.ax = k.ix = k.ox = poly[i]; k.ay = k.iy = k.oy = poly[i + 1];
+        sp.knots.push_back(k);
+    }
+    return {sp};
 }
 
 std::vector<std::vector<float>> flattenPath(const BezierPath& path) {

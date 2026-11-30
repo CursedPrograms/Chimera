@@ -8,9 +8,11 @@
 
 enum ShapeKind { SHAPE_NONE, SHAPE_RECT, SHAPE_ELLIPSE, SHAPE_TRIANGLE, SHAPE_POLYGON, SHAPE_STAR, SHAPE_LINE, SHAPE_PATH, SHAPE_COUNT };
 
+enum PathOp { PATH_COMBINE = 0, PATH_SUBTRACT = 1, PATH_INTERSECT = 2, PATH_EXCLUDE = 3, PATH_JOIN = 4 };
+
 // a Bezier path (the Pen tools'): subpaths of knots, each an anchor and its two handles
 struct Knot { float ax = 0, ay = 0, ix = 0, iy = 0, ox = 0, oy = 0; bool smooth = false; };
-struct Subpath { std::vector<Knot> knots; bool closed = false; };
+struct Subpath { std::vector<Knot> knots; bool closed = false; int op = PATH_COMBINE; };
 using BezierPath = std::vector<Subpath>;
 // each subpath flattened to a polygon (x, y pairs); open ones too (filled as if closed)
 std::vector<std::vector<float>> flattenPath(const BezierPath& p);
@@ -39,6 +41,9 @@ struct Shape {
         for (auto& sp : path) for (auto& k : sp.knots) { k.ax += dx; k.ix += dx; k.ox += dx; k.ay += dy; k.iy += dy; k.oy += dy; }
     }
 };
+
+// convert any live Shape (rectangle, ellipse, polygon, path, etc.) to a BezierPath in canvas coordinates
+BezierPath shapeToBezierPath(const Shape& s);
 
 // its outline as a closed polygon (x, y pairs), curves and rounded corners flattened
 std::vector<float> shapeOutline(const Shape& s);

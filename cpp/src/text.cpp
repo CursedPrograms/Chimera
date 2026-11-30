@@ -171,7 +171,7 @@ std::string Text::save() const {
     // Text settings and a path's editable Bezier knots live together in the project layer.
     auto hex = [](const std::string& s) { std::string o; char b[3]; for (unsigned char c : s) { snprintf(b, sizeof b, "%02x", c); o += b; } return o.empty() ? std::string("-") : o; };
     Shape pathShape; pathShape.kind = SHAPE_PATH; pathShape.path = path;
-    const std::string pathData = pathText ? pathShape.save() : std::string();
+    const std::string pathData = (pathText || areaText) ? pathShape.save() : std::string();
     char b[256];
     snprintf(b, sizeof b, " %g %g %g %d %d %g %g %g %g %g %g %g %g %d %d %g", size, x, y, align, vertical ? 1 : 0, tracking, leading, boxWidth, boxHeight, scaleX, scaleY, rotation, pathStart, pathText ? 1 : 0, pathFlip ? 1 : 0, pathEnd);
     std::string runData, paraData;
@@ -181,16 +181,18 @@ std::string Text::save() const {
         runData += q + hex(r.style.font) + ";";
     }
     for (const ParagraphRun& r : paragraphs) { char q[180]; snprintf(q, sizeof q, "%zu,%d,%g,%g,%g,%g,%g,%g;", r.bytes, r.style.align, r.style.firstIndent, r.style.startIndent, r.style.endIndent, r.style.spaceBefore, r.style.spaceAfter, r.style.autoLeading); paraData += q; }
-    char wb[160];
-    snprintf(wb, sizeof wb, " %g %g %g %d", warpBend, warpHDistort, warpVDistort, warpHorizontal ? 1 : 0);
-    return "text6 " + hex(str) + " " + hex(font) + " " + hex(pathData) + b + " " + hex(runData) + " " + hex(paraData) + " " + hex(warpStyle) + wb;
+    char wb[192];
+    snprintf(wb, sizeof wb, " %g %g %g %d %d %d", warpBend, warpHDistort, warpVDistort, warpHorizontal ? 1 : 0, areaText ? 1 : 0, areaEvenOdd ? 1 : 0);
+    return "text7 " + hex(str) + " " + hex(font) + " " + hex(pathData) + b + " " + hex(runData) + " " + hex(paraData) + " " + hex(warpStyle) + wb;
 }
 bool Text::load(const std::string& blob) {
     auto unhex = [](const std::string& h) { std::string o; if (h.empty() || h[0] == '-') return o; for (size_t i = 0; i + 1 < h.size(); i += 2) { char b[3] = {h[i], h[i + 1], 0}; o += (char)strtol(b, nullptr, 16); } return o; };
     std::string version, textHex, fontHex; int al = 0, v = 0;
     warpStyle = "warpNone"; warpBend = warpHDistort = warpVDistort = 0; warpHorizontal = true;
-    if (blob.rfind("text6 ", 0) == 0 || blob.rfind("text5 ", 0) == 0 || blob.rfind("text4 ", 0) == 0 || blob.rfind("text3 ", 0) == 0 || blob.rfind("text2 ", 0) == 0) {
-        const bool v6 = blob.rfind("text6 ", 0) == 0;
+    areaText = false; areaEvenOdd = false;
+    if (blob.rfind("text7 ", 0) == 0 || blob.rfind("text6 ", 0) == 0 || blob.rfind("text5 ", 0) == 0 || blob.rfind("text4 ", 0) == 0 || blob.rfind("text3 ", 0) == 0 || blob.rfind("text2 ", 0) == 0) {
+        const bool v7 = blob.rfind("text7 ", 0) == 0;
+        const bool v6 = v7 || blob.rfind("text6 ", 0) == 0;
         const bool v5 = v6 || blob.rfind("text5 ", 0) == 0;
         const bool v4 = v5 || blob.rfind("text4 ", 0) == 0;
         const bool v3 = v4 || blob.rfind("text3 ", 0) == 0;
@@ -227,6 +229,12 @@ bool Text::load(const std::string& blob) {
             warpHorizontal = horizontal != 0;
             auto finite = [](float& v) { if (!std::isfinite(v)) v = 0; };
             finite(warpBend); finite(warpHDistort); finite(warpVDistort);
+        }
+        if (v7) {
+            int areaOn = 0, areaEO = 0;
+            if (!(in >> areaOn >> areaEO)) return false;
+            areaText = areaOn != 0;
+            areaEvenOdd = areaEO != 0;
         }
     } else {
         char s1[65536], s2[4096];
@@ -440,7 +448,7 @@ static std::pair<int,int> strikeMetrics(Loaded& loaded) {
 
 // Keep the source character index with each glyph; wrapped lines must still resolve the
 // character style that was attached before layout.
-struct TextGlyph { int codepoint = 0; size_t character = 0; float sizeScale = 1.0f; };
+struct TextGlyph { int codepoint = 0; size_t character = 0; float sizeScale = 1.0f; size_t byteStart = 0, byteEnd = 0; };
 static const TextStyle& styleForCharacter(const std::vector<TextStyle>& styles, size_t character, const TextStyle& fallback) {
     return character < styles.size() ? styles[character] : fallback;
 }
@@ -489,11 +497,13 @@ static std::vector<std::vector<TextGlyph>> linesOf(const std::string& s,const st
     std::vector<std::vector<TextGlyph>> lines(1);
     size_t character = 0;
     for (size_t i = 0; i < s.size();) {
+        const size_t charStart = i;
         const unsigned char c = s[i];
         int cp = c, n = 1;
         if (c >= 0xF0) { cp = c & 7; n = 4; } else if (c >= 0xE0) { cp = c & 15; n = 3; } else if (c >= 0xC0) { cp = c & 31; n = 2; }
         for (int k = 1; k < n && i + k < s.size(); ++k) cp = (cp << 6) | (s[i + k] & 63);
-        i += n;
+        i = std::min(s.size(), i + n);
+        const size_t charEnd = i;
         if (cp == '\n') lines.emplace_back();
         else if (cp != '\r') {
             static const TextStyle defaultStyle{};
@@ -501,9 +511,9 @@ static std::vector<std::vector<TextGlyph>> linesOf(const std::string& s,const st
             if(style.caps==TextCaps::All||style.caps==TextCaps::Small){
                 const auto upper=uppercaseCodePoints((uint32_t)cp);size_t mappedBytes=0;for(uint32_t value:upper)mappedBytes+=utf8Length(value);
                 const bool isSmallCaps=style.caps==TextCaps::Small&&unicodeLowercase((uint32_t)cp);
-                if(mappedBytes==(size_t)n){for(uint32_t value:upper)lines.back().push_back({(int)value,character,isSmallCaps?.7f:1.0f});}
-                else lines.back().push_back({cp,character});
-            }else lines.back().push_back({cp,character});
+                if(mappedBytes==(size_t)n){for(uint32_t value:upper)lines.back().push_back({(int)value,character,isSmallCaps?.7f:1.0f,charStart,charEnd});}
+                else lines.back().push_back({cp,character,1.0f,charStart,charEnd});
+            }else lines.back().push_back({cp,character,1.0f,charStart,charEnd});
         }
         ++character;
     }
