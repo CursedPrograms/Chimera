@@ -3115,7 +3115,7 @@ static bool typeLayerShown(const Doc& source, const Layer& layer) {
 }
 static bool typePathLayerShown(const Layer& layer) { return typeLayerShown(doc, layer); }
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/layout.rs hit_layer): walk topmost first,
-// skipping text hidden by any parent group and testing the rendered text bounds plus paragraph box.
+// skipping text hidden by any parent group and testing the rendered text bounds plus paragraph box or area shape.
 static int typeHitLayer(const Doc& source, ImVec2 c, bool includeParagraph = true) {
     const std::vector<LayerTreeEntry> walk = layerTreeWalk(source);
     for (auto it = walk.rbegin(); it != walk.rend(); ++it) {
@@ -3126,9 +3126,64 @@ static int typeHitLayer(const Doc& source, ImVec2 c, bool includeParagraph = tru
         const bool inGlyphs = c.x >= b[0] - 4 && c.x <= b[2] + 4 && c.y >= b[1] - 4 && c.y <= b[3] + 4;
         const ImVec2 local = typeToTextPoint(layer.text, c);
         const bool inParagraph = layer.text.boxWidth > 0 && local.x >= layer.text.x && local.x <= layer.text.x + layer.text.boxWidth && local.y >= layer.text.y && local.y <= layer.text.y + layer.text.boxHeight;
-        if (inGlyphs || (includeParagraph && inParagraph)) return it->layerIndex;
+        bool inArea = false;
+        if (includeParagraph && layer.text.areaText) {
+            if (auto area = AreaShape::create(layer.text.path, false, layer.text.areaEvenOdd))
+                inArea = area->contains(local.x - layer.text.x, local.y - layer.text.y);
+        }
+        if (inGlyphs || (includeParagraph && (inParagraph || inArea))) return it->layerIndex;
     }
     return -1;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/pointer.rs PathClick and path_target):
+// a Type tool click on the outline (within 6 screen px) of the active shape layer's path or the work path
+// starts type on that path; inside a closed path starts area type.
+struct TypePathClick {
+    enum Kind { None = 0, Area = 1, OnPath = 2 } kind = None;
+    BezierPath path;
+    int shapeLayer = -1;
+    int subpath = -1;
+    float start = 0;
+};
+static TypePathClick typePathTarget(const Doc& source, ImVec2 c, bool vertical, float viewZoom) {
+    const float tol = 6.0f / std::max(viewZoom, 0.01f);
+    auto withinCap = [](const BezierPath& p) {
+        size_t knots = 0;
+        for (const auto& sp : p) {
+            if (sp.knots.size() > AreaShape::MAX_KNOTS - knots) return false;
+            knots += sp.knots.size();
+        }
+        return true;
+    };
+    auto probe = [&](const BezierPath& p, int shapeLayerIdx) -> TypePathClick {
+        if (p.empty() || !withinCap(p)) return {};
+        if (!vertical) {
+            float dist = 0; int subIdx = -1;
+            const float along = typePathNearest(p, c.x, c.y, &dist, &subIdx);
+            if (subIdx >= 0 && subIdx < (int)p.size() && p[subIdx].knots.size() >= 2 && dist <= tol)
+                return {TypePathClick::OnPath, p, shapeLayerIdx, subIdx, along};
+        }
+        if (auto area = AreaShape::create(p, false); area.has_value() && area->contains(c.x, c.y))
+            return {TypePathClick::Area, p, shapeLayerIdx, -1, 0};
+        return {};
+    };
+    if (source.active >= 0 && source.active < (int)source.layers.size() &&
+        source.layers[source.active].isShape() && layerShown(source, source.active)) {
+        Shape sh = source.layers[source.active].shape;
+        if (source.layers[source.active].x || source.layers[source.active].y)
+            sh.move((float)source.layers[source.active].x, (float)source.layers[source.active].y);
+        const BezierPath sp = shapeToBezierPath(sh);
+        const TypePathClick hit = probe(sp, source.active);
+        if (hit.kind != TypePathClick::None) return hit;
+    }
+    return probe(source.workPath, -1);
+}
+// Exposed for selftests: returns 0 (none), 1 (area), 2 (on path), and optionally whether it targeted a shape layer.
+int typePathTargetKind(const Doc& source, float x, float y, bool vertical, float viewZoom, int* outShapeLayer = nullptr) {
+    const TypePathClick hit = typePathTarget(source, ImVec2(x, y), vertical, viewZoom);
+    if (outShapeLayer) *outShapeLayer = hit.shapeLayer;
+    return (int)hit.kind;
 }
 // Capture one of the visible path placement markers or the text range itself.
 static bool typePathMarkerPress(ImVec2 c) {
@@ -3197,13 +3252,37 @@ static bool moveEditTextAt(ImVec2 c) {
     Toolbar::select(Toolbar::TYPE_H);syncTool();typeReturnToolbar=Toolbar::MOVE;typeBegin(c);
     return typeLayer==hit;
 }
-static void typeBeginOnPath(ImVec2 c, float at, int selected = -1) {
+static void typeBeginOnPath(ImVec2 c, float at, int selected = -1, const BezierPath* sourcePath = nullptr) {
+    const BezierPath& src = sourcePath ? *sourcePath : doc.workPath;
     Text t = typeNext; t.vertical = false;
-    if (selected >= 0 && selected < (int)doc.workPath.size()) t.path = {doc.workPath[selected]}; else t.path = doc.workPath;
+    if (selected >= 0 && selected < (int)src.size()) t.path = {src[selected]}; else t.path = src;
     t.pathText = true; t.pathFlip = false; t.pathStart = at; t.x = c.x; t.y = c.y;
+    t.areaText = false; t.areaEvenOdd = false; t.boxWidth = t.boxHeight = 0;
     t.str=typePlaceholderEnabled?"Lorem Ipsum":"";
     snprintf(typeBuf,sizeof(typeBuf),"%s",t.str.c_str());typeSelectPlaceholder=typePlaceholderEnabled;typeFocus = true;
     typeSnapshotStart(true,"New Text on Path");
+    Fill f; f.kind = FILL_SOLID; for (int k = 0; k < 3; ++k) f.colour[k] = fg[k] / 255.0f;
+    addTextLayer(doc, t, f); typeLayer = doc.active; changed();
+}
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/pointer.rs pointer_up, crates/engine/src/cmd/type_area_cmds.rs fill_path):
+// start an area type layer wrapping inside a closed work path or shape layer.
+static void typeBeginArea(ImVec2 c, const BezierPath& sourcePath, bool evenOdd = false) {
+    typeStyleSelectionValid = false; typeStyleSelectionLayer = -1;
+    Text t = typeNext;
+    t.vertical = typeIsVertical();
+    t.x = c.x; t.y = c.y;
+    t.boxWidth = t.boxHeight = 0;
+    t.pathText = false; t.pathFlip = false; t.pathStart = 0; t.pathEnd = -1;
+    if (!typeFillPath(t, sourcePath, evenOdd)) {
+        say("The path encloses no area; draw a closed path");
+        typeBegin(c, true);
+        return;
+    }
+    t.str = typePlaceholderEnabled ? "Lorem Ipsum" : "";
+    snprintf(typeBuf, sizeof typeBuf, "%s", t.str.c_str());
+    typeSelectPlaceholder = typePlaceholderEnabled;
+    typeFocus = true;
+    typeSnapshotStart(true, "Area Type");
     Fill f; f.kind = FILL_SOLID; for (int k = 0; k < 3; ++k) f.colour[k] = fg[k] / 255.0f;
     addTextLayer(doc, t, f); typeLayer = doc.active; changed();
 }
@@ -4261,12 +4340,18 @@ static void canvasInput() {
                 const bool inside = c.x >= b[0] && c.x <= b[2] && c.y >= b[1] && c.y <= b[3];
                 const ImVec2 local = typeToTextPoint(activeText, c);
                 const bool insideParagraph = activeText.boxWidth > 0 && local.x >= activeText.x && local.x <= activeText.x + activeText.boxWidth && local.y >= activeText.y && local.y <= activeText.y + activeText.boxHeight;
+                bool insideArea = false;
+                if (activeText.areaText) {
+                    if (auto area = AreaShape::create(activeText.path, false, activeText.areaEvenOdd))
+                        insideArea = area->contains(local.x - activeText.x, local.y - activeText.y);
+                }
+                const bool insideFrame = insideParagraph || insideArea;
                 const float dx = std::max({b[0] - c.x, 0.0f, c.x - b[2]});
                 const float dy = std::max({b[1] - c.y, 0.0f, c.y - b[3]});
                 // PhotoCraft's Type tool moves an active text layer from just outside its
                 // glyphs, or from anywhere with Ctrl held, while preserving the grab offset.
                 const float outsideDistance = std::hypot(dx, dy) * zoom;
-                if (io.KeyCtrl && !inside && !insideParagraph && outsideDistance <= 28.0f) {
+                if (io.KeyCtrl && !inside && !insideFrame && outsideDistance <= 28.0f) {
                     if (groupLocked(doc, doc.cur().groupId)) { say("This layer is locked by its group"); dragging = false; break; }
                     typeRemember("Rotate Text"); typeRotating = true;
                     typeRotatePivotX = activeText.x; typeRotatePivotY = activeText.y;
@@ -4274,23 +4359,33 @@ static void canvasInput() {
                     typeRotation0 = activeText.rotation;
                     break;
                 }
-                if (io.KeyCtrl || (!inside && !insideParagraph && outsideDistance <= 38.0f)) {
+                if (io.KeyCtrl || (!inside && !insideFrame && outsideDistance <= 38.0f)) {
                     if (groupLocked(doc, doc.cur().groupId)) { say("This layer is locked by its group"); dragging = false; break; }
                     typeRemember("Move Text"); typeMoving = true;
                     typeMoveX = doc.cur().text.x; typeMoveY = doc.cur().text.y;
                     break;
                 }
-                if (!inside && !insideParagraph) typeCommit();
+                if (!inside && !insideFrame) typeCommit();
                 dragging = false;
             } else if (typeMaskEditing) {
                 typeCommit(); dragging = false;
             } else {
-                float distance = 0;
-                int pathIndex = -1;
-                const float along = typePathNearest(doc.workPath, c.x, c.y, &distance, &pathIndex);
-                if (!typeIsMask() && typePathLength(doc.workPath) > 0 && distance * zoom <= 8.0f) typeBeginOnPath(c, along, pathIndex);
-                else typeBegin(c, io.KeyShift && !typeIsMask());
-                typeBoxDrag = typeLayer >= 0 && !doc.cur().text.pathText;
+                // after PhotoCraft (crates/ui-egui/src/tools/type_tool/pointer.rs pointer_down/pointer_up):
+                // edit existing shown type unless Shift forces new type; else click on a closed path or shape
+                // layer's outline -> type on path, inside -> area type, elsewhere -> point/paragraph text.
+                const bool forceNew = io.KeyShift && !typeIsMask();
+                const int existingHit = forceNew ? -1 : typeHitLayer(doc, c);
+                if (existingHit >= 0 && !typeIsMask()) {
+                    typeBegin(c, false);
+                } else if (!typeIsMask()) {
+                    const TypePathClick target = typePathTarget(doc, c, typeIsVertical(), zoom);
+                    if (target.kind == TypePathClick::OnPath) typeBeginOnPath(c, target.start, target.subpath, &target.path);
+                    else if (target.kind == TypePathClick::Area) typeBeginArea(c, target.path);
+                    else typeBegin(c, forceNew);
+                } else {
+                    typeBegin(c, false);
+                }
+                typeBoxDrag = typeLayer >= 0 && !doc.cur().text.pathText && !doc.cur().text.areaText;
             }
             break;
         case T_MARK: {
@@ -4698,9 +4793,22 @@ static void drawCanvas() {
                 const float dx = (x - L.text.x) * L.text.scaleX, dy = (y - L.text.y) * L.text.scaleY;
                 return toScreen(L.text.x + cs * dx - sn * dy, L.text.y + sn * dx + cs * dy);
             };
-            const ImVec2 frame[4] = {framePoint(x0, y0), framePoint(x1, y0), framePoint(x1, y1), framePoint(x0, y1)};
-            dl->AddPolyline(frame, 4, i == typeLayer ? C_PINK : IM_COL32(255, 255, 255, 70), ImDrawFlags_Closed, i == typeLayer ? 1.5f : 1.0f);
-            if (i == typeLayer) {
+            if (L.text.areaText) {
+                // after PhotoCraft (crates/ui-egui/src/tools/type_tool/overlay.rs draw_overlay): area type outline.
+                const auto polys = flattenPath(L.text.path);
+                for (size_t pi = 0; pi < polys.size(); ++pi) {
+                    std::vector<ImVec2> pts;
+                    for (size_t k = 0; k + 1 < polys[pi].size(); k += 2)
+                        pts.push_back(framePoint(L.text.x + polys[pi][k], L.text.y + polys[pi][k + 1]));
+                    if (pts.size() >= 2)
+                        dl->AddPolyline(pts.data(), (int)pts.size(), i == typeLayer ? C_PINK : IM_COL32(255, 255, 255, 70),
+                                        ImDrawFlags_Closed, i == typeLayer ? 1.5f : 1.0f);
+                }
+            } else {
+                const ImVec2 frame[4] = {framePoint(x0, y0), framePoint(x1, y0), framePoint(x1, y1), framePoint(x0, y1)};
+                dl->AddPolyline(frame, 4, i == typeLayer ? C_PINK : IM_COL32(255, 255, 255, 70), ImDrawFlags_Closed, i == typeLayer ? 1.5f : 1.0f);
+            }
+            if (i == typeLayer && !L.text.areaText) {
                 const float hx0 = L.text.boxWidth > 0 ? x0 : b[0], hy0 = L.text.boxWidth > 0 ? y0 : b[1];
                 const float hx1 = L.text.boxWidth > 0 ? x1 : b[2], hy1 = L.text.boxWidth > 0 ? y1 : b[3];
                 const float mx = (hx0 + hx1) * 0.5f, my = (hy0 + hy1) * 0.5f;
@@ -5412,11 +5520,17 @@ static void optionsBar() {
             ImGui::SameLine(0, 8);
             if (ImGui::Button("Path...")) ImGui::OpenPopup("##typePathSettings");
             if (ImGui::BeginPopup("##typePathSettings")) {
-                if (ImGui::Button("Remove Path")) { typeRemember("Remove Text Path"); t.pathText = false; t.path.clear(); t.pathStart = 0; ch = true; ImGui::CloseCurrentPopup(); }
+                if (ImGui::Button("Remove Path")) { typeRemember("Remove Text Path"); typeDetachFromPath(t); ch = true; ImGui::CloseCurrentPopup(); }
                 edited(ImGui::Checkbox("Flip Side", &t.pathFlip));
                 const float length = typePathLength(t.path);
                 if (length > 0) { ImGui::SetNextItemWidth(240); edited(sliderF("Path Start", &t.pathStart, 0, length, "%.0f px")); }
                 ImGui::EndPopup();
+            }
+        } else if (live && t.areaText) {
+            ImGui::SameLine(0, 8);
+            if (ImGui::Button("Release from Path")) {
+                typeRemember("Release Type from Path");
+                if (typeDetachFromPath(t)) ch = true;
             }
         } else if (live && !t.vertical && t.boxWidth <= 0 && typePathLength(doc.workPath) > 0) {
             ImGui::SameLine(0, 8);
@@ -5425,6 +5539,13 @@ static void optionsBar() {
                 typeRemember("Type on Path"); t.pathStart = typePathNearest(doc.workPath, t.x, t.y, nullptr, &pathIndex);
                 t.path = pathIndex >= 0 && pathIndex < (int)doc.workPath.size() ? BezierPath{doc.workPath[pathIndex]} : doc.workPath;
                 t.pathText = true; t.pathFlip = false; ch = true;
+            }
+            if (AreaShape::create(doc.workPath, t.vertical).has_value()) {
+                ImGui::SameLine(0, 6);
+                if (ImGui::Button("Area Type")) {
+                    typeRemember("Area Type");
+                    if (typeFillPath(t, doc.workPath)) ch = true;
+                }
             }
         }
         ImGui::SameLine(0, 10);
@@ -5897,7 +6018,7 @@ static void fillPanel() {
         }
         const ParagraphStyle paragraph=typeParagraphStyleAt(text,paragraphStart);
         const char* alignments[]={"Left","Center","Right","Justify Last Left","Justify Last Center","Justify Last Right","Justify All"};
-        const int alignmentCount=text.boxWidth>0?IM_ARRAYSIZE(alignments):3;
+        const int alignmentCount=(text.boxWidth>0||text.areaText)?IM_ARRAYSIZE(alignments):3;
         int alignment=std::clamp(paragraph.align,0,alignmentCount-1);
         if(ImGui::Combo("Alignment",&alignment,alignments,alignmentCount)){
             Text updated=text;if(typeSetParagraphStyle(updated,paragraphStart,paragraphEnd,0,(float)alignment)){
@@ -6301,6 +6422,11 @@ static void menus() {
     }
     if (ImGui::BeginMenu("Type", !noDoc)) {
         if (item("Warp Text...", nullptr, canWarpText())) openWarpText();
+        const bool canRelease = !noDoc && doc.cur().isText() && (doc.cur().text.pathText || doc.cur().text.areaText);
+        if (item("Release from Path", nullptr, canRelease)) {
+            typeRemember("Release Type from Path");
+            if (typeDetachFromPath(doc.cur().text)) { renderFill(doc, doc.cur()); changed(); }
+        }
         if (ImGui::MenuItem("Character and Paragraph Panels", nullptr, showTypePanels)) showTypePanels = !showTypePanels;
         ImGui::EndMenu();
     }
@@ -6676,6 +6802,47 @@ static bool jobRunning() { return !clOut.empty() || !btOut.empty() || !mmRun.out
 bool busy() { return jobRunning() || Changeling::stepsLoading(); }
 
 void script(const std::string& what) {
+    if (what == "area") {
+        // Area type test hook: an ellipse speech bubble and a rectangle with a subtracted hole, driven via Type tool path_target.
+        doc = newDoc(640, 420, true); hist = History();
+        // 1) Ellipse shape layer on the left: click inside to create area type.
+        Shape ell; ell.kind = SHAPE_ELLIPSE; ell.x0 = 30; ell.y0 = 40; ell.x1 = 310; ell.y1 = 260;
+        ell.fillOn = true; ell.strokeOn = true; ell.strokeWidth = 2; ell.stroke[0] = 0.2f; ell.stroke[1] = 0.45f; ell.stroke[2] = 0.7f;
+        Fill sf; sf.kind = FILL_SOLID; sf.colour[0] = 0.93f; sf.colour[1] = 0.96f; sf.colour[2] = 0.99f;
+        addShapeLayer(doc, ell, sf);
+        Toolbar::select(Toolbar::TYPE_H); syncTool();
+        fg[0] = 20; fg[1] = 35; fg[2] = 55;
+        typeNext.size = 18; typeNext.align = 1;
+        const TypePathClick hit1 = typePathTarget(doc, ImVec2(170, 150), false, 1.0f);
+        if (hit1.kind == TypePathClick::Area) {
+            typeBeginArea(ImVec2(170, 150), hit1.path);
+            doc.cur().text.str = "Well, that went better than expected. Now where did the cat hide the keys this time? Area type wraps inside any closed shape.";
+            renderFill(doc, doc.cur());
+            typeCommit();
+        }
+        // 2) Work path rectangle with a subtracted hole on the right: click inside to create area type.
+        auto makeRect = [](float x0, float y0, float x1, float y1, int op) {
+            Subpath sp; sp.closed = true; sp.op = op;
+            auto k = [](float x, float y) { Knot kn; kn.ax = kn.ix = kn.ox = x; kn.ay = kn.iy = kn.oy = y; return kn; };
+            sp.knots = {k(x0, y0), k(x1, y0), k(x1, y1), k(x0, y1)};
+            return sp;
+        };
+        doc.workPath = {makeRect(340, 40, 610, 360, PATH_COMBINE), makeRect(435, 130, 515, 230, PATH_SUBTRACT)};
+        typeNext.size = 18; typeNext.align = 0;
+        const TypePathClick hit2 = typePathTarget(doc, ImVec2(360, 60), false, 1.0f);
+        if (hit2.kind == TypePathClick::Area) {
+            typeBeginArea(ImVec2(360, 60), hit2.path);
+            doc.cur().text.str = "Rows split cleanly around a subtracted hole inside a compound path. Left span fills first, then right span on the exact same baseline, continuing smoothly around both sides of the cutout and joining back into full-width lines below it until the paragraph completes.";
+            snprintf(typeBuf, sizeof typeBuf, "%s", doc.cur().text.str.c_str());
+            renderFill(doc, doc.cur());
+            typeCommit();
+        }
+        changed(); fitNext = true;
+        TextLayoutInfo info;
+        textLayout(doc.cur().text, info, doc.dpi);
+        fprintf(stderr, "area: ellipse=%d hole=%d lines=%zu\n", (int)hit1.kind, (int)hit2.kind, info.lines.size());
+        return;
+    }
     if (what == "warp-text") {
         // eight Warp Text styles as text layers, two columns of four, for a look at them
         const int styles[8] = {StyleWarp::ARC, StyleWarp::ARC_LOWER, StyleWarp::FLAG, StyleWarp::WAVE, StyleWarp::FISH, StyleWarp::BULGE, StyleWarp::RISE, StyleWarp::TWIST};

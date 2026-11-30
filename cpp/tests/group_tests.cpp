@@ -40,6 +40,7 @@ bool typeDocumentNavigationShortcut(bool ctrl, bool alt, bool mac, bool super);
 bool typePrepareModifiedDelete(ImGuiInputTextState* state, const std::string& text, bool backspace, bool ctrl, bool alt, bool mac, bool super);
 bool typeApplyClickSelection(ImGuiInputTextState* state, const std::string& text, unsigned count);
 unsigned typeNextClickCount(unsigned previous, unsigned imguiCount);
+int typePathTargetKind(const Doc& source, float x, float y, bool vertical, float viewZoom, int* outShapeLayer = nullptr);
 }
 
 static Layer solidLayer(const Doc& d, const char* name, uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
@@ -1042,6 +1043,421 @@ static bool warpTextRendersAndPersists() {
     if (!decoded.load(unknown.save()) || decoded.warpStyle != "warpCustom") return false;
     return true;
 }
+// ---------- Area Type tests, ported from PhotoCraft (crates/text/src/area.rs & crates/text/src/tests.rs) ----------
+
+struct AreaPt { float x, y; };
+static Subpath areaSubPoly(const std::vector<AreaPt>& pts, int op = PATH_COMBINE, bool closed = true) {
+    Subpath sp; sp.closed = closed; sp.op = op;
+    for (const auto& p : pts) {
+        Knot k; k.ax = k.ix = k.ox = p.x; k.ay = k.iy = k.oy = p.y;
+        sp.knots.push_back(k);
+    }
+    return sp;
+}
+static BezierPath areaPolyPath(const std::vector<AreaPt>& pts) {
+    return {areaSubPoly(pts)};
+}
+static Knot areaSmoothKnot(float x, float y, float ix, float iy, float ox, float oy) {
+    Knot k; k.ax = x; k.ay = y; k.ix = ix; k.iy = iy; k.ox = ox; k.oy = oy; k.smooth = true; return k;
+}
+static Subpath areaEllipseSub(float x, float y, float w, float h) {
+    const float rx = w * 0.5f, ry = h * 0.5f, cx = x + rx, cy = y + ry;
+    const float kx = 0.55228475f * rx, ky = 0.55228475f * ry;
+    Subpath sp; sp.closed = true; sp.op = PATH_COMBINE;
+    sp.knots = {
+        areaSmoothKnot(cx, y, cx - kx, y, cx + kx, y),
+        areaSmoothKnot(x + w, cy, x + w, cy - ky, x + w, cy + ky),
+        areaSmoothKnot(cx, y + h, cx + kx, y + h, cx - kx, y + h),
+        areaSmoothKnot(x, cy, x, cy + ky, x, cy - ky),
+    };
+    return sp;
+}
+static bool areaSpanClose(std::pair<float, float> a, float l, float r) {
+    return std::fabs(a.first - l) < 0.01f && std::fabs(a.second - r) < 0.01f;
+}
+
+// after PhotoCraft (crates/text/src/area.rs many_disjoint_components_union_like_the_pairwise_fold)
+static bool areaManyDisjointComponentsUnion() {
+    BezierPath cols;
+    cols.reserve(2000);
+    for (int i = 0; i < 2000; ++i) {
+        const float x = (float)i * 3.0f + ((i % 2 == 1) ? -2.5f : 0.0f);
+        cols.push_back(areaSubPoly({{x, 0}, {x + 1, 0}, {x + 1, 100}, {x, 100}}, PATH_COMBINE));
+    }
+    const auto a = AreaShape::create(cols, false);
+    if (!a) return false;
+    const auto got = a->spans(10.0f, 20.0f, 0.0f);
+    if (got.size() != 1000) return false;
+    for (size_t k = 0; k < got.size(); ++k) {
+        const float x = (float)k * 6.0f;
+        if (std::fabs(got[k].first - x) >= 1e-3f || std::fabs(got[k].second - x - 1.5f) >= 1e-3f) return false;
+    }
+    std::vector<std::pair<float, float>> more = {{5.0f, 5.0f}, {1.0f, 2.0f}};
+    const auto merged = AreaShape::unionAll({{0.0f, 1.0f}}, more);
+    return merged.size() == 1 && merged[0].first == 0.0f && merged[0].second == 2.0f;
+}
+
+// after PhotoCraft (crates/text/src/area.rs rectangle_band_is_its_width)
+static bool areaRectangleBandIsItsWidth() {
+    const auto a = AreaShape::create(areaPolyPath({{0, 0}, {100, 0}, {100, 50}, {0, 50}}), false);
+    if (!a) return false;
+    if (a->bounds[0] != 0 || a->bounds[1] != 0 || a->bounds[2] != 100 || a->bounds[3] != 50) return false;
+    const auto s = a->spans(10.0f, 20.0f, 1.0f);
+    return s.size() == 1 && areaSpanClose(s[0], 0.0f, 100.0f) && a->spans(40.0f, 60.0f, 1.0f).empty();
+}
+
+// after PhotoCraft (crates/text/src/area.rs triangle_band_is_its_narrowest_row)
+static bool areaTriangleBandIsNarrowestRow() {
+    const auto a = AreaShape::create(areaPolyPath({{50, 0}, {100, 100}, {0, 100}}), false);
+    if (!a) return false;
+    const auto s = a->spans(40.0f, 60.0f, 1.0f);
+    return s.size() == 1 && areaSpanClose(s[0], 30.0f, 70.0f) && a->spans(5.0f, 10.0f, 20.0f).empty();
+}
+
+// after PhotoCraft (crates/text/src/area.rs hole_splits_the_row)
+static bool areaHoleSplitsTheRow() {
+    const Subpath outer = areaSubPoly({{0, 0}, {100, 0}, {100, 100}, {0, 100}});
+    const Subpath hole = areaSubPoly({{40, 40}, {60, 40}, {60, 60}, {40, 60}}, PATH_SUBTRACT);
+    const auto a = AreaShape::create({outer, hole}, false);
+    if (!a) return false;
+    const auto s = a->spans(45.0f, 55.0f, 1.0f);
+    if (s.size() != 2 || !areaSpanClose(s[0], 0, 40) || !areaSpanClose(s[1], 60, 100)) return false;
+    const Subpath joined = areaSubPoly({{40, 40}, {60, 40}, {60, 60}, {40, 60}}, PATH_JOIN);
+    const auto eo = AreaShape::create({outer, joined}, false, true);
+    return eo && eo->spans(45.0f, 55.0f, 1.0f).size() == 2;
+}
+
+// after PhotoCraft (crates/text/src/area.rs intersect_and_exclude_follow_photoshop_ops)
+static bool areaIntersectAndExcludeFollowOps() {
+    const Subpath a = areaSubPoly({{0, 0}, {60, 0}, {60, 10}, {0, 10}});
+    const Subpath bi = areaSubPoly({{40, 0}, {100, 0}, {100, 10}, {40, 10}}, PATH_INTERSECT);
+    const Subpath bx = areaSubPoly({{40, 0}, {100, 0}, {100, 10}, {40, 10}}, PATH_EXCLUDE);
+    const auto ai = AreaShape::create({a, bi}, false);
+    const auto ax = AreaShape::create({a, bx}, false);
+    if (!ai || !ax) return false;
+    const auto i = ai->spans(2.0f, 8.0f, 1.0f);
+    const auto x = ax->spans(2.0f, 8.0f, 1.0f);
+    return i.size() == 1 && areaSpanClose(i[0], 40, 60) &&
+           x.size() == 2 && areaSpanClose(x[0], 0, 40) && areaSpanClose(x[1], 60, 100);
+}
+
+// after PhotoCraft (crates/text/src/area.rs curves_are_flattened)
+static bool areaCurvesAreFlattened() {
+    const auto a = AreaShape::create({areaEllipseSub(0, 0, 100, 100)}, false);
+    if (!a) return false;
+    const auto s = a->spans(49.0f, 51.0f, 1.0f);
+    return s.size() == 1 && s[0].first < 1.0f && s[0].second > 99.0f && a->contains(50.0f, 50.0f) && !a->contains(3.0f, 3.0f);
+}
+
+// after PhotoCraft (crates/text/src/area.rs combined_overlap_hides_inner_edges)
+static bool areaCombinedOverlapHidesInnerEdges() {
+    const Subpath tail = areaSubPoly({{120, 64}, {180, 64}, {230, 210}}, PATH_COMBINE);
+    const auto a = AreaShape::create({areaEllipseSub(0, 0, 260, 160), tail}, false);
+    if (!a) return false;
+    for (float y0 : {56.0f, 70.0f, 90.0f, 110.0f, 120.0f}) {
+        const auto s = a->spans(y0, y0 + 18.0f, 1.0f);
+        if (s.size() != 1) return false;
+        const float dy = std::max(std::fabs(y0 - 80.0f), std::fabs(y0 + 18.0f - 80.0f));
+        const float half = 130.0f * std::sqrt(1.0f - (dy / 80.0f) * (dy / 80.0f));
+        if (std::fabs(s[0].first - (130.0f - half)) >= 0.5f || std::fabs(s[0].second - (130.0f + half)) >= 0.5f) return false;
+    }
+    const auto s1 = a->spans(130.0f, 148.0f, 1.0f);
+    const auto s2 = a->spans(165.0f, 183.0f, 1.0f);
+    return s1.size() == 1 && s1[0].second > 202.0f && s2.size() == 1 && s2[0].first > 190.0f && s2[0].second < 220.0f;
+}
+
+// after PhotoCraft (crates/text/src/area.rs component_without_edges_is_left_out)
+static bool areaComponentWithoutEdgesLeftOut() {
+    const Subpath rect = areaSubPoly({{0, 0}, {100, 0}, {100, 50}, {0, 50}});
+    const Subpath open = areaSubPoly({{10, 10}, {90, 40}}, PATH_INTERSECT, false);
+    const auto a = AreaShape::create({rect, open}, false);
+    if (!a) return false;
+    const auto s = a->spans(10.0f, 20.0f, 1.0f);
+    return s.size() == 1 && areaSpanClose(s[0], 0, 100);
+}
+
+// after PhotoCraft (crates/text/src/area.rs too_many_components_give_no_area)
+static bool areaTooManyComponentsGiveNoArea() {
+    auto square = [](size_t i) {
+        const float x = (float)(i % 100) * 3.0f, y = (float)(i / 100) * 3.0f;
+        return areaSubPoly({{x, y}, {x + 2, y}, {x + 2, y + 2}, {x, y + 2}});
+    };
+    BezierPath atCap; atCap.reserve(AreaShape::MAX_COMPONENTS);
+    for (size_t i = 0; i < AreaShape::MAX_COMPONENTS; ++i) atCap.push_back(square(i));
+    if (!AreaShape::create(atCap, false).has_value()) return false;
+    atCap.push_back(square(AreaShape::MAX_COMPONENTS));
+    return !AreaShape::create(atCap, false).has_value();
+}
+
+// after PhotoCraft (crates/text/src/area.rs path_bounds_need_finite_small_points)
+static bool areaPathBoundsNeedFiniteSmallPoints() {
+    float b[4] = {};
+    if (!AreaShape::pathBounds(areaPolyPath({{1, 2}, {30, 2}, {30, 40}}), b)) return false;
+    if (b[0] != 1 || b[1] != 2 || b[2] != 30 || b[3] != 40) return false;
+    if (AreaShape::pathBounds({}, b)) return false;
+    const float bads[4] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                           -std::numeric_limits<float>::infinity(), 2e7f};
+    for (float bad : bads) {
+        if (AreaShape::pathBounds(areaPolyPath({{0, 0}, {10, bad}, {10, 10}}), b)) return false;
+        if (AreaShape::pathBounds(areaPolyPath({{bad, 0}, {10, 0}, {10, 10}}), b)) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/text/src/area.rs next_row_skips_the_narrow_top)
+static bool areaNextRowSkipsNarrowTop() {
+    const auto a = AreaShape::create(areaPolyPath({{50, 0}, {100, 100}, {0, 100}}), false);
+    if (!a) return false;
+    float b = 0; std::vector<std::pair<float, float>> s;
+    if (!a->nextRow(8.0f, 8.0f, 2.0f, 30.0f, b, s)) return false;
+    if (std::fabs(b - 38.0f) > 0.51f || s.empty() || s[0].second - s[0].first < 30.0f) return false;
+    return !a->nextRow(99.0f, 8.0f, 2.0f, 1.0f, b, s);
+}
+
+// after PhotoCraft (crates/text/src/area.rs next_row_from_far_above_still_finds_rows)
+static bool areaNextRowFromFarAboveFindsRows() {
+    const auto a = AreaShape::create(areaPolyPath({{0, 0}, {100, 0}, {100, 50}, {0, 50}}), false);
+    if (!a) return false;
+    float b = 0; std::vector<std::pair<float, float>> s;
+    return a->nextRow(-1000.0f, 8.0f, 2.0f, 10.0f, b, s) && std::fabs(b - 8.0f) < 0.6f && !s.empty() && areaSpanClose(s[0], 0, 100);
+}
+
+// after PhotoCraft (crates/text/src/area.rs tall_edge_survives_rounding_at_its_end)
+static bool areaTallEdgeSurvivesRounding() {
+    const auto a = AreaShape::create(areaPolyPath({{0.0f, -1898.2166f}, {10.0f, 212.32651f}, {0.0f, 212.32651f}}), false);
+    if (!a) return false;
+    const float y = 212.32649f;
+    if (!a->contains(5.0f, y)) return false;
+    const auto s = a->spans(y, y, 1.0f);
+    return s.size() == 1 && s[0].first < 0.01f && s[0].second > 9.9f;
+}
+
+// after PhotoCraft (crates/text/src/area.rs slanted_hole_is_never_spanned)
+static bool areaSlantedHoleNeverSpanned() {
+    const Subpath outer = areaSubPoly({{0, 0}, {100, 0}, {100, 100}, {0, 100}});
+    const Subpath stripSub = areaSubPoly({{5, 0}, {8, 0}, {98, 100}, {95, 100}}, PATH_SUBTRACT);
+    const Subpath stripJoin = areaSubPoly({{5, 0}, {8, 0}, {98, 100}, {95, 100}}, PATH_JOIN);
+    const auto a1 = AreaShape::create({outer, stripSub}, false, false);
+    const auto a2 = AreaShape::create({outer, stripJoin}, false, true);
+    if (!a1 || !a2) return false;
+    for (const AreaShape* a : {&*a1, &*a2}) {
+        const auto s = a->spans(40.0f, 60.0f, 1.0f);
+        if (s.empty()) return false;
+        for (const auto& iv : s) if (!(iv.second <= 50.0f || iv.first >= 53.0f)) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/text/src/area.rs vertical_maps_columns_right_to_left)
+static bool areaVerticalMapsColumnsRightToLeft() {
+    const auto a = AreaShape::create(areaPolyPath({{0, 0}, {100, 0}, {100, 50}, {0, 50}}), true);
+    if (!a) return false;
+    if (a->bounds[0] != 0 || a->bounds[1] != -100 || a->bounds[2] != 50 || a->bounds[3] != 0) return false;
+    const auto s = a->spans(-60.0f, -40.0f, 1.0f);
+    return s.size() == 1 && areaSpanClose(s[0], 0, 50);
+}
+
+// after PhotoCraft (crates/text/src/area.rs degenerate_and_hostile_paths_give_no_area)
+static bool areaDegenerateAndHostilePathsGiveNoArea() {
+    if (AreaShape::create({}, false).has_value()) return false;
+    if (AreaShape::create({areaSubPoly({{0, 0}, {10, 10}, {0, 10}}, PATH_COMBINE, false)}, false).has_value()) return false;
+    if (AreaShape::create(areaPolyPath({{0, 0}, {10, 0}, {20, 0}}), false).has_value()) return false;
+    if (AreaShape::create(areaPolyPath({{0, 0}, {std::numeric_limits<float>::quiet_NaN(), 0}, {5, 5}}), false).has_value()) return false;
+    if (AreaShape::create(areaPolyPath({{0, 0}, {std::numeric_limits<float>::infinity(), 0}, {5, 5}}), false).has_value()) return false;
+    if (AreaShape::create(areaPolyPath({{0, 0}, {10, 0}, {10, 10}}), false, false, true).has_value()) return false;
+    std::vector<AreaPt> many;
+    many.reserve(AreaShape::MAX_EDGES + 10);
+    for (size_t i = 0; i < AreaShape::MAX_EDGES + 10; ++i)
+        many.push_back({std::cos((float)i) * 50.0f, std::sin((float)i) * 50.0f});
+    if (AreaShape::create(areaPolyPath(many), false).has_value()) return false;
+    if (AreaShape::create(areaPolyPath({{0, 0}, {1e8f, 0}, {5, 5}}), false).has_value()) return false;
+    const auto a = AreaShape::create(areaPolyPath({{0, 0}, {10, 0}, {10, 10}}), false);
+    if (!a) return false;
+    float b = 0; std::vector<std::pair<float, float>> s;
+    return a->spans(std::numeric_limits<float>::quiet_NaN(), 5.0f, 1.0f).empty() &&
+           a->spans(5.0f, 1.0f, 1.0f).empty() &&
+           !a->nextRow(std::numeric_limits<float>::infinity(), 1.0f, 1.0f, 1.0f, b, s);
+}
+
+static bool areaAssertLinesInside(const TextLayoutInfo& l, const BezierPath& path, bool evenOdd = false) {
+    const auto a = AreaShape::create(path, false, evenOdd);
+    if (!a) return false;
+    for (const auto& line : l.lines) {
+        const auto sp = a->spans(line.baseline - line.ascent, line.baseline + line.descent, 0.0f);
+        bool ok = false;
+        for (const auto& iv : sp) if (line.x0 >= iv.first - 0.5f && line.x1 <= iv.second + 0.5f) { ok = true; break; }
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/text/src/tests.rs area_text_stays_inside_an_ellipse, area_overflow_is_hidden,
+// area_overflow_at_the_narrow_bottom_is_hidden, area_overflow_in_a_later_paragraph_is_hidden)
+static bool areaTextStaysInsideEllipseAndHidesOverflow() {
+    const std::string bubble = "Well, that went better than expected. Now where did the cat hide the keys this time?";
+    const BezierPath ell = {areaEllipseSub(0, 0, 260, 160)};
+    // Segoe UI at 24px pixel-height matches Inter 18pt visual metrics; narrow ellipse top is skipped.
+    Text t; t.str = bubble; t.size = 24; t.font = defaultFont(); t.path = ell; t.areaText = true;
+    TextLayoutInfo l;
+    if (!textLayout(t, l) || l.lines.size() < 4 || !areaAssertLinesInside(l, ell)) return false;
+    if (!(l.lines[0].baseline - l.lines[0].ascent > 1.0f)) return false;
+    for (size_t i = 1; i < l.lines.size(); ++i)
+        if (l.lines[i].baseline < l.lines[i - 1].baseline || l.lines[i].startByte < l.lines[i - 1].endByte) return false;
+    const float wMid = l.lines[l.lines.size() / 2].x1 - l.lines[l.lines.size() / 2].x0;
+    const float wFirst = l.lines[0].x1 - l.lines[0].x0;
+    if (!(wMid > wFirst)) return false;
+
+    // Overflow at the narrow bottom of a full bubble is hidden.
+    std::string longWords;
+    for (int i = 0; i < 8; ++i) longWords += "Unfortunately the misunderstanding between representatives continued indefinitely. ";
+    Text ov; ov.str = longWords; ov.size = 18; ov.font = defaultFont(); ov.path = {areaEllipseSub(0, 0, 180, 140)}; ov.areaText = true;
+    if (!textLayout(ov, l) || l.lines.empty() || l.lines.back().endByte >= ov.str.size() || !areaAssertLinesInside(l, ov.path)) return false;
+
+    // Overflow in a later paragraph inside a funnel is also hidden.
+    const BezierPath funnel = areaPolyPath({{0, 0}, {300, 0}, {150, 300}});
+    for (int n = 10; n <= 90; n += 20) {
+        std::string txt;
+        for (int i = 0; i < n; ++i) txt += "cat ";
+        txt += "\nmisunderstanding and more";
+        Text fn; fn.str = txt; fn.size = 16; fn.font = defaultFont(); fn.path = funnel; fn.areaText = true;
+        if (!textLayout(fn, l) || !areaAssertLinesInside(l, funnel)) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/text/src/tests.rs area_lines_center_in_their_span, horizontally_scaled_area_text_stays_inside_its_spans,
+// area_stacks_paragraphs_with_leading_and_space_before, area_justify_fills_each_span_but_the_last_line)
+static bool areaTextAlignsJustifiesAndStacksParagraphs() {
+    const std::string bubble = "Well, that went better than expected. Now where did the cat hide the keys this time?";
+    const BezierPath diamond = areaPolyPath({{100, 0}, {200, 100}, {100, 200}, {0, 100}});
+    Text c; c.str = bubble; c.size = 12; c.font = defaultFont(); c.align = 1; c.path = diamond; c.areaText = true;
+    TextLayoutInfo l;
+    if (!textLayout(c, l) || l.lines.size() < 3) return false;
+    for (const auto& ln : l.lines) if (std::fabs((ln.x0 + ln.x1) * 0.5f - 100.0f) >= 1.5f) return false;
+
+    // Horizontally scaled area text stays inside its spans.
+    Text sc; sc.str = bubble; sc.size = 12; sc.font = defaultFont(); sc.path = {areaEllipseSub(0, 0, 240, 200)}; sc.areaText = true;
+    TextStyle st; st.font = sc.font; st.size = 12; st.horizontalScale = 1.5f;
+    sc.runs = {{sc.str.size(), st}};
+    if (!textLayout(sc, l) || l.lines.size() < 3 || !areaAssertLinesInside(l, sc.path)) return false;
+
+    // Paragraph stacking with leading and space before.
+    Text p; p.str = "First paragraph of the bubble text.\nSecond paragraph goes right after it.";
+    p.size = 12; p.font = defaultFont(); p.path = areaPolyPath({{0, 0}, {120, 0}, {120, 300}, {0, 300}}); p.areaText = true;
+    ParagraphStyle ps; ps.spaceBefore = 6.0f; ps.autoLeading = 1.2f;
+    p.paragraphs = {{p.str.size(), ps}};
+    if (!textLayout(p, l) || !areaAssertLinesInside(l, p.path)) return false;
+    std::vector<TextLineInfo> p0, p1;
+    for (const auto& ln : l.lines) (ln.paragraph == 0 ? p0 : p1).push_back(ln);
+    if (p0.size() < 2 || p1.size() < 2) return false;
+    const size_t second = p.str.find('\n') + 1;
+    const float leading = 1.2f * 12.0f;
+    if (p1[0].startByte != second || std::fabs((p1[0].baseline - p0.back().baseline) - (leading + 6.0f)) >= 1.0f) return false;
+    if (l.lines.back().endByte != p.str.size()) return false;
+
+    // Justify Left fills each span except the last line.
+    Text j; j.str = bubble + " " + bubble; j.size = 12; j.font = defaultFont();
+    j.path = {areaEllipseSub(0, 0, 260, 160)}; j.areaText = true;
+    ParagraphStyle jps; jps.align = 3; j.paragraphs = {{j.str.size(), jps}};
+    if (!textLayout(j, l) || l.lines.size() < 4 || !areaAssertLinesInside(l, j.path)) return false;
+    const auto a = AreaShape::create(j.path, false);
+    if (!a) return false;
+    for (size_t i = 0; i + 1 < l.lines.size(); ++i) {
+        const auto sp = a->spans(l.lines[i].baseline - l.lines[i].ascent, l.lines[i].baseline + l.lines[i].descent, 0.0f);
+        if (sp.empty()) return false;
+        if (std::fabs(l.lines[i].x0 - sp[0].first) >= 1.0f || l.lines[i].x1 < sp[0].second - 12.0f) return false;
+    }
+    const auto lastSp = a->spans(l.lines.back().baseline - l.lines.back().ascent, l.lines.back().baseline + l.lines.back().descent, 0.0f);
+    return !lastSp.empty() && std::fabs(l.lines.back().x0 - lastSp[0].first) < 1.0f && l.lines.back().x1 < lastSp[0].second - 12.0f;
+}
+
+// after PhotoCraft (crates/text/src/tests.rs area_rows_split_around_a_hole,
+// area_word_skips_a_narrow_span_for_a_wider_one_on_the_same_row,
+// area_word_wider_than_every_span_overflows_instead_of_hiding_the_text,
+// area_without_room_lays_out_nothing_and_a_bad_path_lays_out_as_point_text)
+static bool areaTextSplitsAroundHoleAndSkipsNarrowSpan() {
+    const std::string bubble = "Well, that went better than expected. Now where did the cat hide the keys this time? ";
+    std::string rep; for (int i = 0; i < 10; ++i) rep += bubble;
+    const BezierPath holed = {areaSubPoly({{0, 0}, {300, 0}, {300, 300}, {0, 300}}),
+                              areaSubPoly({{120, 100}, {180, 100}, {180, 200}, {120, 200}}, PATH_SUBTRACT)};
+    Text t; t.str = rep; t.size = 16; t.font = defaultFont(); t.path = holed; t.areaText = true;
+    TextLayoutInfo l;
+    if (!textLayout(t, l) || !areaAssertLinesInside(l, holed)) return false;
+    bool foundSplit = false;
+    for (size_t i = 0; i + 1 < l.lines.size(); ++i) {
+        if (std::fabs(l.lines[i].baseline - l.lines[i + 1].baseline) < 1e-3f &&
+            l.lines[i].x1 <= 120.5f && l.lines[i + 1].x0 >= 179.5f) { foundSplit = true; break; }
+    }
+    if (!foundSplit) return false;
+
+    // U-shape: wide word skips the 24 px left arm for the wide right arm on the same first row.
+    const BezierPath uPath = areaPolyPath({{0, 0}, {24, 0}, {24, 150}, {80, 150}, {80, 0}, {300, 0}, {300, 200}, {0, 200}});
+    Text u; u.str = "Wonderful things happen in speech bubbles every single day."; u.size = 16; u.font = defaultFont(); u.path = uPath; u.areaText = true;
+    if (!textLayout(u, l) || l.lines.empty() || !areaAssertLinesInside(l, uPath)) return false;
+    if (l.lines[0].startByte != 0 || l.lines[0].x0 < 79.5f || l.lines[0].baseline >= 30.0f || l.lines.back().endByte != u.str.size()) return false;
+
+    // Word wider than every span overflows instead of hiding the text.
+    const BezierPath cols = {areaSubPoly({{0, 0}, {40, 0}, {40, 200}, {0, 200}}),
+                             areaSubPoly({{160, 0}, {200, 0}, {200, 200}, {160, 200}})};
+    Text wide; wide.str = "Wonderfulness is a long word"; wide.size = 16; wide.font = defaultFont(); wide.path = cols; wide.areaText = true;
+    if (!textLayout(wide, l) || l.lines.empty()) return false;
+    if (!(l.lines[0].x1 - l.lines[0].x0 > 40.0f && l.lines[0].x1 - l.lines[0].x0 < 200.0f && l.lines[0].x0 >= -0.5f)) return false;
+    if (l.lines.back().endByte != wide.str.size()) return false;
+
+    // Too-short shape lays out nothing; bad (open) path falls back to point text.
+    Text tiny; tiny.str = "Hello"; tiny.size = 40; tiny.font = defaultFont(); tiny.path = areaPolyPath({{0, 0}, {300, 0}, {300, 10}, {0, 10}}); tiny.areaText = true;
+    if (!textLayout(tiny, l) || !l.lines.empty()) return false;
+    Text open; open.str = "Hello"; open.size = 40; open.font = defaultFont(); open.path = {areaSubPoly({{0, 0}, {9, 9}}, PATH_COMBINE, false)}; open.areaText = true;
+    Text pt; pt.str = "Hello"; pt.size = 40; pt.font = defaultFont();
+    TextLayoutInfo lo, lp;
+    return textLayout(open, lo) && textLayout(pt, lp) && lo.lines.size() == lp.lines.size();
+}
+
+// after PhotoCraft (crates/text/src/tests.rs vertical_area_text_stays_inside,
+// crates/engine/src/cmd/type_area_cmds/tests.rs, crates/ui-egui/src/tools/type_tool/pointer.rs path_target)
+static bool areaTextVerticalFillDetachPersistAndPathTarget() {
+    const std::string bubble = "Well, that went better than expected. Now where did the cat hide the keys this time?";
+    // Vertical area type stays inside its rectangle.
+    Text v; v.str = bubble; v.size = 12; v.font = defaultFont(); v.vertical = true;
+    v.path = areaPolyPath({{0, 0}, {120, 0}, {120, 200}, {0, 200}}); v.areaText = true;
+    TextLayoutInfo vl;
+    if (!textLayout(v, vl) || vl.lines.size() < 2 || vl.glyphPos.empty()) return false;
+    for (const auto& g : vl.glyphPos) if (!(g.first > -1.0f && g.first < 121.0f && g.second > -1.0f && g.second < 201.0f)) return false;
+
+    // typeFillPath maps document-space path into local text space, renders inside it, persists, and detaches to box text.
+    Text ft; ft.str = bubble; ft.size = 18; ft.font = defaultFont(); ft.x = 100; ft.y = 100;
+    const BezierPath docRect = areaPolyPath({{100, 100}, {300, 100}, {300, 250}, {100, 250}});
+    if (!typeFillPath(ft, docRect) || !ft.areaText || ft.path.empty()) return false;
+    if (std::fabs(ft.path[0].knots[0].ax) > 1e-4f || std::fabs(ft.path[0].knots[0].ay) > 1e-4f) return false;
+    std::vector<float> cov; float ink[4] = {};
+    if (!textCoverage(ft, 400, 300, cov, ink)) return false;
+    if (!(ink[0] >= 99 && ink[2] <= 301 && ink[1] >= 99 && ink[3] <= 251 && ink[3] - ink[1] > 30)) return false;
+
+    // Text::save / load round-trip keeps areaText, areaEvenOdd and path ops.
+    Text decoded;
+    if (!decoded.load(ft.save()) || !decoded.areaText || decoded.path.size() != 1 || decoded.path[0].knots.size() != 4) return false;
+
+    // Detach turns area type into a paragraph box over the path's bounds.
+    Text det = ft;
+    if (!typeDetachFromPath(det) || det.areaText || det.pathText || std::fabs(det.x - 100.0f) > 0.01f || std::fabs(det.y - 100.0f) > 0.01f ||
+        std::fabs(det.boxWidth - 200.0f) > 0.01f || std::fabs(det.boxHeight - 150.0f) > 0.01f) return false;
+
+    // Type tool path_target: inside shape layer -> Area (1); on its outline -> OnPath (2); outside -> None (0);
+    // inside closed work path -> Area (1) with shapeLayer == -1.
+    Doc d = newDoc(400, 300, false);
+    Shape ell; ell.kind = SHAPE_ELLIPSE; ell.x0 = 40; ell.y0 = 40; ell.x1 = 200; ell.y1 = 160;
+    Fill sf; sf.kind = FILL_SOLID;
+    addShapeLayer(d, ell, sf);
+    int shIdx = -2;
+    if (App::typePathTargetKind(d, 120, 100, false, 1.0f, &shIdx) != 1 || shIdx != d.active) return false;
+    if (App::typePathTargetKind(d, 120, 40, false, 1.0f, &shIdx) != 2 || shIdx != d.active) return false;
+    if (App::typePathTargetKind(d, 120, 40, true, 1.0f, &shIdx) == 2) return false; // vertical tool does not start OnPath
+    if (App::typePathTargetKind(d, 350, 250, false, 1.0f, &shIdx) != 0) return false;
+    d.workPath = areaPolyPath({{240, 60}, {360, 60}, {360, 180}, {240, 180}});
+    if (App::typePathTargetKind(d, 300, 120, false, 1.0f, &shIdx) != 1 || shIdx != -1) return false;
+    return true;
+}
+
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -1112,6 +1528,26 @@ int runSelfTests() {
         {"rich text runs survive project round trip", richTextRunsSurviveProjectRoundTrip},
         {"trailing empty paragraph keeps its character style", trailingEmptyParagraphKeepsItsStyle},
         {"recent font history de-duplicates and trims", recentFontsMoveForwardAndRespectCaps},
+        {"area many disjoint components union like pairwise fold", areaManyDisjointComponentsUnion},
+        {"area rectangle band is its width", areaRectangleBandIsItsWidth},
+        {"area triangle band is its narrowest row", areaTriangleBandIsNarrowestRow},
+        {"area hole splits the row", areaHoleSplitsTheRow},
+        {"area intersect and exclude follow Photoshop ops", areaIntersectAndExcludeFollowOps},
+        {"area curves are flattened", areaCurvesAreFlattened},
+        {"area combined overlap hides inner edges", areaCombinedOverlapHidesInnerEdges},
+        {"area component without edges is left out", areaComponentWithoutEdgesLeftOut},
+        {"area too many components give no area", areaTooManyComponentsGiveNoArea},
+        {"area path bounds need finite small points", areaPathBoundsNeedFiniteSmallPoints},
+        {"area nextRow skips the narrow top", areaNextRowSkipsNarrowTop},
+        {"area nextRow from far above still finds rows", areaNextRowFromFarAboveFindsRows},
+        {"area tall edge survives rounding at its end", areaTallEdgeSurvivesRounding},
+        {"area slanted hole is never spanned", areaSlantedHoleNeverSpanned},
+        {"area vertical maps columns right to left", areaVerticalMapsColumnsRightToLeft},
+        {"area degenerate and hostile paths give no area", areaDegenerateAndHostilePathsGiveNoArea},
+        {"area text stays inside ellipse and hides overflow", areaTextStaysInsideEllipseAndHidesOverflow},
+        {"area text aligns, justifies and stacks paragraphs", areaTextAlignsJustifiesAndStacksParagraphs},
+        {"area text splits around hole and skips narrow span", areaTextSplitsAroundHoleAndSkipsNarrowSpan},
+        {"area text vertical, fill, detach, persist and path target", areaTextVerticalFillDetachPersistAndPathTarget},
     };
     int failed = 0;
     for (const Test& test : tests) {

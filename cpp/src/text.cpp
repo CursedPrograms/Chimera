@@ -617,15 +617,456 @@ float textAdvance(const Text& t) {
     return std::max(0.0f, width);
 }
 
+// ---------- Area Type: after PhotoCraft (crates/text/src/area.rs) ----------
+
+static constexpr size_t AREA_CURVE_PIECES = 16;
+static constexpr double AREA_MAX_COORD = 1e7;
+static constexpr size_t AREA_MAX_ROW_STEPS = 1024;
+
+// after PhotoCraft (crates/text/src/area.rs cubic)
+static void areaCubic(double x0, double y0, double x1, double y1, double x2, double y2, double x3, double y3, double t, double& ox, double& oy) {
+    const double u = 1.0 - t;
+    const double a = u * u * u, b = 3.0 * u * u * t, c = 3.0 * u * t * t, d = t * t * t;
+    ox = a * x0 + b * x1 + c * x2 + d * x3;
+    oy = a * y0 + b * y1 + c * y2 + d * y3;
+}
+
+// after PhotoCraft (crates/text/src/area.rs same)
+static bool areaSame(double x0, double y0, double x1, double y1) {
+    return std::fabs(x0 - x1) < 1e-9 && std::fabs(y0 - y1) < 1e-9;
+}
+
+// after PhotoCraft (crates/text/src/area.rs small): f64 -> f32, rejecting non-finite or > 1e7.
+static bool areaFitCoord(double v, float& out) {
+    if (!std::isfinite(v) || std::fabs(v) > AREA_MAX_COORD) return false;
+    const float f = (float)v;
+    if (!std::isfinite(f)) return false;
+    out = f;
+    return true;
+}
+
+// after PhotoCraft (crates/text/src/area.rs boolean): linear merge of two sorted, disjoint interval lists.
+template <typename Fn>
+static std::vector<std::pair<float, float>> areaBoolean(const std::vector<std::pair<float, float>>& a,
+                                                        const std::vector<std::pair<float, float>>& b, Fn f) {
+    std::vector<float> ea, eb;
+    ea.reserve(a.size() * 2); eb.reserve(b.size() * 2);
+    for (const auto& s : a) { ea.push_back(s.first); ea.push_back(s.second); }
+    for (const auto& s : b) { eb.push_back(s.first); eb.push_back(s.second); }
+    std::vector<float> xs;
+    xs.reserve(ea.size() + eb.size());
+    size_t i = 0, j = 0;
+    while (i < ea.size() || j < eb.size()) {
+        float next = 0;
+        if (i < ea.size() && j < eb.size()) {
+            if (eb[j] < ea[i]) next = eb[j++];
+            else next = ea[i++];
+        } else if (i < ea.size()) {
+            next = ea[i++];
+        } else {
+            next = eb[j++];
+        }
+        if (xs.empty() || xs.back() != next) xs.push_back(next);
+    }
+    size_t ia = 0, ib = 0;
+    std::vector<std::pair<float, float>> out;
+    for (size_t k = 0; k + 1 < xs.size(); ++k) {
+        const float l = xs[k], r = xs[k + 1];
+        const float mid = (l + r) * 0.5f;
+        while (ia < a.size() && a[ia].second <= mid) ++ia;
+        while (ib < b.size() && b[ib].second <= mid) ++ib;
+        const bool inA = ia < a.size() && a[ia].first <= mid;
+        const bool inB = ib < b.size() && b[ib].first <= mid;
+        if (f(inA, inB)) {
+            if (!out.empty() && out.back().second == l) out.back().second = r;
+            else out.push_back({l, r});
+        }
+    }
+    return out;
+}
+
+// after PhotoCraft (crates/text/src/area.rs union_all)
+std::vector<std::pair<float, float>> AreaShape::unionAll(std::vector<std::pair<float, float>> base,
+                                                         std::vector<std::pair<float, float>>& more) {
+    if (more.empty()) return base;
+    std::vector<std::pair<float, float>> all;
+    all.reserve(base.size() + more.size());
+    for (const auto& s : base) if (s.first < s.second) all.push_back(s);
+    for (const auto& s : more) if (s.first < s.second) all.push_back(s);
+    more.clear();
+    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::pair<float, float>> out;
+    out.reserve(all.size());
+    for (const auto& s : all) {
+        if (!out.empty() && s.first <= out.back().second) out.back().second = std::max(out.back().second, s.second);
+        else out.push_back(s);
+    }
+    return out;
+}
+
+// after PhotoCraft (crates/text/src/area.rs path_bounds)
+bool AreaShape::pathBounds(const BezierPath& path, float out[4]) {
+    auto ok = [](float v) { return std::isfinite(v) && std::fabs((double)v) <= AREA_MAX_COORD; };
+    bool any = false;
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    auto push = [&](float px, float py) -> bool {
+        if (!ok(px) || !ok(py)) return false;
+        if (!any) { x0 = x1 = px; y0 = y1 = py; any = true; }
+        else { x0 = std::min(x0, (double)px); y0 = std::min(y0, (double)py); x1 = std::max(x1, (double)px); y1 = std::max(y1, (double)py); }
+        return true;
+    };
+    for (const auto& sp : path)
+        for (const auto& k : sp.knots)
+            if (!push(k.ax, k.ay) || !push(k.ix, k.iy) || !push(k.ox, k.oy)) return false;
+    if (!any) return false;
+    out[0] = (float)x0; out[1] = (float)y0; out[2] = (float)x1; out[3] = (float)y1;
+    return true;
+}
+
+// after PhotoCraft (crates/text/src/area.rs AreaShape::new, crates/doc/src/vector.rs Path::components & effective_op)
+std::optional<AreaShape> AreaShape::create(const BezierPath& path, bool vertical, bool evenOdd, bool inverted) {
+    if (inverted) return std::nullopt;
+    auto map = [&](double x, double y, float& ox, float& oy) -> bool {
+        if (vertical) return areaFitCoord(y, ox) && areaFitCoord(-x, oy);
+        return areaFitCoord(x, ox) && areaFitCoord(y, oy);
+    };
+    // Shape components: ranges of subpaths filled together (PATH_JOIN joins the previous component).
+    std::vector<std::pair<size_t, size_t>> ranges;
+    for (size_t i = 0; i < path.size(); ++i) {
+        if (!ranges.empty() && path[i].op == PATH_JOIN) ranges.back().second = i + 1;
+        else ranges.push_back({i, i + 1});
+    }
+    AreaShape shape;
+    shape.evenOdd = evenOdd;
+    for (const auto& range : ranges) {
+        const int op = range.first == 0 ? (int)PATH_COMBINE : path[range.first].op;
+        const size_t start = shape.edges.size();
+        for (size_t si = range.first; si < range.second; ++si) {
+            const Subpath& sub = path[si];
+            if (!sub.closed || sub.knots.size() < 2) continue;
+            const size_t n = sub.knots.size();
+            std::vector<std::pair<float, float>> pts;
+            pts.reserve(n * 2 + 2);
+            for (size_t i = 0; i < n; ++i) {
+                const Knot& a = sub.knots[i];
+                const Knot& b = sub.knots[(i + 1) % n];
+                if (pts.empty()) {
+                    float px = 0, py = 0;
+                    if (!map(a.ax, a.ay, px, py)) return std::nullopt;
+                    pts.push_back({px, py});
+                }
+                if (areaSame(a.ox, a.oy, a.ax, a.ay) && areaSame(b.ix, b.iy, b.ax, b.ay)) {
+                    float px = 0, py = 0;
+                    if (!map(b.ax, b.ay, px, py)) return std::nullopt;
+                    pts.push_back({px, py});
+                } else {
+                    for (size_t j = 1; j <= AREA_CURVE_PIECES; ++j) {
+                        double cx = 0, cy = 0;
+                        areaCubic(a.ax, a.ay, a.ox, a.oy, b.ix, b.iy, b.ax, b.ay, (double)j / (double)AREA_CURVE_PIECES, cx, cy);
+                        float px = 0, py = 0;
+                        if (!map(cx, cy, px, py)) return std::nullopt;
+                        pts.push_back({px, py});
+                    }
+                }
+                if (shape.edges.size() + pts.size() > MAX_EDGES) return std::nullopt;
+            }
+            if (!pts.empty()) pts.push_back(pts.front());
+            for (size_t k = 0; k + 1 < pts.size(); ++k) {
+                const float x0 = pts[k].first, y0 = pts[k].second;
+                const float x1 = pts[k + 1].first, y1 = pts[k + 1].second;
+                shape.edges.push_back({x0, y0, x1, y1, std::min(y0, y1), std::max(y0, y1)});
+            }
+            if (shape.edges.size() > MAX_EDGES) return std::nullopt;
+        }
+        if (shape.edges.size() == start) continue;
+        if (shape.comps.size() >= MAX_COMPONENTS) return std::nullopt;
+        std::sort(shape.edges.begin() + (std::ptrdiff_t)start, shape.edges.end(),
+                  [](const Edge& a, const Edge& b) { return a.lo < b.lo; });
+        float maxH = 0.0f;
+        for (size_t k = start; k < shape.edges.size(); ++k) maxH = std::max(maxH, shape.edges[k].hi - shape.edges[k].lo);
+        shape.comps.push_back({op, start, shape.edges.size(), maxH});
+    }
+    float b[4] = {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(),
+                  -std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+    for (const auto& e : shape.edges) {
+        b[0] = std::min({b[0], e.x0, e.x1}); b[1] = std::min({b[1], e.y0, e.y1});
+        b[2] = std::max({b[2], e.x0, e.x1}); b[3] = std::max({b[3], e.y0, e.y1});
+    }
+    if (shape.edges.empty() || !(b[2] - b[0] >= 1.0f && b[3] - b[1] >= 1.0f)) return std::nullopt;
+    for (int i = 0; i < 4; ++i) shape.bounds[i] = b[i];
+    return shape;
+}
+
+// after PhotoCraft (crates/text/src/area.rs AreaShape::candidates)
+static std::pair<size_t, size_t> areaCandidates(const AreaShape& shape, const AreaShape::Component& c, float ya, float yb) {
+    const auto begin = shape.edges.begin() + (std::ptrdiff_t)c.start;
+    const auto end = shape.edges.begin() + (std::ptrdiff_t)c.end;
+    const float slack = (std::fabs(ya) + c.maxH) * 1e-6f + 1e-3f;
+    const float loLimit = ya - c.maxH - slack;
+    const auto fromIt = std::partition_point(begin, end, [loLimit](const AreaShape::Edge& e) { return e.lo < loLimit; });
+    const auto toIt = std::partition_point(begin, end, [yb](const AreaShape::Edge& e) { return e.lo <= yb; });
+    const size_t from = (size_t)(fromIt - shape.edges.begin());
+    const size_t to = std::max(from, (size_t)(toIt - shape.edges.begin()));
+    return {from, to};
+}
+
+// after PhotoCraft (crates/text/src/area.rs AreaShape::component_intervals)
+static std::vector<std::pair<float, float>> areaComponentIntervals(const AreaShape& shape, const AreaShape::Component& c, float y) {
+    std::vector<std::pair<float, int>> xs;
+    const auto range = areaCandidates(shape, c, y, y);
+    for (size_t k = range.first; k < range.second; ++k) {
+        const AreaShape::Edge& e = shape.edges[k];
+        if (e.lo <= y && y < e.hi) {
+            const int dir = e.y0 < e.y1 ? 1 : -1;
+            const float t = (y - e.y0) / (e.y1 - e.y0);
+            xs.push_back({e.x0 + t * (e.x1 - e.x0), dir});
+        }
+    }
+    std::sort(xs.begin(), xs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::pair<float, float>> out;
+    auto filled = [&](int winding) { return shape.evenOdd ? ((winding & 1) != 0) : (winding != 0); };
+    int winding = 0; float start = 0.0f;
+    for (const auto& item : xs) {
+        const bool was = filled(winding);
+        winding += item.second;
+        const bool now = filled(winding);
+        if (!was && now) start = item.first;
+        else if (was && !now && item.first > start) out.push_back({start, item.first});
+    }
+    return out;
+}
+
+// after PhotoCraft (crates/text/src/area.rs AreaShape::intervals_at)
+static std::vector<std::pair<float, float>> areaIntervalsAt(const AreaShape& shape, float y) {
+    std::vector<std::pair<float, float>> acc;
+    for (const auto& c : shape.comps) {
+        const auto v = areaComponentIntervals(shape, c, y);
+        switch (c.op) {
+        case PATH_SUBTRACT: acc = areaBoolean(acc, v, [](bool a, bool b) { return a && !b; }); break;
+        case PATH_INTERSECT: acc = areaBoolean(acc, v, [](bool a, bool b) { return a && b; }); break;
+        case PATH_EXCLUDE: acc = areaBoolean(acc, v, [](bool a, bool b) { return a != b; }); break;
+        default: acc = areaBoolean(acc, v, [](bool a, bool b) { return a || b; }); break;
+        }
+    }
+    return acc;
+}
+
+// after PhotoCraft (crates/text/src/area.rs AreaShape::swept)
+static std::vector<std::pair<float, float>> areaSwept(const AreaShape& shape, const AreaShape::Component& c, float y0, float y1) {
+    std::vector<std::pair<float, float>> v;
+    const auto range = areaCandidates(shape, c, y0, y1);
+    for (size_t k = range.first; k < range.second; ++k) {
+        const AreaShape::Edge& e = shape.edges[k];
+        if (e.hi < y0 || e.lo > y1) continue;
+        if (e.lo == e.hi) {
+            if (e.lo > y0 && e.lo < y1) v.push_back({std::min(e.x0, e.x1), std::max(e.x0, e.x1)});
+            continue;
+        }
+        auto at = [&](float y) { return e.x0 + (y - e.y0) / (e.y1 - e.y0) * (e.x1 - e.x0); };
+        const float xa = at(std::max(e.lo, y0)), xb = at(std::min(e.hi, y1));
+        v.push_back({std::min(xa, xb), std::max(xa, xb)});
+    }
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::pair<float, float>> out;
+    for (const auto& s : v) {
+        if (!out.empty() && s.first <= out.back().second) out.back().second = std::max(out.back().second, s.second);
+        else out.push_back(s);
+    }
+    return out;
+}
+
+// after PhotoCraft (crates/text/src/area.rs AreaShape::spans)
+std::vector<std::pair<float, float>> AreaShape::spans(float y0, float y1, float minWidth) const {
+    if (!std::isfinite(y0) || !std::isfinite(y1) || y1 < y0) return {};
+    const float mid = y0 + (y1 - y0) * 0.5f;
+    std::vector<std::pair<float, float>> whole, ever, moreWhole, moreEver;
+    for (const auto& c : comps) {
+        const auto inside = areaComponentIntervals(*this, c, mid);
+        const auto sweptEdges = areaSwept(*this, c, y0, y1);
+        const auto w = areaBoolean(inside, sweptEdges, [](bool a, bool b) { return a && !b; });
+        const auto e = areaBoolean(inside, sweptEdges, [](bool a, bool b) { return a || b; });
+        if (c.op == PATH_COMBINE || c.op == PATH_JOIN) {
+            moreWhole.insert(moreWhole.end(), w.begin(), w.end());
+            moreEver.insert(moreEver.end(), e.begin(), e.end());
+            continue;
+        }
+        whole = unionAll(std::move(whole), moreWhole);
+        ever = unionAll(std::move(ever), moreEver);
+        if (c.op == PATH_SUBTRACT) {
+            whole = areaBoolean(whole, e, [](bool a, bool b) { return a && !b; });
+            ever = areaBoolean(ever, w, [](bool a, bool b) { return a && !b; });
+        } else if (c.op == PATH_INTERSECT) {
+            whole = areaBoolean(whole, w, [](bool a, bool b) { return a && b; });
+            ever = areaBoolean(ever, e, [](bool a, bool b) { return a && b; });
+        } else if (c.op == PATH_EXCLUDE) {
+            const auto both = areaBoolean(whole, w, [](bool a, bool b) { return a && b; });
+            const auto x = areaBoolean(areaBoolean(whole, e, [](bool a, bool b) { return a && !b; }),
+                                       areaBoolean(w, ever, [](bool a, bool b) { return a && !b; }),
+                                       [](bool a, bool b) { return a || b; });
+            ever = areaBoolean(areaBoolean(ever, e, [](bool a, bool b) { return a || b; }), both,
+                               [](bool a, bool b) { return a && !b; });
+            whole = x;
+        }
+    }
+    auto merged = unionAll(std::move(whole), moreWhole);
+    std::vector<std::pair<float, float>> out;
+    for (const auto& s : merged) if (s.second - s.first >= minWidth) out.push_back(s);
+    return out;
+}
+
+// after PhotoCraft (crates/text/src/area.rs AreaShape::next_row)
+bool AreaShape::nextRow(float from, float ascent, float descent, float minWidth,
+                        float& outBaseline, std::vector<std::pair<float, float>>& outSpans) const {
+    if (!std::isfinite(from) || !std::isfinite(ascent) || !std::isfinite(descent)) return false;
+    const float start = std::max(from, bounds[1] + ascent);
+    const float step = std::max((bounds[3] - bounds[1]) / 512.0f, 0.5f);
+    float b = start;
+    for (size_t iter = 0; iter < AREA_MAX_ROW_STEPS; ++iter) {
+        if (b + descent > bounds[3]) return false;
+        auto s = spans(b - ascent, b + descent, minWidth);
+        if (!s.empty()) {
+            outBaseline = b;
+            outSpans = std::move(s);
+            return true;
+        }
+        b += step;
+    }
+    return false;
+}
+
+// after PhotoCraft (crates/text/src/area.rs AreaShape::contains)
+bool AreaShape::contains(float x, float y) const {
+    if (!std::isfinite(x) || !std::isfinite(y)) return false;
+    const auto iv = areaIntervalsAt(*this, y);
+    for (const auto& s : iv) if (s.first <= x && x < s.second) return true;
+    return false;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/type_area_cmds.rs fill_path): map a document-space path into
+// the text layer's local space and turn it into area type, rejecting bad or over-complex paths.
+bool typeFillPath(Text& t, const BezierPath& source, bool evenOdd) {
+    size_t totalKnots = 0;
+    for (const auto& sp : source) {
+        if (sp.knots.size() > AreaShape::MAX_KNOTS - totalKnots) return false;
+        totalKnots += sp.knots.size();
+    }
+    const float sx = std::clamp(std::isfinite(t.scaleX) ? t.scaleX : 1.0f, 0.01f, 100.0f);
+    const float sy = std::clamp(std::isfinite(t.scaleY) ? t.scaleY : 1.0f, 0.01f, 100.0f);
+    const float angle = (std::isfinite(t.rotation) ? t.rotation : 0.0f) * 0.017453292519943295f;
+    const float cs = std::cos(angle), sn = std::sin(angle);
+    auto toLocal = [&](float px, float py, float& lx, float& ly) {
+        const float dx = px - t.x, dy = py - t.y;
+        lx = (cs * dx + sn * dy) / sx;
+        ly = (-sn * dx + cs * dy) / sy;
+    };
+    BezierPath local = source;
+    for (auto& sp : local) {
+        for (auto& k : sp.knots) {
+            toLocal(k.ax, k.ay, k.ax, k.ay);
+            toLocal(k.ix, k.iy, k.ix, k.iy);
+            toLocal(k.ox, k.oy, k.ox, k.oy);
+        }
+    }
+    if (!AreaShape::create(local, t.vertical, evenOdd).has_value()) return false;
+    t.path = std::move(local);
+    t.areaText = true;
+    t.areaEvenOdd = evenOdd;
+    t.pathText = false; t.pathFlip = false; t.pathStart = 0; t.pathEnd = -1;
+    t.boxWidth = 0; t.boxHeight = 0;
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/type_extra_cmds.rs detach_from_path): release path text to
+// point text, or release area type to a paragraph box over the path's bounds.
+bool typeDetachFromPath(Text& t) {
+    if (t.areaText) {
+        float b[4] = {};
+        if (!AreaShape::pathBounds(t.path, b)) return false;
+        const float sx = std::clamp(std::isfinite(t.scaleX) ? t.scaleX : 1.0f, 0.01f, 100.0f);
+        const float sy = std::clamp(std::isfinite(t.scaleY) ? t.scaleY : 1.0f, 0.01f, 100.0f);
+        const float angle = (std::isfinite(t.rotation) ? t.rotation : 0.0f) * 0.017453292519943295f;
+        const float cs = std::cos(angle), sn = std::sin(angle);
+        const float dx = b[0] * sx, dy = b[1] * sy;
+        t.x += cs * dx - sn * dy;
+        t.y += sn * dx + cs * dy;
+        t.boxWidth = std::max(1.0f, b[2] - b[0]);
+        t.boxHeight = std::max(1.0f, b[3] - b[1]);
+        t.areaText = false; t.areaEvenOdd = false;
+        t.path.clear();
+        return true;
+    }
+    if (t.pathText) {
+        const TextPathMetric metric = pathMetric(t);
+        float px = 0, py = 0, tx = 0, ty = 0;
+        if (metric.sample(t.pathStart, px, py, tx, ty)) { t.x = px; t.y = py; }
+        t.pathText = false; t.pathFlip = false; t.pathStart = 0; t.pathEnd = -1;
+        t.path.clear();
+        return true;
+    }
+    return false;
+}
+
+// after PhotoCraft (crates/text/src/layout/area.rs AreaRows): lazy sequence of baselines & spans inside AreaShape.
+struct AreaRows {
+    static constexpr size_t MAX_AREA_ROWS = 4096;
+    const AreaShape* area = nullptr;
+    float ascent = 0, descent = 0, leading = 0;
+    float minWidth = 1.0f;
+    float next = 0;
+    std::vector<std::pair<float, std::vector<std::pair<float, float>>>> rows;
+    bool done = false;
+
+    const std::pair<float, std::vector<std::pair<float, float>>>* get(size_t i) {
+        while (rows.size() <= i && !done) {
+            float b = 0;
+            std::vector<std::pair<float, float>> sp;
+            if (rows.size() < MAX_AREA_ROWS && area->nextRow(next, ascent, descent, minWidth, b, sp)) {
+                next = b + leading;
+                rows.push_back({b, std::move(sp)});
+            } else {
+                done = true;
+            }
+        }
+        return i < rows.size() ? &rows[i] : nullptr;
+    }
+
+    bool firstFit(size_t row, size_t span, float width, float inset, size_t& outRow, size_t& outSpan) {
+        size_t r = row, first = span;
+        while (const auto* rowData = get(r)) {
+            const auto& sp = rowData->second;
+            for (size_t j = first; j < sp.size(); ++j) {
+                if (sp[j].second - sp[j].first - inset + 0.5f >= width) {
+                    outRow = r; outSpan = j;
+                    return true;
+                }
+            }
+            ++r;
+            first = 0;
+        }
+        return false;
+    }
+};
+
+struct AreaLineSlot {
+    std::vector<TextGlyph> glyphs;
+    size_t paragraph = 0;
+    size_t startByte = 0, endByte = 0;
+    float baseline = 0, spanX0 = 0, spanX1 = 0, avail = 0;
+    float ascent = 0, descent = 0;
+    bool firstInParagraph = false, lastInParagraph = false;
+};
+
 // the text drawn without Warp Text; logical: its lines' extent in text space before the layer's transform (PhotoCraft's
 // TextLayout::bounds: each line from its start to its end, ascent above the baseline to descent below)
-static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& cov, float box[4], float dpi, float logical[4]) {
+static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& cov, float box[4], float dpi, float logical[4],
+                             TextLayoutInfo* layoutOut = nullptr, bool rasterize = true) {
     logical[0] = logical[1] = 1e9f; logical[2] = logical[3] = -1e9f;
     auto extend = [&](float x0, float y0, float x1, float y1) {
         logical[0] = std::min(logical[0], std::min(x0, x1)); logical[1] = std::min(logical[1], std::min(y0, y1));
         logical[2] = std::max(logical[2], std::max(x0, x1)); logical[3] = std::max(logical[3], std::max(y0, y1));
     };
-    cov.assign((size_t)w * h, 0.0f);
+    if (rasterize) cov.assign((size_t)w * h, 0.0f);
+    if (layoutOut) { layoutOut->lines.clear(); layoutOut->glyphPos.clear(); }
     box[0] = t.x; box[1] = t.y; box[2] = t.x; box[3] = t.y;
     Loaded* F = fontFor(t.font.empty() ? defaultFont() : t.font);
     if (!F) return false;
@@ -646,6 +1087,8 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
     paragraphIndexes.reserve(styles.size());
     size_t byte = 0, run = 0, runEnd = normalizedParagraphs.empty() ? 0 : normalizedParagraphs[0].bytes;
     size_t paragraphIndex = 0;
+    std::vector<std::pair<size_t, size_t>> paraByteRanges;
+    size_t paraStartByte = 0;
     for (size_t character = 0; character < styles.size() && byte < t.str.size(); ++character) {
         while (run + 1 < normalizedParagraphs.size() && byte >= runEnd) {
             ++run;
@@ -657,11 +1100,21 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
         paragraphIndexes.push_back(paragraphIndex);
         size_t length = 0;
         const uint32_t cp = utf8CodePoint(t.str, byte, length);
-        byte += std::max<size_t>(1, length);
-        if (cp == '\n') ++paragraphIndex;
+        const size_t nextByte = byte + std::max<size_t>(1, length);
+        if (cp == '\n') {
+            paraByteRanges.push_back({paraStartByte, byte});
+            paraStartByte = nextByte;
+            ++paragraphIndex;
+        }
+        byte = nextByte;
     }
-    if (!t.vertical) wrapLines(lines, styles, fallback, t.font, t.boxWidth,
-        36.0f * (std::isfinite(dpi) && dpi > 0 ? dpi : 72.0f) / 72.0f, paragraphStyles, pointsToPixels);
+    paraByteRanges.push_back({paraStartByte, t.str.size()});
+    const std::optional<AreaShape> areaShape = (t.areaText && !t.pathText)
+        ? AreaShape::create(t.path, t.vertical, t.areaEvenOdd)
+        : std::nullopt;
+    const float tabInterval = 36.0f * (std::isfinite(dpi) && dpi > 0 ? dpi : 72.0f) / 72.0f;
+    if (!t.vertical && !areaShape.has_value()) wrapLines(lines, styles, fallback, t.font, t.boxWidth,
+        tabInterval, paragraphStyles, pointsToPixels);
     const TextPathMetric path = t.pathText ? pathMetric(t) : TextPathMetric();
     const bool pathOn = t.pathText && !t.vertical && path.length > 0;
     float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
@@ -670,6 +1123,7 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
                     float horizontalScale, float verticalScale, float baselineShift, bool shiftAlongX,
                     bool fauxBold, bool fauxItalic, bool underline, bool strikethrough,
                     float pathCenter = std::numeric_limits<float>::quiet_NaN()) {   // one glyph, its origin at (gx, gy) (the baseline)
+        if (!rasterize) return;
         const float sx = gx - std::floor(gx);
         int x0, y0, x1, y1;
         const float rasterScaleX=glyphScale*horizontalScale,rasterScaleY=glyphScale*verticalScale;
@@ -831,6 +1285,296 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
         return stbtt_ScaleForPixelHeight(&loadedForGlyph(glyph)->info,
             std::max(1.0f, styleForCharacter(styles, glyph.character, fallback).size*glyph.sizeScale));
     };
+    if (areaShape.has_value()) {
+        // after PhotoCraft (crates/text/src/layout/area.rs break_area, layout/shaping.rs break_lines,
+        // layout/lines.rs place_line): lay out paragraphs row by row inside the closed path's spans.
+        auto measureAdvances = [&](const std::vector<TextGlyph>& seg, float startPos) {
+            if (!t.vertical) return glyphAdvances(seg, styles, fallback, t.font, tabInterval, startPos);
+            std::vector<float> out(seg.size(), 0.0f);
+            float pos = startPos;
+            for (size_t i = 0; i < seg.size(); ++i) {
+                if (seg[i].codepoint == '\t') out[i] = std::max(0.0f, nextTextTabStop(pos, tabInterval) - pos);
+                else {
+                    const TextStyle& st = styleForCharacter(styles, seg[i].character, fallback);
+                    const float hs = std::isfinite(st.horizontalScale) && st.horizontalScale > 0 ? st.horizontalScale : 1.0f;
+                    const float vs = std::isfinite(st.verticalScale) && st.verticalScale > 0 ? st.verticalScale : 1.0f;
+                    const float gs = st.size * seg[i].sizeScale;
+                    out[i] = gs * vs + st.tracking / 1000.0f * gs * hs;
+                }
+                pos += out[i];
+            }
+            return out;
+        };
+        bool hasPrevBaseline = false, areaFull = false;
+        float prevBaseline = 0.0f, pendingSpace = 0.0f;
+        for (size_t pi = 0; pi < lines.size() && !areaFull; ++pi) {
+            const auto& source = lines[pi];
+            const size_t pStart = pi < paraByteRanges.size() ? paraByteRanges[pi].first : t.str.size();
+            const size_t pEnd = pi < paraByteRanges.size() ? paraByteRanges[pi].second : t.str.size();
+            ParagraphStyle ps{};
+            if (!source.empty() && source.front().character < paragraphStyles.size()) {
+                ps = paragraphStyles[source.front().character];
+            } else {
+                size_t acc = 0;
+                for (const auto& pr : normalizedParagraphs) {
+                    ps = pr.style;
+                    if (pStart < acc + pr.bytes) break;
+                    acc += pr.bytes;
+                }
+                if (t.paragraphs.empty()) ps.align = t.align;
+            }
+            const TextStyle& firstStyle = !source.empty() ? styleForCharacter(styles, source.front().character, fallback) : fallback;
+            float pAsc = 0.0f, pDesc = 0.0f, pLead = 0.0f, pHalf = 0.0f;
+            for (const TextGlyph& g : source) {
+                const TextStyle& st = styleForCharacter(styles, g.character, fallback);
+                const float vs = std::isfinite(st.verticalScale) && st.verticalScale > 0 ? st.verticalScale : 1.0f;
+                const float gs = st.size * g.sizeScale;
+                pHalf = std::max(pHalf, gs * 0.5f);
+                if (Loaded* loaded = loadedForGlyph(g)) {
+                    int fa = 0, fd = 0, fg = 0; stbtt_GetFontVMetrics(&loaded->info, &fa, &fd, &fg);
+                    const float sc = scaleForGlyph(g);
+                    pAsc = std::max(pAsc, fa * sc * vs);
+                    pDesc = std::max(pDesc, -fd * sc * vs);
+                }
+                const float lf = (st.leading == 1.2f && ps.autoLeading != 1.2f) ? ps.autoLeading : st.leading;
+                pLead = std::max(pLead, std::max(0.5f, lf) * st.size * vs);
+            }
+            if (pLead <= 0.0f) {
+                const float lf = (firstStyle.leading == 1.2f && ps.autoLeading != 1.2f) ? ps.autoLeading : firstStyle.leading;
+                pLead = std::max(0.5f, lf) * firstStyle.size;
+            }
+            if (t.vertical) {
+                const float half = pHalf > 0.0f ? pHalf : firstStyle.size * 0.5f;
+                pAsc = half; pDesc = half;
+            } else if (pAsc <= 0.0f && pDesc <= 0.0f) {
+                pAsc = asc * scale; pDesc = -desc * scale;
+            }
+            const float spaceBefore = hasPrevBaseline ? ps.spaceBefore * pointsToPixels : 0.0f;
+            const float from = hasPrevBaseline ? (prevBaseline + pLead + pendingSpace + spaceBefore)
+                                               : (areaShape->bounds[1] + pAsc);
+            const float startIndent = ps.startIndent * pointsToPixels;
+            const float endIndent = ps.endIndent * pointsToPixels;
+            const float firstIndent = ps.firstIndent * pointsToPixels;
+            const float minWidth = std::max(1.0f, firstStyle.size);
+            AreaRows rows{&*areaShape, pAsc, pDesc, pLead, minWidth, from, {}, false};
+            AreaRows shapeRows{&*areaShape, pAsc, pDesc, pLead, minWidth, areaShape->bounds[1], {}, false};
+
+            std::vector<AreaLineSlot> paraSlots;
+            if (source.empty()) {
+                const auto* r0 = rows.get(0);
+                if (r0 && !r0->second.empty()) {
+                    const auto sp = r0->second[0];
+                    AreaLineSlot sl;
+                    sl.paragraph = pi; sl.startByte = pStart; sl.endByte = pEnd;
+                    sl.baseline = r0->first; sl.spanX0 = sp.first; sl.spanX1 = sp.second;
+                    sl.avail = std::max(1.0f, (sp.second - sp.first) - startIndent - endIndent - firstIndent);
+                    sl.ascent = pAsc; sl.descent = pDesc;
+                    sl.firstInParagraph = true; sl.lastInParagraph = true;
+                    paraSlots.push_back(std::move(sl));
+                } else {
+                    areaFull = true;
+                }
+            } else {
+                size_t row = 0, span = 0;
+                auto ensureSlot = [&]() -> bool {
+                    while (true) {
+                        const auto* rd = rows.get(row);
+                        if (!rd) return false;
+                        if (span < rd->second.size()) return true;
+                        ++row; span = 0;
+                    }
+                };
+                std::vector<TextGlyph> curLine;
+                float curUsed = 0.0f;
+                bool curFirstInPara = true;
+                float slotBaseline = 0.0f, slotX0 = 0.0f, slotX1 = 0.0f, slotAvail = 0.0f;
+                auto flushLine = [&](bool isLast) {
+                    AreaLineSlot sl;
+                    sl.glyphs = std::move(curLine);
+                    curLine.clear();
+                    sl.paragraph = pi;
+                    sl.startByte = sl.glyphs.empty() ? pStart : sl.glyphs.front().byteStart;
+                    sl.endByte = isLast ? pEnd : (sl.glyphs.empty() ? pStart : sl.glyphs.back().byteEnd);
+                    sl.baseline = slotBaseline;
+                    sl.spanX0 = slotX0; sl.spanX1 = slotX1; sl.avail = slotAvail;
+                    sl.ascent = pAsc; sl.descent = pDesc;
+                    sl.firstInParagraph = curFirstInPara;
+                    sl.lastInParagraph = isLast;
+                    paraSlots.push_back(std::move(sl));
+                    curUsed = 0.0f;
+                    curFirstInPara = false;
+                    ++span;
+                };
+                size_t at = 0;
+                while (at < source.size()) {
+                    const size_t sepStart = at;
+                    while (at < source.size() && (source[at].codepoint == ' ' || source[at].codepoint == '\t')) ++at;
+                    if (at == source.size()) {
+                        if (!curLine.empty()) flushLine(true);
+                        else if (paraSlots.empty()) {
+                            if (ensureSlot()) {
+                                const auto* rd = rows.get(row);
+                                const auto sp = rd->second[span];
+                                slotBaseline = rd->first; slotX0 = sp.first; slotX1 = sp.second;
+                                slotAvail = std::max(1.0f, (slotX1 - slotX0) - startIndent - endIndent - firstIndent);
+                                flushLine(true);
+                            } else {
+                                areaFull = true;
+                            }
+                        } else {
+                            paraSlots.back().endByte = pEnd;
+                            paraSlots.back().lastInParagraph = true;
+                        }
+                        break;
+                    }
+                    size_t wordEnd = at;
+                    while (wordEnd < source.size() && source[wordEnd].codepoint != ' ' && source[wordEnd].codepoint != '\t') ++wordEnd;
+                    std::vector<TextGlyph> seps(source.begin() + (std::ptrdiff_t)sepStart, source.begin() + (std::ptrdiff_t)at);
+                    std::vector<TextGlyph> word(source.begin() + (std::ptrdiff_t)at, source.begin() + (std::ptrdiff_t)wordEnd);
+                    if (!curLine.empty()) {
+                        const auto sepAdv = measureAdvances(seps, curUsed);
+                        const float sepW = std::accumulate(sepAdv.begin(), sepAdv.end(), 0.0f);
+                        const auto wordAdv = measureAdvances(word, curUsed + sepW);
+                        const float wordW = std::accumulate(wordAdv.begin(), wordAdv.end(), 0.0f);
+                        if (curUsed + sepW + wordW <= slotAvail + 0.5f) {
+                            curLine.insert(curLine.end(), seps.begin(), seps.end());
+                            curLine.insert(curLine.end(), word.begin(), word.end());
+                            curUsed += sepW + wordW;
+                            at = wordEnd;
+                            if (at == source.size()) flushLine(true);
+                            continue;
+                        }
+                        flushLine(false);
+                    }
+                    if (!ensureSlot()) { areaFull = true; break; }
+                    const float inset = startIndent + endIndent + (curFirstInPara ? firstIndent : 0.0f);
+                    const bool keepLeading = curFirstInPara && sepStart == 0 && !seps.empty();
+                    float leadW = 0.0f;
+                    if (keepLeading) {
+                        const auto leadAdv = measureAdvances(seps, 0.0f);
+                        leadW = std::accumulate(leadAdv.begin(), leadAdv.end(), 0.0f);
+                    }
+                    const auto wordAdv = measureAdvances(word, leadW);
+                    const float wordW = leadW + std::accumulate(wordAdv.begin(), wordAdv.end(), 0.0f);
+                    const auto* rd = rows.get(row);
+                    const auto sp = rd->second[span];
+                    const float avail = std::max(1.0f, (sp.second - sp.first) - inset);
+                    if (wordW > avail + 0.5f) {
+                        size_t fitRow = 0, fitSpan = 0;
+                        if (rows.firstFit(row, span + 1, wordW, inset, fitRow, fitSpan)) {
+                            row = fitRow; span = fitSpan;
+                        } else if (shapeRows.firstFit(0, 0, wordW, startIndent + endIndent, fitRow, fitSpan)) {
+                            areaFull = true;
+                            break;
+                        }
+                        // rows.firstFit may have grown rows.rows, invalidating rd; re-fetch it.
+                        rd = rows.get(row);
+                    }
+                    const auto chosen = rd->second[span];
+                    slotBaseline = rd->first;
+                    slotX0 = chosen.first; slotX1 = chosen.second;
+                    slotAvail = std::max(1.0f, (slotX1 - slotX0) - inset);
+                    if (keepLeading) curLine.insert(curLine.end(), seps.begin(), seps.end());
+                    curLine.insert(curLine.end(), word.begin(), word.end());
+                    curUsed = wordW;
+                    at = wordEnd;
+                    if (at == source.size()) flushLine(true);
+                }
+            }
+
+            for (const AreaLineSlot& sl : paraSlots) {
+                const auto& L = sl.glyphs;
+                auto advances = measureAdvances(L, 0.0f);
+                float wsum = std::accumulate(advances.begin(), advances.end(), 0.0f);
+                const float lineFirstIndent = sl.firstInParagraph ? firstIndent : 0.0f;
+                int align = std::clamp(ps.align, 0, 6);
+                const bool justify = align >= 3;
+                const bool justifyLine = justify && (align == 6 || !sl.lastInParagraph);
+                if (justify) align = align == 4 && sl.lastInParagraph ? 1 : align == 5 && sl.lastInParagraph ? 2 : 0;
+                if (justifyLine && sl.avail > wsum) {
+                    const size_t spaces = (size_t)std::count_if(L.begin(), L.end(), [](const TextGlyph& g) { return g.codepoint == ' '; });
+                    if (spaces) {
+                        const float extra = (sl.avail - wsum) / (float)spaces;
+                        for (size_t i = 0; i < L.size(); ++i) if (L[i].codepoint == ' ') advances[i] += extra;
+                        wsum += extra * (float)spaces;
+                    } else if (align == 0 && ps.align == 6 && L.size() > 1) {
+                        const float extra = (sl.avail - wsum) / (float)(L.size() - 1);
+                        for (size_t i = 0; i + 1 < L.size(); ++i) advances[i] += extra;
+                        wsum += extra * (float)(L.size() - 1);
+                    }
+                }
+                const float slack = std::max(0.0f, sl.avail - wsum);
+                const float lineStart = sl.spanX0 + startIndent + lineFirstIndent + (align == 1 ? slack * 0.5f : align == 2 ? slack : 0.0f);
+                if (layoutOut) {
+                    layoutOut->lines.push_back({sl.startByte, sl.endByte, sl.paragraph, lineStart, lineStart + wsum, sl.baseline, sl.ascent, sl.descent});
+                }
+                if (!t.vertical) {
+                    float localX = lineStart;
+                    const float localY = sl.baseline;
+                    extend(t.x + lineStart, t.y + localY - sl.ascent, t.x + lineStart + wsum, t.y + localY + sl.descent);
+                    for (size_t i = 0; i < L.size(); ++i) {
+                        const float adv = advances[i];
+                        if (layoutOut) layoutOut->glyphPos.push_back({localX, localY});
+                        if (L[i].codepoint == '\t') { localX += adv; continue; }
+                        Loaded* glyphFont = loadedForGlyph(L[i]);
+                        if (!glyphFont) { localX += adv; continue; }
+                        const TextStyle& st = styleForCharacter(styles, L[i].character, fallback);
+                        const float hs = std::isfinite(st.horizontalScale) && st.horizontalScale > 0 ? st.horizontalScale : 1.0f;
+                        const float vs = std::isfinite(st.verticalScale) && st.verticalScale > 0 ? st.verticalScale : 1.0f;
+                        const auto strike = strikeMetrics(*glyphFont);
+                        blit(L[i].codepoint, t.x + localX, t.y + localY, &glyphFont->info, scaleForGlyph(L[i]), st.size * L[i].sizeScale, L[i].character, adv,
+                             strike.first, strike.second, hs, vs, st.baselineShift * pointsToPixels, false,
+                             st.bold, st.italic, st.underline, st.strikethrough);
+                        localX += adv;
+                    }
+                } else {
+                    const float colX = -sl.baseline;
+                    float localY = lineStart;
+                    extend(t.x + colX - sl.ascent, t.y + lineStart, t.x + colX + sl.descent, t.y + lineStart + wsum);
+                    for (size_t i = 0; i < L.size(); ++i) {
+                        const float step = advances[i];
+                        if (L[i].codepoint == '\t') { localY += step; continue; }
+                        Loaded* glyphFont = loadedForGlyph(L[i]);
+                        if (!glyphFont) { localY += step; continue; }
+                        const float glyphScale = scaleForGlyph(L[i]);
+                        int adv = 0, lsb = 0; stbtt_GetCodepointHMetrics(&glyphFont->info, L[i].codepoint, &adv, &lsb);
+                        int fa = 0, fd = 0, fg = 0; stbtt_GetFontVMetrics(&glyphFont->info, &fa, &fd, &fg);
+                        const TextStyle& st = styleForCharacter(styles, L[i].character, fallback);
+                        const float hs = std::isfinite(st.horizontalScale) && st.horizontalScale > 0 ? st.horizontalScale : 1.0f;
+                        const float vs = std::isfinite(st.verticalScale) && st.verticalScale > 0 ? st.verticalScale : 1.0f;
+                        const float glyphBaseY = localY + fa * glyphScale * vs;
+                        if (layoutOut) layoutOut->glyphPos.push_back({colX, glyphBaseY});
+                        const auto strike = strikeMetrics(*glyphFont);
+                        blit(L[i].codepoint, t.x + colX - adv * glyphScale * hs * 0.5f, t.y + glyphBaseY, &glyphFont->info, glyphScale,
+                             st.size * L[i].sizeScale, L[i].character, step, strike.first, strike.second, hs, vs,
+                             st.baselineShift * pointsToPixels, true, st.bold, st.italic, st.underline, st.strikethrough);
+                        localY += step;
+                    }
+                }
+                prevBaseline = sl.baseline;
+                hasPrevBaseline = true;
+            }
+            pendingSpace = ps.spaceAfter * pointsToPixels;
+        }
+        if (minX <= maxX) { box[0] = minX; box[1] = minY; box[2] = maxX; box[3] = maxY; }
+        else {
+            float pb[4] = {};
+            if (AreaShape::pathBounds(t.path, pb)) {
+                const float ang = rotation * 0.017453292519943295f, cs = std::cos(ang), sn = std::sin(ang);
+                float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
+                for (float px : {pb[0], pb[2]}) for (float py : {pb[1], pb[3]}) {
+                    const float dx = px * transformX, dy = py * transformY;
+                    const float cx = t.x + cs * dx - sn * dy, cy = t.y + sn * dx + cs * dy;
+                    bx0 = std::min(bx0, cx); by0 = std::min(by0, cy); bx1 = std::max(bx1, cx); by1 = std::max(by1, cy);
+                }
+                box[0] = bx0; box[1] = by0; box[2] = bx1; box[3] = by1;
+            } else {
+                box[0] = t.x; box[1] = t.y; box[2] = t.x + t.size * 0.6f; box[3] = t.y + t.size;
+            }
+        }
+        if (logical[0] > logical[2]) { logical[0] = box[0]; logical[1] = box[1]; logical[2] = box[2]; logical[3] = box[3]; }
+        return true;
+    }
     struct LineMetrics { float ascent=0, descent=0, step=0; };
     std::vector<LineMetrics> metrics(lines.size());
     std::vector<float> baselines(lines.size());
@@ -899,8 +1643,14 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
             float gx = anchorX - (align == 1 ? wsum / 2 : align == 2 ? wsum : 0);
             const float gy = baselines[li];
             extend(gx, gy - metrics[li].ascent, gx + wsum, gy + metrics[li].descent);
+            if (layoutOut) {
+                const size_t sb = L.empty() ? (lineParagraphs[li] < paraByteRanges.size() ? paraByteRanges[lineParagraphs[li]].first : 0) : L.front().byteStart;
+                const size_t eb = L.empty() ? sb : L.back().byteEnd;
+                layoutOut->lines.push_back({sb, eb, lineParagraphs[li], gx, gx + wsum, gy, metrics[li].ascent, metrics[li].descent});
+            }
             for (size_t i = 0; i < L.size(); ++i) {
                 const float adv=advances[i];
+                if (layoutOut) layoutOut->glyphPos.push_back({gx, gy});
                 if(L[i].codepoint=='\t'){gx+=adv;continue;}
                 Loaded* glyphFont=loadedForGlyph(L[i]);
                 if(!glyphFont)continue;
@@ -926,7 +1676,13 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
             float gy = t.y - (t.align == 1 ? total / 2 : t.align == 2 ? total : 0) + metrics[li].ascent;
             const float cx = colX;
             extend(cx - metrics[li].step * 0.5f, gy - metrics[li].ascent, cx + metrics[li].step * 0.5f, gy - metrics[li].ascent + total);
+            if (layoutOut) {
+                const size_t sb = L.empty() ? (lineParagraphs[li] < paraByteRanges.size() ? paraByteRanges[lineParagraphs[li]].first : 0) : L.front().byteStart;
+                const size_t eb = L.empty() ? sb : L.back().byteEnd;
+                layoutOut->lines.push_back({sb, eb, lineParagraphs[li], gy - metrics[li].ascent, gy - metrics[li].ascent + total, -cx, metrics[li].step * 0.5f, metrics[li].step * 0.5f});
+            }
             for (size_t i = 0; i < L.size(); ++i) {
+                if (layoutOut) layoutOut->glyphPos.push_back({cx, gy});
                 if(L[i].codepoint=='\t'){gy+=advances[i];continue;}
                 Loaded* glyphFont=loadedForGlyph(L[i]);if(!glyphFont)continue;
                 const float glyphScale=scaleForGlyph(L[i]);int adv=0,lsb=0;stbtt_GetCodepointHMetrics(&glyphFont->info,L[i].codepoint,&adv,&lsb);
@@ -946,6 +1702,12 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
     else { box[0] = t.x; box[1] = t.y; box[2] = t.x + t.size * 0.6f; box[3] = t.y + t.size; }
     if (logical[0] > logical[2]) { logical[0] = box[0]; logical[1] = box[1]; logical[2] = box[2]; logical[3] = box[3]; }
     return true;
+}
+
+bool textLayout(const Text& t, TextLayoutInfo& out, float dpi) {
+    std::vector<float> cov;
+    float box[4], logical[4];
+    return textCoverageFlat(t, 0, 0, cov, box, dpi, logical, &out, false);
 }
 
 // Warp Text, after PhotoCraft (crates/text/src/render.rs WarpSink, layout_warp): the text is bent in text space over
