@@ -118,6 +118,16 @@ in the dialog; with a selection the new layer is masked to it. It runs
 `bathos-cli` next to itself, in its `plugins\Bathos` folder, where Bathos is installed, or in a Bathos folder nearby;
 otherwise use **Filter > Bathos > Find Bathos...**
 
+### Style transfer (Filter > Style Transfer)
+**Filter > Style Transfer...** repaints the picture (or a layer) in a painting's style and puts it in as a new layer,
+masked to the selection when there is one. Four ready styles, **Candy**, **Mosaic**, **Rain Princess** and **Udnie**,
+or **From a picture**: the style of any picture you pick. Sliders: **Detail** (the size it paints at: smaller makes
+bigger brush strokes), **Strength**, **Keep colours** (only the brushwork changes) and, for a picture's style,
+**Style scale**. It runs inside Chimera through ONNX Runtime, in under a second; the style (6.5 MB, or 27 MB for From
+a picture) downloads once, into `F:\AIModels\style` when there's one. The ready styles are PyTorch's
+[fast-neural-style](https://github.com/pytorch/examples/tree/main/fast_neural_style) (BSD-3); From a picture is
+[AdaIN](https://github.com/naoto0804/pytorch-AdaIN) (MIT). `tools/style/export_style.py` makes the ONNX files.
+
 ### Face swap (Filter > Mimic)
 **Filter > Mimic** swaps a face from a photo onto the picture (or a layer) and puts the result in as a new layer,
 masked to the selection when there is one. It runs **[Mimic](https://github.com/CursedPrograms/Mimic)** (Atelier's
