@@ -151,6 +151,11 @@ Mimic is installed, or in a Mimic folder nearby; otherwise use **Filter > Mimic 
 - **Paragraph styles:** alignment (left, centre, right, and the four justify modes), indents, space before and
   after, auto-leading and vertical alignment, per paragraph, from Text Properties or the options bar; Faux Bold,
   Faux Italic, Underline and Strikethrough per character; the next text's defaults when nothing is selected.
+- **Warp Text** (Type > Warp Text, or the options bar's button after the colour): Photoshop's fifteen styles (Arc,
+  Arc Lower, Arc Upper, Arch, Bulge, Shell Lower and Upper, Flag, Wave, Fish, Rise, Fisheye, Inflate, Squeeze,
+  Twist), horizontal or vertical, with bend and horizontal and vertical distortion, previewed live; the text stays
+  editable and the warp is saved with it. The options bar's last button shows or hides the Character and Paragraph
+  sections.
 - The **Move tool** moves text layers exactly, without a jump when grabbed.
 
 ### Crop, as Photoshop
