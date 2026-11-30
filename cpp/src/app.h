@@ -17,4 +17,9 @@ void dropFile(const std::string& path);          // a file dropped on the window
 // for --capture: run a little scripted session (open, select subject, mask...) before the screenshot
 void script(const std::string& what);
 bool busy();                                    // a Changeling still running (--capture waits for it)
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs): SDL2 IME composition events.
+bool imeActive();
+bool imeComposing();
+void imePreedit(const char* text, int start, int length);
+void imeCommit(const char* text);
 }

@@ -462,10 +462,39 @@ static Loaded* fontForStyle(const TextStyle& style, const std::string& fallback)
     const std::string& font = style.font.empty() ? fallback : style.font;
     return fontFor(font.empty() ? defaultFont() : font);
 }
+// after PhotoCraft (crates/text/src/layout/shaping.rs fallback_stack): when the chosen face
+// lacks a glyph (Japanese, Chinese, Korean, symbols), fall back to an installed system face.
+static Loaded* fontForCodepoint(Loaded* primary, int cp) {
+    if (!primary || cp <= 0x20 || stbtt_FindGlyphIndex(&primary->info, cp) != 0) return primary;
+    static const std::vector<Loaded*>& fallbacks = []() -> const std::vector<Loaded*>& {
+        static std::vector<Loaded*> list;
+        static const char* paths[] = {
+            "C:/Windows/Fonts/YuGothR.ttc",
+            "C:/Windows/Fonts/msyh.ttc",
+            "C:/Windows/Fonts/malgun.ttf",
+            "C:/Windows/Fonts/msgothic.ttc",
+            "C:/Windows/Fonts/seguisym.ttf",
+            "C:/Windows/Fonts/segoeui.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        };
+        std::error_code ec;
+        for (const char* p : paths) {
+            if (fs::exists(p, ec)) {
+                if (Loaded* l = fontFor(p)) list.push_back(l);
+            }
+        }
+        return list;
+    }();
+    for (Loaded* fb : fallbacks) {
+        if (fb && stbtt_FindGlyphIndex(&fb->info, cp) != 0) return fb;
+    }
+    return primary;
+}
 static float glyphAdvance(const TextGlyph& glyph, const TextGlyph* next, const std::vector<TextStyle>& styles,
                           const TextStyle& fallback, const std::string& fallbackFont) {
     const TextStyle& style = styleForCharacter(styles, glyph.character, fallback);
-    Loaded* loaded = fontForStyle(style, fallbackFont);
+    Loaded* loaded = fontForCodepoint(fontForStyle(style, fallbackFont), glyph.codepoint);
     if (!loaded) return 0;
     const float size = std::max(1.0f, style.size*glyph.sizeScale);
     const float scale = stbtt_ScaleForPixelHeight(&loaded->info, size);
@@ -1453,7 +1482,7 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
         }
     };
     auto loadedForGlyph = [&](const TextGlyph& glyph) {
-        return fontForStyle(styleForCharacter(styles, glyph.character, fallback), t.font);
+        return fontForCodepoint(fontForStyle(styleForCharacter(styles, glyph.character, fallback), t.font), glyph.codepoint);
     };
     auto scaleForGlyph = [&](const TextGlyph& glyph) {
         return stbtt_ScaleForPixelHeight(&loadedForGlyph(glyph)->info,
@@ -2073,4 +2102,188 @@ bool textAdjustKerningPair(Text& text,size_t caret,float by){
         byte=end;
     }
     text.syncSummary();return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs ime_offsets): resolve UTF-8
+// byte offsets of caret, anchor and preedit in one pass; a preedit past the end is stale.
+static size_t imeCharCount(const std::string& s) {
+    size_t count = 0, byte = 0;
+    while (byte < s.size()) {
+        size_t len = 0;
+        utf8CodePoint(s, byte, len);
+        byte += std::max<size_t>(1, len);
+        ++count;
+    }
+    return count;
+}
+static size_t imeByteOf(const std::string& s, size_t ch) {
+    size_t count = 0, byte = 0;
+    while (byte < s.size() && count < ch) {
+        size_t len = 0;
+        utf8CodePoint(s, byte, len);
+        byte += std::max<size_t>(1, len);
+        ++count;
+    }
+    return byte;
+}
+bool typeImeOffsets(const std::string& text, const TypeImeState& ed, TypeImeOffsets& out) {
+    out = {};
+    size_t preStart = 0, preEnd = 0;
+    if (ed.hasPreedit) {
+        if (ed.preeditLen > (std::numeric_limits<size_t>::max)() - ed.preeditStart) return false;
+        preStart = ed.preeditStart;
+        preEnd = ed.preeditStart + ed.preeditLen;
+    }
+    const size_t wanted[4] = {ed.caret, ed.anchor, preStart, preEnd};
+    constexpr size_t UNSET = (std::numeric_limits<size_t>::max)();
+    size_t bytes[4] = {UNSET, UNSET, UNSET, UNSET};
+    size_t chars = 0, byte = 0;
+    while (byte < text.size()) {
+        for (int i = 0; i < 4; ++i) if (bytes[i] == UNSET && wanted[i] == chars) bytes[i] = byte;
+        size_t len = 0;
+        utf8CodePoint(text, byte, len);
+        byte += std::max<size_t>(1, len);
+        ++chars;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (bytes[i] == UNSET) {
+            if (i >= 2 && wanted[i] > chars) return false;
+            bytes[i] = text.size();
+        }
+    }
+    if (ed.hasPreedit && preEnd > chars) return false;
+    out.cursorByte = bytes[0];
+    out.anchorByte = bytes[1];
+    out.hasPreedit = ed.hasPreedit;
+    if (ed.hasPreedit) {
+        out.preeditStartByte = bytes[2];
+        out.preeditEndByte = bytes[3];
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs ime_preedit_is_current)
+bool typeImePreeditIsCurrent(const std::string& text, const TypeImeState& ed, const TypeImeOffsets& off) {
+    if (!ed.hasPreedit) return true;
+    if (!off.hasPreedit || off.preeditEndByte < off.preeditStartByte || off.preeditEndByte > text.size()) return false;
+    return text.compare(off.preeditStartByte, off.preeditEndByte - off.preeditStartByte, ed.preeditText) == 0;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs reconcile_preedit): returns true if stale.
+bool typeImeReconcilePreedit(const std::string& text, TypeImeState& ed) {
+    if (!ed.hasPreedit) return false;
+    TypeImeOffsets off;
+    if (typeImeOffsets(text, ed, off) && typeImePreeditIsCurrent(text, ed, off)) return false;
+    ed.clearPreedit();
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs ime_update): write preedit text into
+// the layer so it lays out and reflows live, replace on every update, and finalise on commit.
+bool typeImeUpdate(Text& text, TypeImeState& ed, const std::string& incoming, bool commit) {
+    if (ed.hasPreedit && typeImeReconcilePreedit(text.str, ed)) return false;
+    const size_t n = imeCharCount(text.str);
+    std::string s;
+    s.reserve(incoming.size());
+    for (size_t i = 0; i < incoming.size(); ++i) {
+        if (incoming[i] == '\r') {
+            if (i + 1 < incoming.size() && incoming[i + 1] == '\n') ++i;
+            s.push_back('\n');
+        } else s.push_back(incoming[i]);
+    }
+    // Empty preedit or commit while nothing is being composed leaves text and selection alone (#1381).
+    if (s.empty() && !ed.hasPreedit) return false;
+    size_t start = 0, end = 0;
+    if (ed.hasPreedit && ed.preeditLen <= n && ed.preeditStart <= n - ed.preeditLen) {
+        start = ed.preeditStart;
+        end = ed.preeditStart + ed.preeditLen;
+    } else {
+        const size_t a = std::min(ed.caret, n), b = std::min(ed.anchor, n);
+        start = std::min(a, b);
+        end = std::max(a, b);
+    }
+    if (start == end && s.empty()) {
+        ed.clearPreedit();
+        return false;
+    }
+    const size_t len = imeCharCount(s);
+    const size_t sb = imeByteOf(text.str, start), eb = imeByteOf(text.str, end);
+    if (!text.replaceText(sb, eb, s)) return false;
+    ed.caret = start + len;
+    ed.anchor = ed.caret;
+    if (commit || len == 0) {
+        ed.clearPreedit();
+    } else {
+        ed.hasPreedit = true;
+        ed.preeditStart = start;
+        ed.preeditLen = len;
+        ed.preeditText = s;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs ime_delete_chars, ime_delete_bytes, ime_delete_around)
+static bool typeImeDeleteAround(Text& text, TypeImeState& ed, size_t from, size_t start, size_t end, size_t to) {
+    if (from >= start && end >= to) return false;
+    if (end < to) {
+        if (!text.replaceText(imeByteOf(text.str, end), imeByteOf(text.str, to), "")) return false;
+    }
+    if (from < start) {
+        if (!text.replaceText(imeByteOf(text.str, from), imeByteOf(text.str, start), "")) return false;
+    }
+    const size_t shift = start - from;
+    ed.caret = ed.caret > shift ? ed.caret - shift : 0;
+    ed.anchor = ed.anchor > shift ? ed.anchor - shift : 0;
+    if (ed.hasPreedit) ed.preeditStart = ed.preeditStart > shift ? ed.preeditStart - shift : 0;
+    return true;
+}
+bool typeImeDeleteChars(Text& text, TypeImeState& ed, size_t beforeChars, size_t afterChars) {
+    if (ed.hasPreedit && typeImeReconcilePreedit(text.str, ed)) return false;
+    const size_t n = imeCharCount(text.str);
+    size_t start = 0, end = 0;
+    if (ed.hasPreedit) {
+        if (ed.preeditLen > n || ed.preeditStart > n - ed.preeditLen) return false;
+        start = ed.preeditStart; end = start + ed.preeditLen;
+    } else {
+        const size_t a = std::min(ed.caret, n), b = std::min(ed.anchor, n);
+        start = std::min(a, b); end = std::max(a, b);
+    }
+    const size_t from = start > beforeChars ? start - beforeChars : 0;
+    const size_t to = std::min(n, end + std::min(afterChars, n - end));
+    return typeImeDeleteAround(text, ed, from, start, end, to);
+}
+bool typeImeDeleteBytes(Text& text, TypeImeState& ed, size_t beforeBytes, size_t afterBytes) {
+    if (ed.hasPreedit && typeImeReconcilePreedit(text.str, ed)) return false;
+    const size_t n = imeCharCount(text.str);
+    size_t start = 0, end = 0;
+    if (ed.hasPreedit) {
+        if (ed.preeditLen > n || ed.preeditStart > n - ed.preeditLen) return false;
+        start = ed.preeditStart; end = start + ed.preeditLen;
+    } else {
+        const size_t a = std::min(ed.caret, n), b = std::min(ed.anchor, n);
+        start = std::min(a, b); end = std::max(a, b);
+    }
+    const size_t startByte = imeByteOf(text.str, start), endByte = imeByteOf(text.str, end);
+    const size_t fromByte = startByte > beforeBytes ? startByte - beforeBytes : 0;
+    size_t beforeChars = 0, byte = 0;
+    while (byte < startByte) {
+        size_t len = 0;
+        utf8CodePoint(text.str, byte, len);
+        const size_t step = std::max<size_t>(1, len);
+        if (byte >= fromByte) ++beforeChars;
+        byte += step;
+    }
+    size_t afterChars = 0;
+    byte = endByte;
+    while (byte < text.str.size()) {
+        size_t len = 0;
+        utf8CodePoint(text.str, byte, len);
+        const size_t step = std::max<size_t>(1, len);
+        if (byte - endByte + step <= afterBytes) ++afterChars;
+        else break;
+        byte += step;
+    }
+    const size_t from = start > beforeChars ? start - beforeChars : 0;
+    const size_t to = std::min(n, end + std::min(afterChars, n - end));
+    return typeImeDeleteAround(text, ed, from, start, end, to);
 }

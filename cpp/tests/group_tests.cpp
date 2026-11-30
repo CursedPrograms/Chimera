@@ -1569,6 +1569,63 @@ static bool bidiAutoPunctuationAndAreaRtl() {
     return a && shin && a->x < shin->x;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/tests.rs ime_preedit_is_replaced_by_each_update_and_commit_finalises):
+// each preedit replaces the previous composition, commit finalises, cancel removes only preedit,
+// and a stale preedit range drops the pending commit without corrupting committed text.
+static bool imePreeditReplacedAndCommitFinalises() {
+    Text t; t.size = 24; t.str = "Lorem Ipsum";
+    TypeImeState ed; ed.anchor = 0; ed.caret = 11;
+    if (!typeImeUpdate(t, ed, "\xE3\x81\xAB", false) || t.str != "\xE3\x81\xAB") return false;
+    if (!typeImeUpdate(t, ed, "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93", false)) return false;
+    if (!typeImeUpdate(t, ed, "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93\xE3\x81\x94", false)) return false;
+    if (t.str != "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93\xE3\x81\x94" || !ed.hasPreedit || ed.preeditStart != 0 || ed.preeditLen != 4) return false;
+    if (!typeImeUpdate(t, ed, "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", true)) return false;
+    if (t.str != "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E" || ed.caret != 3 || ed.anchor != 3 || ed.hasPreedit) return false;
+    // Next composition starts after committed text; cancelling removes it again.
+    if (!typeImeUpdate(t, ed, "\xE3\x81\x82", false) || t.str != "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\x82") return false;
+    if (!typeImeUpdate(t, ed, "", false) || t.str != "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E" || ed.hasPreedit) return false;
+    // Stale preedit range past end of text (e.g. after undo): invalidates and drops commit.
+    ed.hasPreedit = true; ed.preeditStart = 10; ed.preeditLen = 5; ed.preeditText = "stale";
+    if (typeImeUpdate(t, ed, "x", true) || t.str != "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E" || ed.hasPreedit) return false;
+    // Stale preedit whose range still fits in length but holds different text is also dropped.
+    ed.hasPreedit = true; ed.preeditStart = 0; ed.preeditLen = 2; ed.preeditText = "\xE3\x81\x82\xE3\x81\x84";
+    if (typeImeUpdate(t, ed, "y", true) || t.str != "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E" || ed.hasPreedit) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/canvas_tests.rs empty_ime_events_never_delete_the_selection):
+// empty preedit and empty commit while not composing must leave text and selection untouched.
+static bool emptyImeEventsNeverDeleteSelection() {
+    Text t; t.size = 24; t.str = "hello world";
+    TypeImeState ed; ed.anchor = 0; ed.caret = 5;
+    if (typeImeUpdate(t, ed, "", false) || t.str != "hello world" || ed.anchor != 0 || ed.caret != 5) return false;
+    if (typeImeUpdate(t, ed, "", true) || t.str != "hello world" || ed.anchor != 0 || ed.caret != 5) return false;
+    if (!typeImeUpdate(t, ed, "\xE3\x81\x8B", false) || t.str != "\xE3\x81\x8B world") return false;
+    if (!typeImeUpdate(t, ed, "", false) || t.str != " world" || ed.hasPreedit) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_tests.rs reversed_selection_keeps_its_direction_in_byte_offsets,
+// ime_edit.rs ime_delete_chars, ime_delete_bytes): directional offsets, surrounding deletion and CJK rendering.
+static bool imeDeleteSurroundingAndDirectionalOffsets() {
+    Text t; t.size = 28; t.str = "a\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E""b";
+    TypeImeState ed; ed.caret = 1; ed.anchor = 4;
+    TypeImeOffsets off;
+    if (!typeImeOffsets(t.str, ed, off) || off.cursorByte != 1 || off.anchorByte != 10) return false;
+    // Delete 1 char before and 1 char after the active selection ("日本語" stays intact).
+    if (!typeImeDeleteChars(t, ed, 1, 1) || t.str != "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E") return false;
+    // Delete by UTF-8 bytes: 2 bytes before a 3-byte Japanese char leaves that char intact.
+    t.str = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
+    ed.caret = 1; ed.anchor = 2; ed.clearPreedit();
+    if (typeImeDeleteBytes(t, ed, 2, 2) || t.str != "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E") return false;
+    if (!typeImeDeleteBytes(t, ed, 3, 3) || t.str != "\xE6\x9C\xAC") return false;
+    // CJK fallback font renders real ink even with the default Latin font.
+    std::vector<float> cov; float box[4] = {};
+    if (!textCoverage(t, 200, 120, cov, box, 72.0f)) return false;
+    float sum = 0; for (float v : cov) sum += v;
+    return sum > 10.0f;
+}
+
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -1662,6 +1719,9 @@ int runSelfTests() {
         {"RTL text is reordered by bidi levels and direction", rtlTextIsReordered},
         {"paragraph direction edits per paragraph, persists and places RTL caret", paragraphDirectionEditsPerParagraphAndPersists},
         {"bidi Auto RTL, trailing punctuation and area type RTL", bidiAutoPunctuationAndAreaRtl},
+        {"IME preedit updates replace in place and commit finalises", imePreeditReplacedAndCommitFinalises},
+        {"empty IME events never delete the active selection", emptyImeEventsNeverDeleteSelection},
+        {"IME surrounding deletion, directional offsets and CJK fallback", imeDeleteSurroundingAndDirectionalOffsets},
     };
     int failed = 0;
     for (const Test& test : tests) {

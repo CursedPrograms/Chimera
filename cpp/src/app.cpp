@@ -2839,6 +2839,10 @@ static bool typeMaskEditing = false;    // a Type Mask tool: typing into typeMas
 static Text typeMask;
 static char typeBuf[8192] = "";
 static bool typeFocus = false;
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs): active IME preedit state.
+static TypeImeState typeIme;
+static bool typeEditorFocused = false;
+static bool typeImeSyncEditor = false;
 // after PhotoCraft (crates/engine/src/prefs.rs TypePrefs): these Type options are user preferences.
 static bool typeSmartQuotesEnabled = true, typePlaceholderEnabled = true;
 static bool typeSelectPlaceholder = false, typePreferencesScriptOpen = false;
@@ -2887,6 +2891,7 @@ static void typeCommit() {
     typeBoxDrag = false;
     typeResizeHandle = -1;
     typeSelectPlaceholder=false;
+    typeIme.clearPreedit(); typeEditorFocused = false; typeImeSyncEditor = false;
     if (typeMaskEditing) {   // the letters as a selection
         typeMaskEditing = false;
         typeMask.str = typeBuf;
@@ -2916,6 +2921,7 @@ static void typeCommit() {
 static void typeCancel() {
     typeClickOwner=-1;typeClickRun=0;
     typeMoving=false;typeRotating=false;typeScaleHandle=-1;typeBoxDrag=false;typeResizeHandle=-1;typeSelectPlaceholder=false;
+    typeIme.clearPreedit(); typeEditorFocused = false; typeImeSyncEditor = false;
     if(typeMaskEditing){typeMaskEditing=false;typeLayer=-1;typeFocus=false;}
     else if(typeEditHasSnapshot){const bool wasDirty=typeEditOriginalDoc.dirty;doc=typeEditOriginalDoc;changed();doc.dirty=wasDirty;selChanged();typeLayer=-1;typeFocus=false;}
     else {typeLayer=-1;typeFocus=false;}
@@ -3223,6 +3229,7 @@ static void typePathDragCancel() {
 // unless Shift requests a new layer, then select its content in the editor.
 static void typeBegin(ImVec2 c, bool forceNew = false) {
     typeStyleSelectionValid=false;typeStyleSelectionLayer=-1;
+    typeIme = TypeImeState{}; typeImeSyncEditor = false;
     // on a text layer's letters: edit it again; else new text where clicked (its first line's top a little above)
     const int hit = forceNew ? -1 : typeHitLayer(doc, c);
     if (hit >= 0) {
@@ -3733,16 +3740,47 @@ bool typeWordNavigationShortcut(bool ctrl,bool alt,bool shift,bool mac,bool supe
 bool typeDocumentNavigationShortcut(bool ctrl,bool alt,bool mac,bool super){
     return !alt&&(mac?super:ctrl);
 }
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs ime_update): apply SDL2 IME
+// preedit and commit events directly to the edited text layer while syncing the live editor.
+static void typeImeApply(const char* s, bool commit) {
+    Text* target = nullptr;
+    if (typeMaskEditing) target = &typeMask;
+    else if (typeLayer >= 0 && typeLayer < (int)doc.layers.size() && doc.layers[typeLayer].isText()) target = &doc.layers[typeLayer].text;
+    if (!target) return;
+    typeIme.layer = typeLayer;
+    Text updated = *target;
+    if (!typeImeUpdate(updated, typeIme, s ? s : "", commit)) return;
+    snprintf(typeBuf, sizeof typeBuf, "%s", updated.str.c_str());
+    typeImeSyncEditor = true;
+    typeSelectPlaceholder = false;
+    if (!typeMaskEditing) {
+        typeRemember("Edit Text");
+        Layer& L = doc.layers[typeLayer];
+        L.text = std::move(updated);
+        renderFill(doc, L);
+        changed();
+        L.name = textLayerName(L.text.str);
+    } else {
+        typeMask = std::move(updated);
+    }
+}
+bool imeActive() { return tool == T_TYPE && (typeLayer >= 0 || typeMaskEditing) && typeEditorFocused; }
+bool imeComposing() { return imeActive() && typeIme.hasPreedit; }
+void imePreedit(const char* text, int /*start*/, int /*length*/) { typeImeApply(text, false); }
+void imeCommit(const char* text) { typeImeApply(text, true); }
+
 // the box typed into, over the picture where the text is (the layer shows the letters as they're typed)
 static void typeEditor() {
-    if (typeLayer < 0 && !typeMaskEditing) return;
-    if (typeLayer >= (int)doc.layers.size() || (typeLayer >= 0 && !doc.layers[typeLayer].isText())) { typeLayer = -1; return; }
+    if (typeLayer < 0 && !typeMaskEditing) { typeEditorFocused = false; return; }
+    if (typeLayer >= (int)doc.layers.size() || (typeLayer >= 0 && !doc.layers[typeLayer].isText())) { typeLayer = -1; typeEditorFocused = false; return; }
     const Text& t = typeMaskEditing ? typeMask : doc.layers[typeLayer].text;
-    const ImVec2 at = toScreen(t.x, t.y + t.size * 1.3f + 6);
+    const float below = std::max(t.y + t.size * 1.3f, t.box[3]);
+    const ImVec2 at = toScreen(t.x, below + 10);
     ImGui::SetNextWindowPos(ImVec2(at.x, at.y));
     ImGui::SetNextWindowBgAlpha(0.92f);
     ImGui::Begin("##typing", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
     if (typeFocus) { ImGui::SetKeyboardFocusHere(); typeFocus = false; }
+    typeEditorFocused = ImGui::IsWindowFocused() || ImGui::IsWindowAppearing();
     const ImGuiID typeInputId=ImGui::GetID("##tb");
     ImGuiInputTextState* movementState=ImGui::GetInputTextState(typeInputId);
     const bool wordModifier=typeWordNavigationShortcut(ImGui::GetIO().KeyCtrl,ImGui::GetIO().KeyAlt,ImGui::GetIO().KeyShift,ImGui::GetIO().ConfigMacOSXBehaviors,ImGui::GetIO().KeySuper);
@@ -3794,10 +3832,33 @@ static void typeEditor() {
     if(modifiedDelete){typeIo.KeyCtrl=typeIo.KeyAlt=typeIo.KeySuper=false;}
     if(typeSmartQuoteScriptStage==2){ImGuiIO& io=ImGui::GetIO();io.InputQueueCharacters.clear();for(ImWchar c:{'h','i',' ','"','y','o','u','"'})io.InputQueueCharacters.push_back(c);typeSmartQuoteScriptStage=3;}
     if(ImGui::IsWindowFocused())typeMapQueuedSmartQuotes(ImGui::GetInputTextState(typeInputId));
-    if (ImGui::InputTextMultiline("##tb", typeBuf, sizeof typeBuf, ImVec2(360, ImGui::GetTextLineHeight() * 4 + 8), ImGuiInputTextFlags_AllowTabInput)) {
+    struct TypeImeCbData { const Text* target; };
+    TypeImeCbData imeCbData{&t};
+    auto imeCallback = [](ImGuiInputTextCallbackData* data) -> int {
+        if (!typeImeSyncEditor) return 0;
+        const auto* cb = static_cast<const TypeImeCbData*>(data->UserData);
+        if (!cb || !cb->target) return 0;
+        const std::string& src = cb->target->str;
+        data->DeleteChars(0, data->BufTextLen);
+        data->InsertChars(0, src.c_str(), src.c_str() + src.size());
+        const int pos = (int)std::min(src.size(), typeByteOffset(src, typeIme.caret));
+        data->CursorPos = data->SelectionStart = data->SelectionEnd = pos;
+        typeImeSyncEditor = false;
+        return 0;
+    };
+    if (ImGui::InputTextMultiline("##tb", typeBuf, sizeof typeBuf, ImVec2(360, ImGui::GetTextLineHeight() * 4 + 8),
+                                  ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CallbackAlways, imeCallback, &imeCbData)) {
         if (!typeMaskEditing) { Layer& L = doc.layers[typeLayer];Text updated=L.text;if(typeApplyEditorText(updated,typeBuf)){
+            typeImeReconcilePreedit(updated.str, typeIme);
             typeRemember("Edit Text");L.text=std::move(updated);renderFill(doc,L);changed();L.name=textLayerName(L.text.str);}}
-        else typeApplyEditorText(typeMask,typeBuf);
+        else { typeApplyEditorText(typeMask,typeBuf); typeImeReconcilePreedit(typeMask.str, typeIme); }
+    }
+    if (!typeIme.hasPreedit) {
+        if (ImGuiInputTextState* st = ImGui::GetInputTextState(typeInputId)) {
+            typeIme.layer = typeLayer;
+            typeIme.caret = typeCodepointIndex(st, st->GetCursorPos());
+            typeIme.anchor = st->HasSelection() ? typeCodepointIndex(st, st->Stb.select_start) : typeIme.caret;
+        }
     }
     if(modifiedDelete){typeIo.KeyCtrl=savedCtrl;typeIo.KeyAlt=savedAlt;typeIo.KeySuper=savedSuper;}
     if(verticalDirection)typeMoveVerticalCaret(ImGui::GetInputTextState(typeInputId),typeBuf,movementCursor,movementRangeStart,movementRangeEnd,movementSelectionAnchor,movementSelected,verticalDirection,movementExtend);
@@ -4813,6 +4874,43 @@ static void drawCanvas() {
                     const ImVec2 p = L.text.boxWidth > 0 ? framePoint(handles[k * 2], handles[k * 2 + 1]) : toScreen(handles[k * 2], handles[k * 2 + 1]);
                     dl->AddRectFilled(ImVec2(p.x - 3.5f, p.y - 3.5f), ImVec2(p.x + 3.5f, p.y + 3.5f), IM_COL32(255,255,255,255));
                     dl->AddRect(ImVec2(p.x - 3.5f, p.y - 3.5f), ImVec2(p.x + 3.5f, p.y + 3.5f), C_PINK);
+                }
+            }
+            // after PhotoCraft (crates/ui-egui/src/tools/type_tool/overlay.rs draw_overlay, ime_edit.rs ime_geometry):
+            // underline active IME preedit clusters on the canvas and position the OS IME caret rect.
+            if (i == typeLayer && typeIme.hasPreedit && !L.text.vertical) {
+                TypeImeOffsets off;
+                if (typeImeOffsets(L.text.str, typeIme, off) && typeImePreeditIsCurrent(L.text.str, typeIme, off) && off.hasPreedit) {
+                    TextLayoutInfo layout;
+                    if (textLayout(L.text, layout, doc.dpi)) {
+                        const float ox = L.text.areaText ? L.text.x : 0.0f;
+                        const float oy = L.text.areaText ? L.text.y : 0.0f;
+                        for (size_t li = 0; li < layout.lines.size(); ++li) {
+                            const auto& ln = layout.lines[li];
+                            float ux0 = 1e9f, ux1 = -1e9f;
+                            for (const auto& cl : layout.clusters) {
+                                if (cl.line == li && cl.startByte >= off.preeditStartByte && cl.endByte <= off.preeditEndByte) {
+                                    ux0 = std::min(ux0, cl.x);
+                                    ux1 = std::max(ux1, cl.x + cl.advance);
+                                }
+                            }
+                            if (ux0 < ux1) {
+                                const float uy = ln.baseline + ln.descent * 0.5f;
+                                dl->AddLine(framePoint(ox + ux0, oy + uy), framePoint(ox + ux1, oy + uy), C_PINK, 2.0f);
+                            }
+                        }
+                        float cx = 0, top = 0, bot = 0;
+                        layout.caret(off.cursorByte, cx, top, bot);
+                        const ImVec2 p0 = framePoint(ox + cx, oy + top), p1 = framePoint(ox + cx, oy + bot);
+                        dl->AddLine(p0, p1, IM_COL32(255, 255, 255, 230), 3.0f);
+                        dl->AddLine(p0, p1, IM_COL32(0, 0, 0, 255), 1.25f);
+                        SDL_Rect imeRect;
+                        imeRect.x = (int)std::floor(std::min(p0.x, p1.x));
+                        imeRect.y = (int)std::floor(std::min(p0.y, p1.y));
+                        imeRect.w = std::max(2, (int)std::ceil(std::fabs(p1.x - p0.x)));
+                        imeRect.h = std::max(16, (int)std::ceil(std::fabs(p1.y - p0.y)));
+                        SDL_SetTextInputRect(&imeRect);
+                    }
                 }
             }
         }
@@ -7867,6 +7965,20 @@ void script(const std::string& what) {
         Doc back;
         if (!saveProject(doc, tmp, err) || !openDoc(tmp, back, err)) { fprintf(stderr, "clipfill: %s\n", err.c_str()); return; }
         fprintf(stderr, "clipfill: %d layers back, top clip=%d fill=%d style=%d\n", (int)back.layers.size(), back.layers.back().clip ? 1 : 0, back.layers.back().fill.kind, back.layers.back().fill.style);
+        changed();
+    }
+    if (what == "ime") {
+        Toolbar::select(Toolbar::TYPE_H); syncTool();
+        typeBegin(ImVec2(60, 120), true);
+        typeEditorFocused = true;
+        // Simulate Japanese IME composition: placeholder selected -> preedit -> commit -> live preedit underlined
+        typeIme.caret = 11; typeIme.anchor = 0; typeIme.layer = typeLayer;
+        imePreedit("\xE3\x81\xAB", 0, 1);
+        imePreedit("\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93", 0, 3);
+        imeCommit("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\n");
+        imePreedit("\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93\xE3\x81\x94", 0, 4);
+        fprintf(stderr, "ime: composing=%d preedit=(%zu,%zu) text=%s\n", typeIme.hasPreedit ? 1 : 0,
+                typeIme.preeditStart, typeIme.preeditLen, doc.cur().text.str.c_str());
         changed();
     }
     if (what == "direction") {

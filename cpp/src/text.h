@@ -155,3 +155,25 @@ void noteRecentFont(std::vector<std::string>& recent, const std::string& font, s
 void trimRecentFonts(std::vector<std::string>& recent, size_t cap);
 // after PhotoCraft (crates/engine/src/cmd/type_cmds.rs type.edit kernPair): adjust the pair before a caret.
 bool textAdjustKerningPair(Text& text, size_t caret, float by);
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs, ime.rs): IME preedit / composition
+// state in Unicode character indices, validated against the live text before mutating or underlining.
+struct TypeImeState {
+    size_t caret = 0, anchor = 0;
+    bool hasPreedit = false;
+    size_t preeditStart = 0, preeditLen = 0;
+    std::string preeditText;
+    int layer = -1;
+    void clearPreedit() { hasPreedit = false; preeditStart = 0; preeditLen = 0; preeditText.clear(); }
+};
+struct TypeImeOffsets {
+    size_t cursorByte = 0, anchorByte = 0;
+    bool hasPreedit = false;
+    size_t preeditStartByte = 0, preeditEndByte = 0;
+};
+bool typeImeOffsets(const std::string& text, const TypeImeState& ed, TypeImeOffsets& out);
+bool typeImePreeditIsCurrent(const std::string& text, const TypeImeState& ed, const TypeImeOffsets& off);
+bool typeImeReconcilePreedit(const std::string& text, TypeImeState& ed);
+bool typeImeUpdate(Text& text, TypeImeState& ed, const std::string& incoming, bool commit);
+bool typeImeDeleteChars(Text& text, TypeImeState& ed, size_t beforeChars, size_t afterChars);
+bool typeImeDeleteBytes(Text& text, TypeImeState& ed, size_t beforeBytes, size_t afterBytes);

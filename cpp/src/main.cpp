@@ -181,6 +181,21 @@ int main(int argc, char** argv) {
     while (!App::wantsQuit()) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_TEXTEDITING && App::imeActive()) {
+                App::imePreedit(e.edit.text, e.edit.start, e.edit.length);
+                continue;
+            }
+#ifdef SDL_TEXTEDITING_EXT
+            if (e.type == SDL_TEXTEDITING_EXT && App::imeActive()) {
+                App::imePreedit(e.editExt.text ? e.editExt.text : "", e.editExt.start, e.editExt.length);
+                SDL_free(e.editExt.text);
+                continue;
+            }
+#endif
+            if (e.type == SDL_TEXTINPUT && App::imeComposing()) {
+                App::imeCommit(e.text.text);
+                continue;
+            }
             ImGui_ImplSDL2_ProcessEvent(&e);
             if (e.type == SDL_QUIT) App::requestQuit();
             if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE && e.window.windowID == SDL_GetWindowID(win)) App::requestQuit();
