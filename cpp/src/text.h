@@ -47,6 +47,13 @@ struct Text {
     // Runs cover UTF-8 bytes; empty lists inherit the legacy layer-wide settings above.
     std::vector<TextRun> runs;
     std::vector<ParagraphRun> paragraphs;
+    // after PhotoCraft (crates/doc/src/text.rs TextWarp): Warp Text. The PSD warpStyle ("warpNone", "warpArc"...),
+    // the bend and the two distortions in percent (-100..100), and the axis the bend runs along. A style Chimera
+    // doesn't know (from elsewhere) is kept but not drawn. Path text follows its path instead.
+    std::string warpStyle = "warpNone";
+    float warpBend = 0, warpHDistort = 0, warpVDistort = 0;
+    bool warpHorizontal = true;
+    bool warped() const { return warpStyle != "warpNone"; }
     float box[4] = {0, 0, 0, 0};     // where it was last drawn (canvas), for clicking on it (not saved)
     bool active() const { return !str.empty() || !font.empty(); }
     std::string save() const;

@@ -2,6 +2,8 @@
 #include "doc.h"
 #include "blend.h"
 #include "text.h"
+#include "stylewarp.h"
+#include <cmath>
 #include "imgui_internal.h"
 
 #include <algorithm>
@@ -948,6 +950,98 @@ static bool recentFontsMoveForwardAndRespectCaps() {
     return recent.empty();
 }
 
+// ---------- Warp Text, after PhotoCraft (crates/geom/src/warp/tests.rs, crates/text/src/warp.rs tests) ----------
+// styles_parse_and_round_trip_names, short_ids_round_trip_with_psd_styles, styles_resolve_and_none_is_identity
+static bool warpStylesParseAndRoundTrip() {
+    for (int s = 0; s < StyleWarp::COUNT; ++s)
+        if (StyleWarp::parse(StyleWarp::id(s)) != s || StyleWarp::parse(StyleWarp::psdName(s)) != s || StyleWarp::parse(StyleWarp::label(s)) != s) return false;
+    return StyleWarp::parse("spiral") == -1 && StyleWarp::parse("Arc") == StyleWarp::ARC && StyleWarp::parse("warpTwist") == StyleWarp::TWIST &&
+           StyleWarp::parse("none") == StyleWarp::NONE && StyleWarp::parse("Arc Lower") == StyleWarp::ARC_LOWER &&
+           std::string(StyleWarp::id(StyleWarp::FLAG)) == "flag" && std::string(StyleWarp::psdName(StyleWarp::NONE)) == "warpNone";
+}
+// presets_at_bend_zero_are_identity; and None, or all zero, is no warp
+static bool warpPresetsAtBendZeroAreIdentity() {
+    const double B[4] = {10, 20, 110, 70};
+    for (int s = StyleWarp::ARC; s < StyleWarp::COUNT; ++s) {
+        const auto w = StyleWarp::Warp::make(s, 0, 0, 0, false, B);
+        double x, y; w.apply(33, 44, x, y);
+        if (w.active || x != 33 || y != 44) return false;
+    }
+    const double empty[4] = {0, 0, 0, 10};
+    return !StyleWarp::Warp::make(StyleWarp::NONE, 50, 0, 0, false, B).active && !StyleWarp::Warp::make(StyleWarp::ARC, 50, 0, 0, false, empty).active;
+}
+// presets_match_photoshop: Photoshop 27.11's own renders, measured by PhotoCraft (within 1.5 px)
+static bool warpPresetsMatchPhotoshop() {
+    const double SQUARE[4] = {128, 128, 384, 384}, WIDE[4] = {128, 208, 384, 304}, TALL[4] = {208, 128, 304, 384};
+    struct Case { int style; double bend, hd, vd; bool vertical; const double* box; int n; double p[3][4]; };
+    using S = StyleWarp::Style;
+    const Case cases[] = {
+        {S::ARC, 50, 0, 0, false, SQUARE, 3, {{272.5, 155.5, 296.5, 104.5}, {331.5, 182.5, 424.5, 168.5}, {259.5, 157.5, 264.5, 104.5}}},
+        {S::ARC, -100, 0, 0, false, SQUARE, 3, {{277.5, 354.5, 344.5, 472.5}, {140.5, 218.5, 40.5, 168.5}, {172.5, 237.5, 56.5, 264.5}}},
+        {S::FLAG, 50, 0, 0, false, SQUARE, 3, {{136.5, 143.5, 136.5, 120.5}, {136.5, 159.5, 136.5, 136.5}, {136.5, 175.5, 136.5, 152.5}}},
+        {S::TWIST, -50, 0, 0, false, SQUARE, 3, {{148.5, 205.5, 152.5, 216.5}, {197.5, 212.5, 200.5, 232.5}, {134.5, 212.5, 136.5, 216.5}}},
+        {S::SHELL_LOWER, 50, 0, 0, false, SQUARE, 3, {{248.5, 136.5, 248.5, 136.5}, {264.5, 136.5, 264.5, 136.5}, {232.5, 136.5, 232.5, 136.5}}},
+        {S::FISH, -100, 0, 0, false, SQUARE, 3, {{296.5, 355.5, 296.5, 440.5}, {344.5, 298.5, 344.5, 344.5}, {328.5, 356.5, 328.5, 472.5}}},
+        {S::BULGE, 50, 50, 0, false, SQUARE, 3, {{293.5, 147.5, 296.5, 88.5}, {293.5, 375.5, 296.5, 440.5}, {340.5, 281.5, 344.5, 296.5}}},
+        {S::ARC, 50, 0, -50, false, SQUARE, 3, {{181.5, 350.5, 184.5, 328.5}, {291.5, 372.5, 280.5, 344.5}, {232.5, 349.5, 232.5, 312.5}}},
+        {S::ARC, 50, 0, 0, true, SQUARE, 3, {{155.5, 272.5, 104.5, 296.5}, {182.5, 331.5, 168.5, 424.5}, {157.5, 259.5, 104.5, 264.5}}},
+        {S::ARC, 50, 0, 0, false, WIDE, 2, {{144.5, 269.6, 120.5, 264.5}, {271.5, 220.42, 280.5, 168.5}}},
+        {S::BULGE, 50, 0, 0, false, TALL, 2, {{249.11, 374.5, 248.5, 392.5}, {249.11, 360.5, 248.5, 376.5}}},
+        {S::FLAG, 50, 0, 0, true, WIDE, 2, {{137.5, 296.42, 184.5, 296.5}, {153.5, 296.42, 200.5, 296.5}}},
+        {S::RISE, 50, 0, 0, true, TALL, 2, {{250.97, 152.5, 344.5, 152.5}, {301.26, 264.5, 344.5, 264.5}}},
+        {S::BULGE, 60, 20, -10, false, WIDE, 2, {{208.5, 224.15, 200.5, 184.5}, {219.5, 277.42, 216.5, 296.5}}},
+        {S::ARC, 50, 30, 0, true, SQUARE, 2, {{331.5, 327.5, 296.5, 360.5}, {318.5, 240.5, 264.5, 232.5}}},
+    };
+    for (const Case& c : cases) {
+        const auto w = StyleWarp::Warp::make(c.style, c.bend, c.hd, c.vd, c.vertical, c.box);
+        for (int k = 0; k < c.n; ++k) {
+            double x, y; w.apply(c.p[k][0], c.p[k][1], x, y);
+            if (std::hypot(x - c.p[k][2], y - c.p[k][3]) >= 1.5) {
+                fprintf(stderr, "  %s %g h%g v%g%s: (%g, %g) -> (%.1f, %.1f), Photoshop (%g, %g)\n", StyleWarp::label(c.style), c.bend, c.hd, c.vd,
+                        c.vertical ? " vertical" : "", c.p[k][0], c.p[k][1], x, y, c.p[k][2], c.p[k][3]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+// every_style_is_continuous_and_fixes_the_centre_column, arc_raises_the_middle_relative_to_the_ends,
+// bulge_and_squeeze_change_height_in_the_middle (text bounds [0, -40, 200, 10])
+static bool warpTextStylesBehaveAsPhotoCraft() {
+    const double B[4] = {0, -40, 200, 10};
+    auto at = [&](int s, double bend, double x, double y) { double ox, oy; StyleWarp::Warp::make(s, bend, 0, 0, false, B).apply(x, y, ox, oy); return std::array<double, 2>{ox, oy}; };
+    for (int s = StyleWarp::ARC; s < StyleWarp::COUNT; ++s) {
+        const auto p = at(s, 50, 100, -15), q = at(s, 0.5, 20, 0);
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || std::fabs(q[0] - 20) >= 2 || std::fabs(q[1]) >= 2) return false;
+    }
+    const auto mid = at(StyleWarp::ARC, 50, 100, -15), end = at(StyleWarp::ARC, 50, 0, -15), corner = at(StyleWarp::ARC, 50, 0, 10);
+    if (std::fabs(corner[0]) > 1e-9 || std::fabs(corner[1] - 10) > 1e-9 || !(mid[1] < -15) || !(end[1] > mid[1] + 5) || !(end[0] < 0)) return false;
+    if (!(at(StyleWarp::ARC, -50, 0, -15)[1] < -20)) return false;
+    if (!(at(StyleWarp::BULGE, 50, 100, -40)[1] < -50)) return false;
+    return at(StyleWarp::SQUEEZE, 50, 0, -15)[0] > 10 && at(StyleWarp::SQUEEZE, 50, 100, -40)[1] < -40;
+}
+// Warp Text on a layer: drawn bent (and the flat text unchanged), saved and read back, older projects with no warp,
+// a style Chimera doesn't know kept but drawn flat, and path text following its path instead
+static bool warpTextRendersAndPersists() {
+    Text flat; flat.str = "Warped"; flat.size = 48; flat.x = 30; flat.y = 60;
+    Text arc = flat; arc.warpStyle = "warpArc"; arc.warpBend = 50;
+    std::vector<float> flatInk, arcInk; float flatBox[4], arcBox[4];
+    if (!textCoverage(flat, 260, 200, flatInk, flatBox) || !textCoverage(arc, 260, 200, arcInk, arcBox)) return false;
+    float flatSum = 0, arcSum = 0; for (float v : flatInk) flatSum += v; for (float v : arcInk) arcSum += v;
+    if (flatInk == arcInk || arcSum < flatSum * 0.6f || arcSum > flatSum * 1.6f) return false;   // bent, about as much ink
+    if (!(arcBox[1] < flatBox[1] - 3)) return false;                                            // the middle rises above the flat text
+    Text zero = arc; zero.warpBend = 0; std::vector<float> zeroInk; float zeroBox[4];
+    if (!textCoverage(zero, 260, 200, zeroInk, zeroBox) || zeroInk != flatInk) return false;   // bend 0 is no warp
+    Text decoded; if (!decoded.load(arc.save())) return false;
+    if (decoded.warpStyle != "warpArc" || decoded.warpBend != 50 || !decoded.warpHorizontal || decoded.str != arc.str) return false;
+    Text vertical = arc; vertical.warpHorizontal = false; vertical.warpHDistort = 20; vertical.warpVDistort = -10;
+    if (!decoded.load(vertical.save()) || decoded.warpHorizontal || decoded.warpHDistort != 20 || decoded.warpVDistort != -10) return false;
+    Text old; if (!old.load("text2 41 - - 48 10 20 0 0 0 1.2 0 0 1 1 0 0 0 0 -1") || old.warped()) return false;
+    Text unknown = flat; unknown.warpStyle = "warpCustom"; unknown.warpBend = 30; std::vector<float> unknownInk; float unknownBox[4];
+    if (!textCoverage(unknown, 260, 200, unknownInk, unknownBox) || unknownInk != flatInk) return false;
+    if (!decoded.load(unknown.save()) || decoded.warpStyle != "warpCustom") return false;
+    return true;
+}
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -1005,6 +1099,11 @@ int runSelfTests() {
         {"type multi-click selects word, line, paragraph and all", typeMultiClickRangesMatchPhotoCraft},
         {"type caret actions restart blink phase", typeCaretActionsRestartBlink},
         {"type hit testing follows nested group visibility", typeHitVisibilityFollowsNestedGroups},
+        {"warp styles parse and round-trip their names", warpStylesParseAndRoundTrip},
+        {"warp presets at bend 0 are the identity", warpPresetsAtBendZeroAreIdentity},
+        {"warp presets match Photoshop's renders", warpPresetsMatchPhotoshop},
+        {"Warp Text styles bend as PhotoCraft's", warpTextStylesBehaveAsPhotoCraft},
+        {"Warp Text draws, saves and reads back", warpTextRendersAndPersists},
         {"text layer name skips leading blank lines", textLayerNameSkipsLeadingBlankLines},
         {"smart quotes use opening and closing context", smartQuotesMapOpeningAndClosingContext},
         {"typed smart quotes use caret context", typedSmartQuotesUseTheExistingCaretContext},

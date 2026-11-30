@@ -2,6 +2,7 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
 #include "text.h"
+#include "stylewarp.h"
 
 #include <algorithm>
 #include <array>
@@ -180,13 +181,17 @@ std::string Text::save() const {
         runData += q + hex(r.style.font) + ";";
     }
     for (const ParagraphRun& r : paragraphs) { char q[180]; snprintf(q, sizeof q, "%zu,%d,%g,%g,%g,%g,%g,%g;", r.bytes, r.style.align, r.style.firstIndent, r.style.startIndent, r.style.endIndent, r.style.spaceBefore, r.style.spaceAfter, r.style.autoLeading); paraData += q; }
-    return "text5 " + hex(str) + " " + hex(font) + " " + hex(pathData) + b + " " + hex(runData) + " " + hex(paraData);
+    char wb[160];
+    snprintf(wb, sizeof wb, " %g %g %g %d", warpBend, warpHDistort, warpVDistort, warpHorizontal ? 1 : 0);
+    return "text6 " + hex(str) + " " + hex(font) + " " + hex(pathData) + b + " " + hex(runData) + " " + hex(paraData) + " " + hex(warpStyle) + wb;
 }
 bool Text::load(const std::string& blob) {
     auto unhex = [](const std::string& h) { std::string o; if (h.empty() || h[0] == '-') return o; for (size_t i = 0; i + 1 < h.size(); i += 2) { char b[3] = {h[i], h[i + 1], 0}; o += (char)strtol(b, nullptr, 16); } return o; };
     std::string version, textHex, fontHex; int al = 0, v = 0;
-    if (blob.rfind("text5 ", 0) == 0 || blob.rfind("text4 ", 0) == 0 || blob.rfind("text3 ", 0) == 0 || blob.rfind("text2 ", 0) == 0) {
-        const bool v5 = blob.rfind("text5 ", 0) == 0;
+    warpStyle = "warpNone"; warpBend = warpHDistort = warpVDistort = 0; warpHorizontal = true;
+    if (blob.rfind("text6 ", 0) == 0 || blob.rfind("text5 ", 0) == 0 || blob.rfind("text4 ", 0) == 0 || blob.rfind("text3 ", 0) == 0 || blob.rfind("text2 ", 0) == 0) {
+        const bool v6 = blob.rfind("text6 ", 0) == 0;
+        const bool v5 = v6 || blob.rfind("text5 ", 0) == 0;
         const bool v4 = v5 || blob.rfind("text4 ", 0) == 0;
         const bool v3 = v4 || blob.rfind("text3 ", 0) == 0;
         std::string pathHex; int onPath = 0, flipped = 0;
@@ -214,6 +219,14 @@ bool Text::load(const std::string& blob) {
                 if (!(fields >> r.bytes >> comma >> r.style.align >> comma >> r.style.firstIndent >> comma >> r.style.startIndent >> comma >> r.style.endIndent >> comma >> r.style.spaceBefore >> comma >> r.style.spaceAfter >> comma >> r.style.autoLeading)) return false;
                 paragraphs.push_back(r);
             }
+        }
+        if (v6) {
+            std::string wh; int horizontal = 1;
+            if (!(in >> wh >> warpBend >> warpHDistort >> warpVDistort >> horizontal)) return false;
+            warpStyle = unhex(wh); if (warpStyle.empty()) warpStyle = "warpNone";
+            warpHorizontal = horizontal != 0;
+            auto finite = [](float& v) { if (!std::isfinite(v)) v = 0; };
+            finite(warpBend); finite(warpHDistort); finite(warpVDistort);
         }
     } else {
         char s1[65536], s2[4096];
@@ -407,8 +420,12 @@ static Loaded* fontFor(const std::string& path) {
     auto it = cache.find(path);
     if (it != cache.end()) return it->second.ok ? &it->second : nullptr;
     Loaded& L = cache[path];
-    std::ifstream f(fs::u8path(path), std::ios::binary);
-    L.data.assign(std::istreambuf_iterator<char>(f), {});
+    // read whole in one go (a byte-at-a-time stream was slow on big fonts); u8path keeps non-English folders working
+    std::ifstream f(fs::u8path(path), std::ios::binary | std::ios::ate);
+    if (f) {
+        const std::streamoff size = f.tellg();
+        if (size > 0) { L.data.resize((size_t)size); f.seekg(0); f.read((char*)L.data.data(), size); if (!f) L.data.clear(); }
+    }
     const int off = L.data.empty() ? -1 : stbtt_GetFontOffsetForIndex(L.data.data(), 0);
     L.ok = off >= 0 && stbtt_InitFont(&L.info, L.data.data(), off);
     return L.ok ? &L : nullptr;
@@ -590,7 +607,14 @@ float textAdvance(const Text& t) {
     return std::max(0.0f, width);
 }
 
-bool textCoverage(const Text& t, int w, int h, std::vector<float>& cov, float box[4], float dpi) {
+// the text drawn without Warp Text; logical: its lines' extent in text space before the layer's transform (PhotoCraft's
+// TextLayout::bounds: each line from its start to its end, ascent above the baseline to descent below)
+static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& cov, float box[4], float dpi, float logical[4]) {
+    logical[0] = logical[1] = 1e9f; logical[2] = logical[3] = -1e9f;
+    auto extend = [&](float x0, float y0, float x1, float y1) {
+        logical[0] = std::min(logical[0], std::min(x0, x1)); logical[1] = std::min(logical[1], std::min(y0, y1));
+        logical[2] = std::max(logical[2], std::max(x0, x1)); logical[3] = std::max(logical[3], std::max(y0, y1));
+    };
     cov.assign((size_t)w * h, 0.0f);
     box[0] = t.x; box[1] = t.y; box[2] = t.x; box[3] = t.y;
     Loaded* F = fontFor(t.font.empty() ? defaultFont() : t.font);
@@ -864,6 +888,7 @@ bool textCoverage(const Text& t, int w, int h, std::vector<float>& cov, float bo
                 : 0.0f);
             float gx = anchorX - (align == 1 ? wsum / 2 : align == 2 ? wsum : 0);
             const float gy = baselines[li];
+            extend(gx, gy - metrics[li].ascent, gx + wsum, gy + metrics[li].descent);
             for (size_t i = 0; i < L.size(); ++i) {
                 const float adv=advances[i];
                 if(L[i].codepoint=='\t'){gx+=adv;continue;}
@@ -890,6 +915,7 @@ bool textCoverage(const Text& t, int w, int h, std::vector<float>& cov, float bo
             const float total=std::accumulate(advances.begin(),advances.end(),0.0f);
             float gy = t.y - (t.align == 1 ? total / 2 : t.align == 2 ? total : 0) + metrics[li].ascent;
             const float cx = colX;
+            extend(cx - metrics[li].step * 0.5f, gy - metrics[li].ascent, cx + metrics[li].step * 0.5f, gy - metrics[li].ascent + total);
             for (size_t i = 0; i < L.size(); ++i) {
                 if(L[i].codepoint=='\t'){gy+=advances[i];continue;}
                 Loaded* glyphFont=loadedForGlyph(L[i]);if(!glyphFont)continue;
@@ -906,6 +932,92 @@ bool textCoverage(const Text& t, int w, int h, std::vector<float>& cov, float bo
             colX-=metrics[li].step;
         }
     }
+    if (minX <= maxX) { box[0] = minX; box[1] = minY; box[2] = maxX; box[3] = maxY; }
+    else { box[0] = t.x; box[1] = t.y; box[2] = t.x + t.size * 0.6f; box[3] = t.y + t.size; }
+    if (logical[0] > logical[2]) { logical[0] = box[0]; logical[1] = box[1]; logical[2] = box[2]; logical[3] = box[3]; }
+    return true;
+}
+
+// Warp Text, after PhotoCraft (crates/text/src/render.rs WarpSink, layout_warp): the text is bent in text space over
+// its logical bounds, then the layer's own scale and rotation apply. PhotoCraft bends the glyph outlines; Chimera
+// draws glyphs as coverage, so the flat text is drawn once and carried through a fine mesh whose every point goes
+// through the warp and then the transform (cells no bigger than StyleWarp::maxSegment, as PhotoCraft splits lines).
+bool textCoverage(const Text& t, int w, int h, std::vector<float>& cov, float box[4], float dpi) {
+    float logical[4];
+    const int style = t.warped() && !t.pathText ? StyleWarp::parse(t.warpStyle) : -1;
+    if (style <= StyleWarp::NONE) return textCoverageFlat(t, w, h, cov, box, dpi, logical);
+    // the flat text in text space (no scale or rotation): where it is, then drawn into a buffer round it
+    Text flat = t;
+    flat.scaleX = flat.scaleY = 1; flat.rotation = 0; flat.warpStyle = "warpNone";
+    std::vector<float> src;
+    float ink[4];
+    if (!textCoverageFlat(flat, 1, 1, src, ink, dpi, logical)) return false;
+    const double bounds[4] = {logical[0], logical[1], logical[2], logical[3]};
+    const StyleWarp::Warp warp = StyleWarp::Warp::make(style, t.warpBend, t.warpHDistort, t.warpVDistort, !t.warpHorizontal, bounds);
+    if (!warp.active) return textCoverageFlat(t, w, h, cov, box, dpi, logical);
+    const int bx0 = (int)std::floor(std::min(ink[0], logical[0])) - 2, by0 = (int)std::floor(std::min(ink[1], logical[1])) - 2;
+    const int bw = std::clamp((int)std::ceil(std::max(ink[2], logical[2])) + 2 - bx0, 1, 16384);
+    const int bh = std::clamp((int)std::ceil(std::max(ink[3], logical[3])) + 2 - by0, 1, 16384);
+    flat.x -= bx0; flat.y -= by0;
+    float inkLocal[4], logicalLocal[4];
+    if (!textCoverageFlat(flat, bw, bh, src, inkLocal, dpi, logicalLocal)) return false;
+
+    // the layer's transform about its anchor, as textCoverageFlat applies it per glyph
+    const float sx = std::clamp(std::isfinite(t.scaleX) ? t.scaleX : 1.0f, 0.01f, 100.0f);
+    const float sy = std::clamp(std::isfinite(t.scaleY) ? t.scaleY : 1.0f, 0.01f, 100.0f);
+    const float angle = (std::isfinite(t.rotation) ? t.rotation : 0.0f) * 0.017453292519943295f, cs = std::cos(angle), sn = std::sin(angle);
+    auto place = [&](double x, double y, float& ox, float& oy) {   // text space -> warped -> transformed (canvas)
+        double wx, wy; warp.apply(x, y, wx, wy);
+        const float dx = ((float)wx - t.x) * sx, dy = ((float)wy - t.y) * sy;
+        ox = t.x + cs * dx - sn * dy; oy = t.y + sn * dx + cs * dy;
+    };
+    const double cell = warp.maxSegment();
+    const int nx = std::clamp((int)std::ceil(bw / cell), 8, 160), ny = std::clamp((int)std::ceil(bh / cell), 8, 160);
+    std::vector<float> vx((size_t)(nx + 1) * (ny + 1)), vy(vx.size());
+    for (int j = 0; j <= ny; ++j)
+        for (int i = 0; i <= nx; ++i) {
+            const size_t k = (size_t)j * (nx + 1) + i;
+            place(bx0 + (double)bw * i / nx, by0 + (double)bh * j / ny, vx[k], vy[k]);
+        }
+    cov.assign((size_t)w * h, 0.0f);
+    auto sampleSrc = [&](float u, float v) {   // bilinear, the flat buffer's pixel centres at i + 0.5
+        u -= 0.5f; v -= 0.5f;
+        const int x0 = (int)std::floor(u), y0 = (int)std::floor(v);
+        const float fx = u - x0, fy = v - y0;
+        auto at = [&](int x, int y) { return x < 0 || y < 0 || x >= bw || y >= bh ? 0.0f : src[(size_t)y * bw + x]; };
+        return (at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx) * (1 - fy) + (at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx) * fy;
+    };
+    float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+    // one triangle: canvas corners a, b, c with their flat-buffer positions
+    auto triangle = [&](const float* P, const float* U) {
+        const float x0 = std::min({P[0], P[2], P[4]}), x1 = std::max({P[0], P[2], P[4]});
+        const float y0 = std::min({P[1], P[3], P[5]}), y1 = std::max({P[1], P[3], P[5]});
+        const float det = (P[2] - P[0]) * (P[5] - P[1]) - (P[4] - P[0]) * (P[3] - P[1]);
+        if (std::fabs(det) < 1e-9f) return;
+        for (int py = std::max(0, (int)std::floor(y0)); py < std::min(h, (int)std::ceil(y1) + 1); ++py)
+            for (int px = std::max(0, (int)std::floor(x0)); px < std::min(w, (int)std::ceil(x1) + 1); ++px) {
+                const float qx = px + 0.5f, qy = py + 0.5f;
+                const float l1 = ((qx - P[0]) * (P[5] - P[1]) - (P[4] - P[0]) * (qy - P[1])) / det;
+                const float l2 = ((P[2] - P[0]) * (qy - P[1]) - (qx - P[0]) * (P[3] - P[1])) / det;
+                const float l0 = 1 - l1 - l2;
+                if (l0 < -1e-4f || l1 < -1e-4f || l2 < -1e-4f) continue;
+                const float a = sampleSrc(l0 * U[0] + l1 * U[2] + l2 * U[4], l0 * U[1] + l1 * U[3] + l2 * U[5]);
+                if (a <= 0) continue;
+                float& o = cov[(size_t)py * w + px]; o = std::max(o, std::min(1.0f, a));
+            }
+    };
+    for (int j = 0; j < ny; ++j)
+        for (int i = 0; i < nx; ++i) {
+            const size_t k00 = (size_t)j * (nx + 1) + i, k10 = k00 + 1, k01 = k00 + nx + 1, k11 = k01 + 1;
+            const float u0 = (float)bw * i / nx, u1 = (float)bw * (i + 1) / nx, v0 = (float)bh * j / ny, v1 = (float)bh * (j + 1) / ny;
+            const float P1[6] = {vx[k00], vy[k00], vx[k10], vy[k10], vx[k11], vy[k11]}, U1[6] = {u0, v0, u1, v0, u1, v1};
+            const float P2[6] = {vx[k00], vy[k00], vx[k11], vy[k11], vx[k01], vy[k01]}, U2[6] = {u0, v0, u1, v1, u0, v1};
+            triangle(P1, U1); triangle(P2, U2);
+            // the box: the warped cells the ink is in
+            const float cu = (u0 + u1) * 0.5f - (inkLocal[0]), cv = (v0 + v1) * 0.5f - (inkLocal[1]);
+            if (cu >= -cell && cv >= -cell && cu <= inkLocal[2] - inkLocal[0] + cell && cv <= inkLocal[3] - inkLocal[1] + cell)
+                for (size_t k : {k00, k10, k01, k11}) { minX = std::min(minX, vx[k]); maxX = std::max(maxX, vx[k]); minY = std::min(minY, vy[k]); maxY = std::max(maxY, vy[k]); }
+        }
     if (minX <= maxX) { box[0] = minX; box[1] = minY; box[2] = maxX; box[3] = maxY; }
     else { box[0] = t.x; box[1] = t.y; box[2] = t.x + t.size * 0.6f; box[3] = t.y + t.size; }
     return true;

@@ -17,6 +17,7 @@
 #define NANOSVG_IMPLEMENTATION
 #define NANOSVGRAST_IMPLEMENTATION
 #include "nanosvg.h"
+#include <map>
 #include "nanosvgrast.h"
 
 namespace fs = std::filesystem;
@@ -134,9 +135,30 @@ static GLuint loadSvg(const std::string& path, int px) {
     return t;
 }
 
+static std::string iconDir;
+static std::map<std::string, GLuint> named;
+
+unsigned svg(const char* name) {
+    auto it = named.find(name);
+    if (it != named.end()) return it->second;
+    return named[name] = iconDir.empty() ? 0 : loadSvg(iconDir + name + ".svg", 48);
+}
+
+bool iconButton(const char* id, const char* name, const char* tooltip, bool enabled, bool on) {
+    ImGui::BeginDisabled(!enabled);
+    if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+    const unsigned tex = svg(name);
+    const bool clicked = tex ? ImGui::ImageButton(id, (ImTextureID)(intptr_t)tex, ImVec2(18, 18)) : ImGui::Button(id);
+    if (on) ImGui::PopStyleColor();
+    ImGui::EndDisabled();
+    if (tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tooltip);
+    return clicked && enabled;
+}
+
 void init(const std::string& assetsDir, const std::string& prefDir, bool (*working)(int)) {
     isWorking = working;
     const std::string dir = assetsDir + "icons/";
+    iconDir = dir;
     const int px = 48;   // drawn at 18-20 px: sharp on high-DPI screens too
     for (int i = 0; i < COUNT; ++i) tex[i] = loadSvg(dir + TOOLS[i].icon + ".svg", px);
     texEllipsis = loadSvg(dir + "ellipsis.svg", px); texChevL = loadSvg(dir + "chevrons-left.svg", 32); texChevR = loadSvg(dir + "chevrons-right.svg", 32);

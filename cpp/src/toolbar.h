@@ -48,5 +48,9 @@ float height();                        // how tall the tools are (the strip scro
 bool keys(bool shift, bool ctrl, bool alt);
 // a tool's icon at c, size px across, in col (for the options bar)
 void icon(ImDrawList* dl, int id, float cx, float cy, float size, unsigned col);
+// any icon in assets/icons by name ("text-warp"), as a texture (0 when missing); loaded once
+unsigned svg(const char* name);
+// an options-bar icon button (24 px, PhotoCraft's icons::button): true when clicked; on draws it highlighted
+bool iconButton(const char* id, const char* name, const char* tooltip, bool enabled = true, bool on = false);
 
 }

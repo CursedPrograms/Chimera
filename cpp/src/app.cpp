@@ -7,6 +7,7 @@
 #include "bathos.h"
 #include "mimicplug.h"
 #include "style.h"
+#include "stylewarp.h"
 #include <atomic>
 #include <thread>
 #include "inoculantplug.h"
@@ -1420,6 +1421,84 @@ static void drawBathos() {
     ImGui::EndPopup();
 }
 
+// ---------- Type > Warp Text: after PhotoCraft (crates/ui-egui/src/dialogs/filter_dialog.rs warp_defaults and the
+// type.warpText dialog, crates/text/src/warp.rs). Style, orientation, then bend and the two distortions; it opens with
+// the layer's own warp (or None at bend 50), never remembered values; Preview shows it without editing the document,
+// Cancel leaves the document and the history as they were, OK is one undoable step, "Warp Text".
+static bool wtAsk = false, wtPreview = true, wtPreviewing = false;
+static int wtLayer = -1, wtStyle = 0;
+static float wtBend = 50, wtH = 0, wtV = 0;
+static bool wtHorizontal = true;
+static Text wtOriginal;
+static bool showTypePanels = true;               // the options bar's last button: Character and Paragraph in Properties
+
+static void typeRemember(const char* what);       // (the Type tool's undo step, further down)
+static bool canWarpText() { return !noDoc && doc.cur().isText() && !doc.cur().text.pathText; }
+
+static void openWarpText() {
+    if (!canWarpText()) return;
+    const Text& t = doc.cur().text;
+    wtLayer = doc.active; wtOriginal = t;
+    // a style without a short id (from elsewhere) shows as None, with the layer's values
+    const int s = StyleWarp::parse(t.warpStyle);
+    if (t.warped()) { wtStyle = s > 0 ? s : 0; wtBend = t.warpBend; wtH = t.warpHDistort; wtV = t.warpVDistort; wtHorizontal = t.warpHorizontal; }
+    else { wtStyle = 0; wtBend = 50; wtH = wtV = 0; wtHorizontal = true; }
+    wtAsk = true; wtPreviewing = false;
+}
+
+// the dialog's settings onto a text
+static void wtApplyTo(Text& t) {
+    t.warpStyle = StyleWarp::psdName(wtStyle);
+    t.warpBend = wtBend; t.warpHDistort = wtH; t.warpVDistort = wtV; t.warpHorizontal = wtHorizontal;
+}
+static void wtRestore() {
+    if (wtLayer < 0 || wtLayer >= (int)doc.layers.size() || !doc.layers[wtLayer].isText()) return;
+    Layer& L = doc.layers[wtLayer];
+    L.text = wtOriginal; renderFill(doc, L); changed();
+    wtPreviewing = false;
+}
+
+static void drawWarpText() {
+    if (wtAsk) { wtAsk = false; ImGui::OpenPopup("Warp Text"); }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Warp Text", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    if (wtLayer < 0 || wtLayer >= (int)doc.layers.size() || !doc.layers[wtLayer].isText()) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return; }
+    bool edited = false;
+    ImGui::PushItemWidth(240);
+    const char* names[StyleWarp::COUNT];
+    for (int i = 0; i < StyleWarp::COUNT; ++i) names[i] = StyleWarp::label(i);
+    edited |= ImGui::Combo("Style", &wtStyle, names, StyleWarp::COUNT);
+    ImGui::BeginDisabled(wtStyle == 0);
+    if (ImGui::RadioButton("Horizontal", wtHorizontal)) { wtHorizontal = true; edited = true; }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Vertical", !wtHorizontal)) { wtHorizontal = false; edited = true; }
+    edited |= ImGui::SliderFloat("Bend", &wtBend, -100, 100, "%.0f%%");
+    edited |= ImGui::SliderFloat("Horizontal Distortion", &wtH, -100, 100, "%.0f%%");
+    edited |= ImGui::SliderFloat("Vertical Distortion", &wtV, -100, 100, "%.0f%%");
+    ImGui::EndDisabled();
+    ImGui::PopItemWidth();
+    if (ImGui::Checkbox("Preview", &wtPreview)) edited = true;
+    // the preview: the layer shown warped, put back on Cancel; the document's history isn't touched
+    if (edited || (wtPreview && !wtPreviewing)) {
+        Layer& L = doc.layers[wtLayer];
+        if (wtPreview) { L.text = wtOriginal; wtApplyTo(L.text); renderFill(doc, L); changed(); wtPreviewing = true; }
+        else if (wtPreviewing) wtRestore();
+    }
+    ImGui::Separator();
+    if (ImGui::Button("OK", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+        wtRestore();
+        Text warped = wtOriginal; wtApplyTo(warped);
+        if (warped.save() != wtOriginal.save()) {
+            Layer& L = doc.layers[wtLayer];
+            typeRemember("Warp Text");
+            L.text = warped; renderFill(doc, L); changed();
+        }
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) { wtRestore(); ImGui::CloseCurrentPopup(); }
+    ImGui::EndPopup();
+}
 // ---------- Filter > Style Transfer: repainted in a painting's style (four ready styles, or any picture's) ----------
 static bool stAsk = false;
 static int stSource = 0;                         // 0 the whole picture (merged), 1 this layer
@@ -5356,6 +5435,8 @@ static void optionsBar() {
             if(sizeChanged)t=std::move(updated);edited(sizeChanged);
         }else edited(false);
         if (live && L.fill.kind == FILL_SOLID) { ImGui::SameLine(0, 10); edited(ImGui::ColorEdit3("##tc", L.fill.colour, ImGuiColorEditFlags_NoInputs)); }
+        // Create warped text, after the swatch as in Photoshop (PhotoCraft's type options bar): the Type > Warp Text... dialog
+        ImGui::SameLine(0, 10); if (Toolbar::iconButton("##warptext", "text-warp", "Create warped text", live && !t.pathText, live && t.warped())) openWarpText();
         ImGui::SameLine(0, 14);
         const char* al[] = {t.vertical ? "Top" : "Left", t.vertical ? "Middle" : "Centre", t.vertical ? "Bottom" : "Right"};
         const size_t alignStart=live&&typeStyleSelectionValid&&typeStyleSelectionLayer==typeLayer?std::min(typeStyleSelectionStart,characterStyles.size()):0;
@@ -5387,6 +5468,8 @@ static void optionsBar() {
         ImGui::SameLine(0, 14); edited(sliderF("Scale X", &t.scaleX, 0.1f, 10, "%.2f", ImGuiSliderFlags_Logarithmic));
         ImGui::SameLine(0, 14); edited(sliderF("Scale Y", &t.scaleY, 0.1f, 10, "%.2f", ImGuiSliderFlags_Logarithmic));
         if (live) { ImGui::SameLine(0, 14); edited(ImGui::Checkbox("Vertical", &t.vertical)); }
+        // the bar's last button, as in Photoshop: the Character and Paragraph panels (here, their sections in Properties)
+        ImGui::SameLine(0, 14); if (Toolbar::iconButton("##typepanels", "panels-top-left", "Toggle Character and Paragraph panels", true, showTypePanels)) showTypePanels = !showTypePanels;
         if (ch && live) { renderFill(doc, L); changed(); }
         break;
     }
@@ -5758,7 +5841,7 @@ static void fillPanel() {
         if (adjSlider("##gsc", &sc, 10, 1000, "Scale %.0f%%")) { f.scale = sc / 100; ch = true; }
         ch |= adjCheck("Reverse", &f.reverse);
     }
-    if(l.isText()){
+    if(l.isText()&&showTypePanels){
         Text& text=l.text;const auto styles=text.characterStyles();size_t start=0,end=styles.size();
         if(typeLayer==doc.active&&typeStyleSelectionValid&&typeStyleSelectionLayer==typeLayer){start=std::min(typeStyleSelectionStart,styles.size());end=std::min(typeStyleSelectionEnd,styles.size());}
         const size_t metricAt=start<end?start:(start?start-1:0);const auto runs=text.normalizedRuns();
@@ -6216,6 +6299,11 @@ static void menus() {
         if (item("Flatten Image")) { remember("Flatten"); flatten(doc); changed(); }
         ImGui::EndMenu();
     }
+    if (ImGui::BeginMenu("Type", !noDoc)) {
+        if (item("Warp Text...", nullptr, canWarpText())) openWarpText();
+        if (ImGui::MenuItem("Character and Paragraph Panels", nullptr, showTypePanels)) showTypePanels = !showTypePanels;
+        ImGui::EndMenu();
+    }
     if (ImGui::BeginMenu("Select", !noDoc)) {
         if (item("All", "Ctrl+A")) { remember("Select All"); selectAll(); }
         if (item("Deselect", "Ctrl+D", doc.hasSel())) { remember("Deselect"); deselect(); }
@@ -6427,7 +6515,7 @@ void frame() {
             const float before = ImGui::GetCursorPosY();
             if (doc.cur().isFill()) fillPanel(); else propertiesPanel();
             props = ImGui::GetCursorPosY() - before;
-        } else if (tool == T_TYPE) {
+        } else if (tool == T_TYPE && showTypePanels) {
             const float before = ImGui::GetCursorPosY();
             typeDefaultsPanel();
             props = ImGui::GetCursorPosY() - before;
@@ -6512,6 +6600,7 @@ void frame() {
     drawBathos();
     drawMimic();
     drawStyle();
+    drawWarpText();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -6587,6 +6676,21 @@ static bool jobRunning() { return !clOut.empty() || !btOut.empty() || !mmRun.out
 bool busy() { return jobRunning() || Changeling::stepsLoading(); }
 
 void script(const std::string& what) {
+    if (what == "warp-text") {
+        // eight Warp Text styles as text layers, two columns of four, for a look at them
+        const int styles[8] = {StyleWarp::ARC, StyleWarp::ARC_LOWER, StyleWarp::FLAG, StyleWarp::WAVE, StyleWarp::FISH, StyleWarp::BULGE, StyleWarp::RISE, StyleWarp::TWIST};
+        for (int k = 0; k < 8; ++k) {
+            Text t; t.str = StyleWarp::label(styles[k]); t.size = 56;
+            t.x = 40.0f + (k % 2) * doc.w * 0.5f; t.y = 30.0f + (k / 2) * doc.h * 0.25f;
+            t.warpStyle = StyleWarp::psdName(styles[k]); t.warpBend = 50;
+            Fill f; f.kind = FILL_SOLID; f.colour[0] = 0.0f; f.colour[1] = 0.48f; f.colour[2] = 0.72f;
+            addTextLayer(doc, t, f);
+        }
+        changed();
+        Toolbar::select(Toolbar::TYPE_H); syncTool(); openWarpText();   // the Type tool on the top one, its Warp Text open
+        fprintf(stderr, "warp-text: 8 warped text layers\n");
+        return;
+    }
     if (what == "style-transfer") {
         // every style on the picture (the Candy result is the style picture for From a picture), each saved beside
         // the work folder as style-<n>.png and added as a layer
