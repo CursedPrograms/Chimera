@@ -241,7 +241,28 @@ static int tolerance = 32; static bool contiguous = true, sampleAll = false; sta
 
 // view: canvas pixel (x, y) is at screen origin + (x, y) * zoom
 static float zoom = 1.0f, viewRotation = 0.0f; static ImVec2 origin(0, 0); static ImVec2 canvasPos, canvasSize; static bool fitNext = true;
-static void syncCropView(){if(tool==T_CROP&&cropPending)viewRotation=cropClassicMode?0.0f:-cropAngle*57.2957795f;}
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs sync / sync_frame / ViewXform)
+static Crop::ViewState cropGetViewState(){
+    const double z=std::max(0.01,(double)zoom);
+    return {z,{(canvasSize.x*0.5-origin.x)/z,(canvasSize.y*0.5-origin.y)/z},(double)viewRotation,false};
+}
+static void cropApplyViewState(const Crop::ViewState& v){
+    const double z=std::max(0.01,(double)zoom);
+    if(std::isfinite(v.rotation))viewRotation=(float)v.rotation;
+    if(std::isfinite(v.center[0])&&std::isfinite(v.center[1])){
+        origin=ImVec2((float)(canvasSize.x*0.5-v.center[0]*z),(float)(canvasSize.y*0.5-v.center[1]*z));
+    }
+}
+static void syncCropView(){
+    if(tool!=T_CROP||!cropPending)return;
+    Crop::State tmp=cropState;
+    tmp.hasRect=cropPending;
+    for(int i=0;i<4;++i)tmp.rect[i]=cropR[i];
+    tmp.angle=Crop::normalizedAngle((double)cropAngle*57.29577951308232);
+    Crop::ViewState v=cropGetViewState();
+    Crop::syncFrameView(tmp,v,true,true,cropClassicMode);
+    cropApplyViewState(v);
+}
 // after PhotoCraft (crates/ui-egui/src/tools/crop_shield.rs keys): H and P belong to the
 // crop only for an edited frame outside a drag and without tool/menu modifiers.
 int cropOptionKeyAction(bool pending,bool defaultFrame,bool dragging,bool shift,bool alt,bool ctrl,bool superKey,int key,bool& classicMode,bool& showArea){
@@ -396,6 +417,13 @@ static void cropCompensatePan(ImVec2 originDelta){
     const float dx=-originDelta.x/zoom,dy=-originDelta.y/zoom;
     for(int i=0;i<4;++i){cropR[i]+=(i%2==0)?dx:dy;cropBase[i]+=(i%2==0)?dx:dy;}
     cropDragStart.x+=dx;cropDragStart.y+=dy;
+    if(cropState.drag.kind==Crop::DragKind::Resize){
+        cropState.drag.start[0]+=dx;cropState.drag.start[1]+=dy;
+        for(int i=0;i<4;++i)cropState.drag.rect[i]+=(i%2==0)?dx:dy;
+        if(cropState.drag.hasView){
+            cropState.drag.view.center[0]+=dx;cropState.drag.view.center[1]+=dy;
+        }
+    }
 }
 
 // interaction
@@ -1982,36 +2010,26 @@ static void zoomAt(float nz, ImVec2 screen) {
     origin = ImVec2(localX - c.x * zoom, localY - c.y * zoom);
 }
 static void beginCropImageMove(ImVec2 screen){cropMoveImage=true;cropMoveScreenStart=screen;cropMoveOrigin=origin;cropMoveRotation=viewRotation;}
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs offset_image): image follows pointer,
+// so the frame moves by -d on the image and the view shifts with it to keep the box put on screen.
 static void cropImageMoveTo(ImVec2 screen){
     const float a=cropMoveRotation*.017453292519943295f,cs=std::cos(a),sn=std::sin(a),sx=screen.x-cropMoveScreenStart.x,sy=screen.y-cropMoveScreenStart.y;
-    float dx=(cs*sx+sn*sy)/std::max(.001f,zoom),dy=(-sn*sx+cs*sy)/std::max(.001f,zoom);
-    const float x0=std::min(cropBase[0],cropBase[2]),x1=std::max(cropBase[0],cropBase[2]),y0=std::min(cropBase[1],cropBase[3]),y1=std::max(cropBase[1],cropBase[3]);
-    dx=std::clamp(dx,-x0,std::max(0.0f,(float)doc.w-x1));dy=std::clamp(dy,-y0,std::max(0.0f,(float)doc.h-y1));
-    cropR[0]=cropBase[0]+dx;cropR[2]=cropBase[2]+dx;cropR[1]=cropBase[1]+dy;cropR[3]=cropBase[3]+dy;
-    origin=ImVec2(cropMoveOrigin.x-dx*zoom,cropMoveOrigin.y-dy*zoom);
+    const float dx=(cs*sx+sn*sy)/std::max(.001f,zoom),dy=(-sn*sx+cs*sy)/std::max(.001f,zoom);
+    cropR[0]=cropBase[0]-dx;cropR[2]=cropBase[2]-dx;cropR[1]=cropBase[1]-dy;cropR[3]=cropBase[3]-dy;
+    origin=ImVec2(cropMoveOrigin.x+dx*zoom,cropMoveOrigin.y+dy*zoom);
+    for(int i=0;i<4;++i)cropState.rect[i]=cropR[i];
+    if(std::fabs(dx)>1e-6f||std::fabs(dy)>1e-6f)cropState.dragMoved=true;
 }
-// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs nudge): arrow keys nudge the frame 1 px
-// (Shift 10 px); in default mode the image moves under the screen-fixed box instead.
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs nudge / crop_mode.rs shift_image):
+// arrow keys nudge the frame 1 px (Shift 10 px); in default mode the image moves under the screen-fixed box.
 static void nudgeCrop(float screenX,float screenY,bool large){
     const float step=large?10.0f:1.0f;
     cropSyncLegacyToState();
-    cropState.defaultFrame=false;
-    cropState.editing=true;
-    if(!cropClassicMode){
-        const ImVec2 center=toScreen((cropR[0]+cropR[2])*.5f,(cropR[1]+cropR[3])*.5f);
-        std::copy(cropR,cropR+4,cropBase);
-        beginCropImageMove(center);
-        cropImageMoveTo(ImVec2(center.x+screenX*step,center.y+screenY*step));
-        cropMoveImage=false;
-        for(int i=0;i<4;++i)cropState.rect[i]=cropR[i];
-    }else{
-        const float a=viewRotation*.017453292519943295f,cs=std::cos(a),sn=std::sin(a);
-        const float dx=(cs*screenX+sn*screenY)*step/std::max(.01f,zoom);
-        const float dy=(-sn*screenX+cs*screenY)*step/std::max(.01f,zoom);
-        if(std::isfinite(dx)&&std::isfinite(dy)){
-            cropR[0]+=dx;cropR[2]+=dx;cropR[1]+=dy;cropR[3]+=dy;
-            for(int i=0;i<4;++i)cropState.rect[i]=cropR[i];
-        }
+    Crop::ViewState v=cropGetViewState();
+    const Crop::ModeOptions opt{cropClassicMode,cropAutoCenter,cropContentAware};
+    if(Crop::nudge(cropState,v,true,(double)(screenX*step),(double)(screenY*step),opt)){
+        cropSyncStateToLegacy();
+        cropApplyViewState(v);
     }
 }
 // after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs swap_orientation): X swaps the frame
@@ -2292,17 +2310,22 @@ static void cropBegin(ImVec2 p) {
     std::copy(cropR, cropR + 4, cropBase);
     cropDragStart = p;
     cropDragPart = -1;
+    const Crop::ViewState pv = cropGetViewState();
     if (cropPending && h.kind == Crop::HitKind::Handle) {
         cropDragPart = cropHitToPart(h);
         cropState.drag.kind = Crop::DragKind::Resize;
         cropState.drag.hx = h.hx; cropState.drag.hy = h.hy;
         cropState.drag.start = {p.x, p.y};
         cropState.drag.rect = {x0, y0, x1, y1};
+        cropState.drag.hasView = !cropClassicMode && cropAutoCenter;
+        if (cropState.drag.hasView) cropState.drag.view = Crop::pressViewOf(pv);
     } else if (cropPending && h.kind == Crop::HitKind::Inside && !cropState.defaultFrame) {
         cropDragPart = 8;
         cropState.drag.kind = cropClassicMode ? Crop::DragKind::Move : Crop::DragKind::MoveImage;
         cropState.drag.start = {p.x, p.y};
         cropState.drag.rect = {x0, y0, x1, y1};
+        cropState.drag.hasView = !cropClassicMode;
+        if (cropState.drag.hasView) cropState.drag.view = Crop::pressViewOf(pv);
     } else if (cropPending && h.kind == Crop::HitKind::Outside) {
         cropDragPart = 10;
         cropRotateStart = std::atan2(p.y - cy, p.x - cx);
@@ -2311,6 +2334,8 @@ static void cropBegin(ImVec2 p) {
         cropState.drag.grab = cropRotateStart;
         cropState.drag.from = deg;
         cropState.drag.rect = {x0, y0, x1, y1};
+        cropState.drag.hasView = !cropClassicMode;
+        if (cropState.drag.hasView) cropState.drag.view = Crop::pressViewOf(pv);
     } else {
         cropDragPart = 9;
         cropDrawHasPrev = cropPending;
@@ -2328,10 +2353,26 @@ static void cropBegin(ImVec2 p) {
     cropResizeCenterScreen = toScreen(cx, cy);
 }
 static float cropAspect();
-// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs update / dragged_frame)
-static void cropDragTo(ImVec2 p, bool snapAngle = false, bool centerResize = false) {
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs update / follow_view_drag, crop_mode.rs)
+static void cropDragTo(ImVec2 p, bool snapAngle = false, bool centerResize = false, bool ctrlHeld = false) {
     if (!std::isfinite(p.x) || !std::isfinite(p.y)) return;
     if (cropDragPart == 10) {
+        if (!cropClassicMode && cropState.drag.kind == Crop::DragKind::TurnImage) {
+            Crop::ViewState v = cropGetViewState();
+            const auto at = Crop::toPress(v, cropState.drag.hasView ? std::optional<Crop::PressView>(cropState.drag.view) : std::nullopt, {(double)p.x, (double)p.y});
+            const double turned = cropState.drag.from - (std::atan2(at[1] - cropState.drag.center[1], at[0] - cropState.drag.center[0]) - cropState.drag.grab) * 57.29577951308232;
+            if (std::isfinite(turned)) {
+                const double deg = Crop::normalizedAngle(snapAngle ? std::round(turned / 15.0) * 15.0 : turned);
+                cropState.angle = deg;
+                cropAngle = (float)(deg * 0.017453292519943295);
+                if (deg != cropState.drag.from) cropState.dragMoved = true;
+                Crop::syncFrameView(cropState, v, true, true, false);
+                Crop::keepInside(cropState, v, cropState.drag.rect, cropState.drag.from, (double)doc.w, (double)doc.h, ctrlHeld, cropContentAware);
+                cropSyncStateToLegacy();
+                cropApplyViewState(v);
+            }
+            return;
+        }
         const std::array<double, 2> c = {(cropBase[0] + cropBase[2]) * 0.5, (cropBase[1] + cropBase[3]) * 0.5};
         const double deg = Crop::turnedAngle(c, cropState.drag.grab, cropState.drag.from, {(double)p.x, (double)p.y}, snapAngle);
         cropState.angle = deg;
@@ -2341,7 +2382,7 @@ static void cropDragTo(ImVec2 p, bool snapAngle = false, bool centerResize = fal
         return;
     }
     const std::optional<double> presetR = cropPresetRatioOpt();
-    const Crop::Modifiers mods{snapAngle, centerResize, false};
+    const Crop::Modifiers mods{snapAngle, centerResize, ctrlHeld};
     if (cropDragPart == 9) {
         if (cropState.space) {
             const float ddx = p.x - cropDrawLast.x, ddy = p.y - cropDrawLast.y;
@@ -2381,16 +2422,23 @@ static void cropDragTo(ImVec2 p, bool snapAngle = false, bool centerResize = fal
     if (cropDragPart >= 0 && cropDragPart < 8) {
         const auto [hx, hy] = cropPartToHandle(cropDragPart);
         const double deg = Crop::normalizedAngle((double)cropAngle * 57.29577951308232);
-        const bool centered = centerResize || (!cropClassicMode && cropAutoCenter);
-        const Crop::Modifiers rmods{snapAngle, centered, false};
-        const auto at = Crop::resizePoint(baseRect, deg, hx, hy, {cropDragStart.x, cropDragStart.y}, {p.x, p.y}, rmods, presetR.has_value());
         const auto ratio = Crop::resizeRatio(baseRect, presetR, mods);
-        const auto nr = Crop::resizedTurned(baseRect, deg, hx, hy, {at[0] - cropDragStart.x, at[1] - cropDragStart.y}, ratio, centered);
+        if (!cropClassicMode && cropAutoCenter && cropState.drag.hasView) {
+            Crop::ViewState v = cropGetViewState();
+            const auto inPress = Crop::toPress(v, cropState.drag.view, {(double)p.x, (double)p.y});
+            const auto at = Crop::resizePoint(baseRect, deg, hx, hy, {cropDragStart.x, cropDragStart.y}, inPress, mods, presetR.has_value());
+            Crop::liveResize(cropState, v, Crop::LiveResize{baseRect, deg, hx, hy, {cropDragStart.x, cropDragStart.y}, at, ratio, centerResize}, cropState.drag.view);
+            cropSyncStateToLegacy();
+            cropApplyViewState(v);
+            if (cropState.rect != baseRect) cropState.dragMoved = true;
+            return;
+        }
+        const auto at = Crop::resizePoint(baseRect, deg, hx, hy, {cropDragStart.x, cropDragStart.y}, {p.x, p.y}, mods, presetR.has_value());
+        const auto nr = Crop::resizedTurned(baseRect, deg, hx, hy, {at[0] - cropDragStart.x, at[1] - cropDragStart.y}, ratio, centerResize);
         if (Crop::rectFinite(nr)) {
             for (int i = 0; i < 4; ++i) { cropR[i] = (float)nr[i]; cropState.rect[i] = nr[i]; }
             if (nr != baseRect) cropState.dragMoved = true;
         }
-        if (!cropClassicMode && cropAutoCenter) centerCropAtScreen(cropResizeCenterScreen);
     }
 }
 static float cropLengthPx(const char* text, float dpi) {
@@ -4957,7 +5005,7 @@ static void canvasInput() {
         case T_ARTBOARD: break;   // the overlay previews the board; it changes when the drag ends
         case T_LASSO: if (std::hypot(c.x - lasso[lasso.size() - 2], c.y - lasso.back()) * zoom > 2) { lasso.push_back(c.x); lasso.push_back(c.y); } break;
         case T_DROPPER: pickColour(c, io.KeyAlt); break;
-        case T_CROP: if(straightenLine)straightenEnd=c;else if(cropMoveImage)cropImageMoveTo(m);else cropDragTo(c, io.KeyShift, io.KeyAlt); break;
+        case T_CROP: if(straightenLine)straightenEnd=c;else if(cropMoveImage)cropImageMoveTo(m);else cropDragTo(c, io.KeyShift, io.KeyAlt, io.KeyCtrl); break;
         case T_PCROP:
             if (pcropDragPart >= 0) { pcropQ[pcropDragPart * 2] = c.x; pcropQ[pcropDragPart * 2 + 1] = c.y; }
             else if (pcropDragPart == -2) {
@@ -8559,7 +8607,7 @@ void script(const std::string& what) {
         return;
     }
     if (what == "crop-handles") {
-        Toolbar::select(Toolbar::CROP); syncTool();
+        Toolbar::select(Toolbar::CROP); syncTool(); cropClassicMode=true; syncCropView();
         cropR[0]=doc.w*.2f; cropR[1]=doc.h*.2f; cropR[2]=doc.w*.8f; cropR[3]=doc.h*.8f;
         const ImVec2 corner(cropR[2],cropR[3]); cropBegin(corner); cropDragTo(ImVec2(corner.x-24,corner.y-18));
         const bool resized=cropDragPart==4 && std::fabs(cropR[2]-doc.w*.8f+24)<1 && std::fabs(cropR[3]-doc.h*.8f+18)<1;
@@ -8571,7 +8619,7 @@ void script(const std::string& what) {
         return;
     }
     if (what == "crop-rotate") {
-        Toolbar::select(Toolbar::CROP); syncTool(); cropR[0]=doc.w*.2f;cropR[1]=doc.h*.2f;cropR[2]=doc.w*.8f;cropR[3]=doc.h*.8f;cropAngle=0;
+        Toolbar::select(Toolbar::CROP); syncTool(); cropClassicMode=true; syncCropView(); cropR[0]=doc.w*.2f;cropR[1]=doc.h*.2f;cropR[2]=doc.w*.8f;cropR[3]=doc.h*.8f;cropAngle=0;
         const float cx=(cropR[0]+cropR[2])*.5f,cy=(cropR[1]+cropR[3])*.5f;
         cropBegin(ImVec2(cropR[2]+14/std::max(.01f,zoom),cy));
         cropDragTo(ImVec2(cx,cy+cropR[2]-cx+17),true);
@@ -8690,7 +8738,7 @@ void script(const std::string& what) {
         cropClassicMode=false;syncCropView();const ImVec2 a=toScreen((cropR[0]+cropR[2])*.5f,(cropR[1]+cropR[3])*.5f);nudgeCrop(1,0,false);
         const ImVec2 b=toScreen((cropR[0]+cropR[2])*.5f,(cropR[1]+cropR[3])*.5f);const bool defaultFixed=std::hypot(a.x-b.x,a.y-b.y)<.01f;
         cropClassicMode=true;syncCropView();const ImVec2 c=toScreen((cropR[0]+cropR[2])*.5f,(cropR[1]+cropR[3])*.5f);nudgeCrop(1,0,false);
-        const ImVec2 d=toScreen((cropR[0]+cropR[2])*.5f,(cropR[1]+cropR[3])*.5f);const bool classicMoves=std::hypot(c.x-d.x,c.y-d.y)>.9f;
+        const ImVec2 d=toScreen((cropR[0]+cropR[2])*.5f,(cropR[1]+cropR[3])*.5f);const bool classicMoves=std::hypot(c.x-d.x,c.y-d.y)>.9f*zoom;
         cropAngle=0;cropR[0]=doc.w*.2f;cropR[1]=doc.h*.2f;cropR[2]=doc.w*.8f;cropR[3]=doc.h*.8f;cropClassicMode=false;cropAutoCenter=true;syncCropView();
         const float cy=(cropR[1]+cropR[3])*.5f,initialWidth=cropR[2]-cropR[0];const ImVec2 edge=toScreen(cropR[2],cy),midBefore=toScreen((cropR[0]+cropR[2])*.5f,cy);
         cropBegin(toCanvas(edge));const bool hitRight=cropDragPart==3;cropDragTo(toCanvas(ImVec2(edge.x+10,edge.y)));

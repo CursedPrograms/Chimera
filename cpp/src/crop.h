@@ -237,4 +237,75 @@ void updateDragClassic(State& st, const std::array<double, 2>& p, Modifiers mods
 void releaseDragClassic(State& st);
 void endDragClassic(State& st);
 
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs FIT_TOLERANCE)
+constexpr double FIT_TOLERANCE = 1e-6;
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs PressView / ViewXform)
+struct ViewState {
+    double zoom = 1.0;
+    std::array<double, 2> center = {0.0, 0.0}; // document px at viewport centre
+    double rotation = 0.0;                     // camera rotation in degrees clockwise
+    bool flip = false;                         // View > Flip Horizontal
+};
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_shield.rs classic_mode / auto_center_preview)
+struct ModeOptions {
+    bool classicMode = false;
+    bool autoCenterPreview = true;
+    bool contentAware = false;
+};
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs LiveResize)
+struct LiveResize {
+    std::array<double, 4> rect = {0.0, 0.0, 0.0, 0.0};
+    double deg = 0.0;
+    int hx = 0;
+    int hy = 0;
+    std::array<double, 2> start = {0.0, 0.0};
+    std::array<double, 2> q = {0.0, 0.0};
+    std::optional<double> ratio;
+    bool alt = false;
+};
+
+// View transform helpers (after PhotoCraft canvas::ViewXform)
+std::array<double, 2> viewToScreen(const ViewState& v, const std::array<double, 2>& viewportCenter, const std::array<double, 2>& docPt);
+std::array<double, 2> viewToDoc(const ViewState& v, const std::array<double, 2>& viewportCenter, const std::array<double, 2>& screenPt);
+std::array<double, 2> viewUnmapVec(const ViewState& v, const std::array<double, 2>& screenVec);
+
+// Crop mode helpers (after PhotoCraft crates/ui-egui/src/tools/crop_mode.rs)
+bool turnsView(const State& st, bool isCropTool, bool hasDoc);
+bool movesImage(bool isCropTool, bool classicMode);
+bool liveCenter(bool isCropTool, const ModeOptions& opt);
+std::array<double, 2> pivotCenter(const std::array<double, 2>& center, const std::array<double, 2>& c,
+                                  double fromDeg, double toDeg, bool flip);
+void syncView(State& st, ViewState& view, bool isCropTool, bool hasDoc, bool classicMode,
+              std::optional<std::array<double, 2>> pivot = std::nullopt);
+void syncFrameView(State& st, ViewState& view, bool isCropTool, bool hasDoc, bool classicMode);
+void uprightView(ViewState& view, bool isCropTool);
+double imageTurn(double frameAngle);
+std::optional<std::array<double, 4>> keptInside(const std::array<double, 4>& rect, double deg, double cw, double ch);
+void keepInside(State& st, ViewState& view, const std::array<double, 4>& pressRect, double fromDeg,
+                double cw, double ch, bool ctrlHeld, bool contentAware);
+std::optional<std::pair<std::array<double, 4>, std::array<double, 2>>> resizedFrame(const LiveResize& g);
+void liveResize(State& st, ViewState& view, const LiveResize& g, const PressView& press);
+void shiftImage(State& st, ViewState& view, const std::array<double, 2>& d);
+PressView pressViewOf(const ViewState& view);
+std::array<double, 2> remapPoint(const std::array<double, 2>& p, const PressView& from, const PressView& to, bool flip);
+std::array<double, 2> toPress(const ViewState& now, std::optional<PressView> press, const std::array<double, 2>& p);
+std::array<double, 2> fromPress(const ViewState& now, const PressView& press, const std::array<double, 2>& p);
+void offsetImage(State& st, ViewState& view, const std::array<double, 4>& rect, std::optional<PressView> press,
+                 const std::array<double, 2>& d);
+std::array<double, 2> screenToDocVec(const std::array<double, 2>& s, double viewRotationDeg, bool flip);
+void autoCenter(State& st, ViewState& view, bool isCropTool, bool hasDoc, const ModeOptions& opt);
+
+// Unified mode-aware gesture & keyboard handlers (both Default Mode and Classic Mode)
+void beginDrag(State& st, ViewState& view, bool isCropTool, int docId, const std::array<double, 2>& p, const ModeOptions& opt);
+void updateDrag(State& st, ViewState& view, bool isCropTool, const std::array<double, 2>& p, Modifiers mods,
+                std::optional<double> presetRatio, double docW, double docH, const ModeOptions& opt);
+void releaseDrag(State& st, ViewState& view, bool isCropTool, const ModeOptions& opt);
+bool nudge(State& st, ViewState& view, bool isCropTool, double dx, double dy, const ModeOptions& opt);
+bool swapOrientation(State& st, ViewState& view, bool isCropTool, std::string& ratioKey, double docW, double docH,
+                     std::optional<double> activeRatio, bool sized, const ModeOptions& opt);
+bool stepHistoryWithView(State& st, ViewState& view, bool isCropTool, bool redo, const ModeOptions& opt);
+
 } // namespace Crop

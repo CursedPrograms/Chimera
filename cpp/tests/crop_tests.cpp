@@ -443,6 +443,248 @@ static bool testCropExtendingFillAndDegenerateGuards() {
     return std::isfinite(Crop::angleOf(bad)) && !Crop::frameSize({nan, 0.0, 1.0, 1.0}).has_value();
 }
 
+// ---------- Crop mode tests (after PhotoCraft crates/ui-egui/src/tools/crop_mode/tests.rs) ----------
+
+static std::array<std::array<double, 2>, 4> screenBox(const Crop::State& st, const Crop::ViewState& view,
+                                                      const std::array<double, 2>& vpCenter) {
+    const auto cs = Crop::corners(st.rect, Crop::angleOf(st));
+    return {
+        Crop::viewToScreen(view, vpCenter, cs[0]),
+        Crop::viewToScreen(view, vpCenter, cs[1]),
+        Crop::viewToScreen(view, vpCenter, cs[2]),
+        Crop::viewToScreen(view, vpCenter, cs[3]),
+    };
+}
+static bool isUprightBox(const std::array<std::array<double, 2>, 4>& q) {
+    return std::fabs(q[0][1] - q[1][1]) < 0.01 && std::fabs(q[2][1] - q[3][1]) < 0.01 &&
+           std::fabs(q[0][0] - q[3][0]) < 0.01 && std::fabs(q[1][0] - q[2][0]) < 0.01 &&
+           q[1][0] > q[0][0] && q[3][1] > q[0][1];
+}
+static bool closeBox(const std::array<std::array<double, 2>, 4>& a, const std::array<std::array<double, 2>, 4>& b, double eps = 0.02) {
+    for (int i = 0; i < 4; ++i)
+        if (std::hypot(a[i][0] - b[i][0], a[i][1] - b[i][1]) >= eps) return false;
+    return true;
+}
+static std::array<double, 2> boxMid(const std::array<std::array<double, 2>, 4>& q) {
+    return {(q[0][0] + q[2][0]) / 2.0, (q[0][1] + q[2][1]) / 2.0};
+}
+static void screenDragMode(Crop::State& st, Crop::ViewState& view, const std::array<double, 2>& vpCenter,
+                           const std::vector<std::array<double, 2>>& pts, Crop::Modifiers mods,
+                           const Crop::ModeOptions& opt, double docW = 200.0, double docH = 100.0) {
+    const auto d0 = Crop::viewToDoc(view, vpCenter, pts.front());
+    Crop::beginDrag(st, view, true, 1, d0, opt);
+    for (size_t i = 1; i < pts.size(); ++i) {
+        const auto di = Crop::viewToDoc(view, vpCenter, pts[i]);
+        Crop::updateDrag(st, view, true, di, mods, std::nullopt, docW, docH, opt);
+    }
+    const auto dLast = Crop::viewToDoc(view, vpCenter, pts.back());
+    Crop::updateDrag(st, view, true, dLast, mods, std::nullopt, docW, docH, opt);
+    Crop::releaseDrag(st, view, true, opt);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode/tests.rs dragging_outside_turns_the_image_and_the_box_stays_upright)
+static bool testCropModeTurnImageKeepsBoxUpright() {
+    const std::array<double, 2> vp = {400.0, 300.0};
+    Crop::ViewState v{1.0, {100.0, 50.0}, 0.0, false};
+    Crop::State st;
+    st.hasRect = true; st.rect = {40.0, 30.0, 100.0, 70.0}; st.defaultFrame = false;
+    const Crop::ModeOptions opt{false, true, false};
+    const auto before = screenBox(st, v, vp);
+    // Sweep +90° clockwise on screen: image turns +90°, frame angle is -90°, box stays upright & put!
+    screenDragMode(st, v, vp, {{450.0, 300.0}, {440.0, 320.0}, {370.0, 380.0}}, {}, opt);
+    if (!nearVal(Crop::angleOf(st), -90.0, 0.01)) return false;
+    if (!nearVal(v.rotation, 90.0, 0.01)) return false;
+    if (!isUprightBox(screenBox(st, v, vp)) || !closeBox(screenBox(st, v, vp), before)) return false;
+    // Shift snaps in 15° steps: 22° sweep -> -105°.
+    const double a = 22.0 * 3.14159265358979323846 / 180.0;
+    screenDragMode(st, v, vp, {{450.0, 300.0}, {370.0 + 80.0 * std::cos(a), 300.0 + 80.0 * std::sin(a)}}, {true, false, false}, opt);
+    if (!nearVal(Crop::angleOf(st), -105.0, 0.01)) return false;
+    return isUprightBox(screenBox(st, v, vp)) && closeBox(screenBox(st, v, vp), before) && !Crop::turning(st).has_value();
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode/tests.rs a_move_never_recentres_the_box,
+// dragging_inside_moves_the_image_under_the_box)
+static bool testCropModeMoveImageNeverRecentresBox() {
+    const std::array<double, 2> vp = {400.0, 300.0};
+    Crop::ViewState v{1.0, {100.0, 50.0}, 0.0, false};
+    Crop::State st;
+    st.hasRect = true; st.rect = {40.0, 30.0, 100.0, 70.0}; st.defaultFrame = false;
+    const Crop::ModeOptions opt{false, true, false};
+    const auto before = screenBox(st, v, vp);
+    screenDragMode(st, v, vp, {{370.0, 300.0}, {380.0, 305.0}, {390.0, 310.0}}, {}, opt);
+    if (!nearRect(st.rect, {20.0, 20.0, 80.0, 60.0}, 1e-3)) return false;
+    if (!closeBox(screenBox(st, v, vp), before)) return false;
+    if (std::hypot(boxMid(screenBox(st, v, vp))[0] - 370.0, boxMid(screenBox(st, v, vp))[1] - 300.0) >= 0.02) return false;
+
+    // Turned 30° first: move follows pointer on screen along turned image.
+    const double rad = 30.0 * 3.14159265358979323846 / 180.0;
+    screenDragMode(st, v, vp, {{450.0, 300.0}, {370.0 + 80.0 * std::cos(rad), 300.0 + 80.0 * std::sin(rad)}}, {}, opt);
+    if (!nearVal(Crop::angleOf(st), -30.0, 0.01)) return false;
+    const auto before2 = screenBox(st, v, vp);
+    const auto img0 = Crop::viewToScreen(v, vp, {0.0, 0.0});
+    const auto c0 = Crop::center(st.rect);
+    screenDragMode(st, v, vp, {{370.0, 300.0}, {400.0, 300.0}}, {}, opt);
+    const auto img1 = Crop::viewToScreen(v, vp, {0.0, 0.0});
+    const auto c1 = Crop::center(st.rect);
+    if (!closeBox(screenBox(st, v, vp), before2)) return false;
+    if (std::hypot((img1[0] - img0[0]) - 30.0, img1[1] - img0[1]) >= 0.05) return false;
+    return nearVal(std::hypot(c1[0] - c0[0], c1[1] - c0[1]), 30.0, 1e-3);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode/tests.rs the_readout_is_the_images_turn_clockwise_positive)
+static bool testCropModeTurnReadoutClockwisePositive() {
+    const std::array<double, 2> vp = {400.0, 300.0};
+    const double rad = 30.0 * 3.14159265358979323846 / 180.0;
+    const std::array<double, 2> p0 = {450.0, 300.0};
+    const std::array<double, 2> p1 = {370.0 + 80.0 * std::cos(rad), 300.0 + 80.0 * std::sin(rad)};
+    // Default mode: clockwise sweep shows +30°, frame angle is -30°.
+    Crop::ViewState v{1.0, {100.0, 50.0}, 0.0, false};
+    Crop::State st; st.hasRect = true; st.rect = {40.0, 30.0, 100.0, 70.0};
+    const Crop::ModeOptions defOpt{false, true, false};
+    Crop::beginDrag(st, v, true, 1, Crop::viewToDoc(v, vp, p0), defOpt);
+    Crop::updateDrag(st, v, true, Crop::viewToDoc(v, vp, p1), {}, std::nullopt, 200.0, 100.0, defOpt);
+    const auto shown = Crop::turning(st);
+    if (!shown || !nearVal(*shown, 30.0, 0.01) || !nearVal(Crop::angleOf(st), -30.0, 0.01)) return false;
+    Crop::releaseDrag(st, v, true, defOpt);
+    if (std::signbit(Crop::imageTurn(0.0))) return false; // never -0.0
+
+    // Classic mode: shows +30° frame turn.
+    Crop::ViewState vc{1.0, {100.0, 50.0}, 0.0, false};
+    Crop::State stc; stc.hasRect = true; stc.rect = {40.0, 30.0, 100.0, 70.0};
+    const Crop::ModeOptions clsOpt{true, true, false};
+    Crop::beginDrag(stc, vc, true, 1, Crop::viewToDoc(vc, vp, p0), clsOpt);
+    Crop::updateDrag(stc, vc, true, Crop::viewToDoc(vc, vp, p1), {}, std::nullopt, 200.0, 100.0, clsOpt);
+    const auto shownC = Crop::turning(stc);
+    return shownC && nearVal(*shownC, 30.0, 0.01);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode/tests.rs auto_center_keeps_the_box_centred_while_a_handle_is_dragged)
+static bool testCropModeAutoCenterLiveResize() {
+    const std::array<double, 2> vp = {400.0, 300.0};
+    for (bool autoCenter : {true, false}) {
+        Crop::ViewState v{1.0, {100.0, 50.0}, 0.0, false};
+        Crop::State st; st.hasRect = true; st.rect = {40.0, 30.0, 100.0, 70.0};
+        const Crop::ModeOptions opt{false, autoCenter, false};
+        // Turn 90° clockwise on screen first (-90° on image).
+        screenDragMode(st, v, vp, {{450.0, 300.0}, {370.0, 380.0}}, {}, opt);
+        const auto q = screenBox(st, v, vp);
+        if (!isUprightBox(q)) return false;
+        const std::array<double, 2> right = {q[1][0], (q[1][1] + q[2][1]) / 2.0};
+        Crop::beginDrag(st, v, true, 1, Crop::viewToDoc(v, vp, right), opt);
+        for (double dx : {10.0, 20.0}) {
+            Crop::updateDrag(st, v, true, Crop::viewToDoc(v, vp, {right[0] + dx, right[1]}), {}, std::nullopt, 200.0, 100.0, opt);
+            const auto n = screenBox(st, v, vp);
+            if (!isUprightBox(n)) return false;
+            if (!nearVal(n[1][0], right[0] + dx, 0.02)) return false;
+            if (autoCenter) {
+                if (std::hypot(boxMid(n)[0] - boxMid(q)[0], boxMid(n)[1] - boxMid(q)[1]) >= 0.02) return false;
+                if (!nearVal((n[1][0] - n[0][0]) - (q[1][0] - q[0][0]), 2.0 * dx, 0.02)) return false;
+            } else {
+                if (!nearVal(n[0][0], q[0][0], 0.02)) return false;
+            }
+            if (!nearVal(n[3][1] - n[0][1], q[3][1] - q[0][1], 0.02)) return false;
+        }
+        Crop::releaseDrag(st, v, true, opt);
+        if (autoCenter) {
+            // Opposite edge stayed put on the image!
+            const auto leftNow = Crop::corners(st.rect, Crop::angleOf(st))[0];
+            const auto leftWas = Crop::corners({40.0, 30.0, 100.0, 70.0}, -90.0)[0];
+            if (!nearPt(leftNow, leftWas, 1e-3)) return false;
+        }
+    }
+    // Collapsed live-centred resize restores both frame and view.
+    Crop::ViewState v{1.0, {100.0, 50.0}, 0.0, false};
+    Crop::State st; st.hasRect = true; st.rect = {40.0, 30.0, 100.0, 70.0};
+    const Crop::ModeOptions opt{false, true, false};
+    const auto q = screenBox(st, v, vp);
+    const std::array<double, 2> right = {q[1][0], (q[1][1] + q[2][1]) / 2.0};
+    screenDragMode(st, v, vp, {right, {370.0, 300.0}}, {}, opt);
+    return nearRect(st.rect, {40.0, 30.0, 100.0, 70.0}) && nearPt(v.center, {100.0, 50.0});
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode/tests.rs box_undo_and_redo_keep_the_box_put,
+// arrows_nudge_the_image_shift_by_ten_and_x_recentres, picking_the_crop_tool_turns_a_rotated_view_upright)
+static bool testCropModeUndoNudgeAndRotateView() {
+    const std::array<double, 2> vp = {400.0, 300.0};
+    for (bool autoCenter : {false, true}) {
+        Crop::ViewState v{1.0, {100.0, 50.0}, 0.0, false};
+        Crop::State st; st.hasRect = true; st.rect = {40.0, 30.0, 100.0, 70.0};
+        const Crop::ModeOptions opt{false, autoCenter, false};
+        screenDragMode(st, v, vp, {{450.0, 300.0}, {370.0, 380.0}}, {}, opt);
+        const auto turned = st.rect;
+        screenDragMode(st, v, vp, {{370.0, 300.0}, {380.0, 305.0}, {390.0, 310.0}}, {}, opt);
+        const auto moved = st.rect;
+        const std::array<double, 2> want = autoCenter ? std::array<double, 2>{400.0, 300.0} : std::array<double, 2>{370.0, 300.0};
+        if (!Crop::stepHistoryWithView(st, v, true, false, opt) || !nearRect(st.rect, turned, 1e-3)) return false;
+        if (std::hypot(boxMid(screenBox(st, v, vp))[0] - want[0], boxMid(screenBox(st, v, vp))[1] - want[1]) >= 0.05) return false;
+        if (!Crop::stepHistoryWithView(st, v, true, false, opt) || !nearVal(Crop::angleOf(st), 0.0)) return false;
+        if (!Crop::stepHistoryWithView(st, v, true, true, opt)) return false;
+        if (!Crop::stepHistoryWithView(st, v, true, true, opt) || !nearRect(st.rect, moved, 1e-3)) return false;
+    }
+
+    // Default mode arrows nudge image, X re-centres with Auto Center.
+    Crop::ViewState vn{1.0, {100.0, 50.0}, 0.0, false};
+    Crop::State stn; stn.hasRect = true; stn.rect = {40.0, 30.0, 100.0, 70.0}; stn.angle = -90.0;
+    const Crop::ModeOptions opt{false, true, false};
+    Crop::syncView(stn, vn, true, true, false);
+    const auto before = screenBox(stn, vn, vp);
+    const auto img0 = Crop::viewToScreen(vn, vp, {0.0, 0.0});
+    Crop::nudge(stn, vn, true, 1.0, 0.0, opt);
+    const auto img1 = Crop::viewToScreen(vn, vp, {0.0, 0.0});
+    if (!closeBox(screenBox(stn, vn, vp), before) || std::hypot((img1[0] - img0[0]) - 1.0, img1[1] - img0[1]) >= 0.02) return false;
+    Crop::nudge(stn, vn, true, 0.0, 10.0, opt);
+    const auto img2 = Crop::viewToScreen(vn, vp, {0.0, 0.0});
+    if (!closeBox(screenBox(stn, vn, vp), before) || std::hypot((img2[0] - img0[0]) - 1.0, (img2[1] - img0[1]) - 10.0) >= 0.02) return false;
+    std::string rk;
+    Crop::swapOrientation(stn, vn, true, rk, 200.0, 100.0, std::nullopt, false, opt);
+    if (!isUprightBox(screenBox(stn, vn, vp))) return false;
+    if (std::hypot(boxMid(screenBox(stn, vn, vp))[0] - 400.0, boxMid(screenBox(stn, vn, vp))[1] - 300.0) >= 0.05) return false;
+
+    // Picking Crop turns a rotated view upright about view's centre.
+    Crop::ViewState vr{1.0, {100.0, 50.0}, 30.0, false};
+    Crop::State str; str.hasRect = true; str.rect = {0.0, 0.0, 200.0, 100.0};
+    Crop::syncView(str, vr, true, true, false);
+    return vr.rotation == 0.0 && nearPt(vr.center, {100.0, 50.0});
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode/tests.rs pivoting_keeps_the_point_on_screen,
+// crop_mode.rs kept_inside / keep_inside, degenerate_input_never_panics)
+static bool testCropModeKeepInsidePivotAndGuards() {
+    // Pivoting keeps point on screen for normal and flipped views.
+    for (bool flip : {false, true}) {
+        const std::pair<double, double> pairs[] = {{0.0, 30.0}, {45.0, -90.0}, {170.0, -170.0}};
+        for (auto [from, to] : pairs) {
+            const std::array<double, 2> c0 = {100.0, 50.0}, pt = {70.0, 20.0}, vp = {400.0, 300.0};
+            const Crop::ViewState a{2.0, c0, from, flip};
+            const auto n = Crop::pivotCenter(c0, pt, from, to, flip);
+            const Crop::ViewState b{2.0, n, to, flip};
+            const auto sp = Crop::viewToScreen(a, vp, pt), sq = Crop::viewToScreen(b, vp, pt);
+            if (std::hypot(sp[0] - sq[0], sp[1] - sq[1]) >= 0.01) return false;
+        }
+    }
+    // keptInside keeps full-canvas frame inside turned image by shrinking proportionally, and turning back restores it.
+    const std::array<double, 4> full = {0.0, 0.0, 200.0, 100.0};
+    const auto k45 = Crop::keptInside(full, 45.0, 200.0, 100.0);
+    if (!k45) return false;
+    const auto tb = Crop::turnedBounds(*k45, 45.0);
+    if (tb[0] < -1e-4 || tb[1] < -1e-4 || tb[2] > 200.0 + 1e-4 || tb[3] > 100.0 + 1e-4) return false;
+    if (!nearVal(((*k45)[2] - (*k45)[0]) / ((*k45)[3] - (*k45)[1]), 2.0, 1e-6)) return false;
+
+    // Ctrl bypasses keepInside during TurnImage.
+    const std::array<double, 2> vp = {400.0, 300.0};
+    Crop::ViewState v{1.0, {100.0, 50.0}, 0.0, false};
+    Crop::State st; st.hasRect = true; st.rect = full; st.defaultFrame = false;
+    const Crop::ModeOptions opt{false, true, false};
+    screenDragMode(st, v, vp, {{550.0, 300.0}, {500.0, 350.0}}, {false, false, true}, opt);
+    if (!nearRect(st.rect, full)) return false;
+
+    // NaN/Inf guards on pivotCenter & liveResize.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    if (!nearPt(Crop::pivotCenter({1.0, 2.0}, {nan, 0.0}, 0.0, 90.0, false), {1.0, 2.0})) return false;
+    if (!nearPt(Crop::pivotCenter({1.0, 2.0}, {0.0, 0.0}, nan, 90.0, true), {1.0, 2.0})) return false;
+    return !Crop::resizedFrame({{nan, 0.0, 10.0, 10.0}, 0.0, 1, -1, {0.0, 0.0}, {5.0, 5.0}, std::nullopt, false}).has_value();
+}
+
 int runCropSelfTests(int& totalOut) {
     struct Test { const char* name; bool (*run)(); };
     const Test tests[] = {
@@ -459,6 +701,12 @@ int runCropSelfTests(int& totalOut) {
         {"Crop cursors, flipped arrows, turn quadrant and double-click commit", testCropCursorsAndDoubleClickCommit},
         {"Crop arrow nudge, X orientation swap and WxH/Info readouts", testCropNudgeSwapAndReadouts},
         {"Crop extending fill (Background/Content-Aware/Transparent) and NaN guards", testCropExtendingFillAndDegenerateGuards},
+        {"Crop default mode turns image while keeping box upright and put", testCropModeTurnImageKeepsBoxUpright},
+        {"Crop default mode drag inside moves image and never recentres box", testCropModeMoveImageNeverRecentresBox},
+        {"Crop turn angle readout is clockwise positive for image and frame", testCropModeTurnReadoutClockwisePositive},
+        {"Crop Auto Center live resize keeps box centred and opposite edge fixed", testCropModeAutoCenterLiveResize},
+        {"Crop mode box Undo/Redo, image arrow nudge, X re-centre and Rotate View reset", testCropModeUndoNudgeAndRotateView},
+        {"Crop mode keepInside, Ctrl bypass, view pivot and NaN guards", testCropModeKeepInsidePivotAndGuards},
     };
     int failed = 0;
     for (const Test& t : tests) {

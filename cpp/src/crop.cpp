@@ -1031,4 +1031,418 @@ void endDragClassic(State& st) {
     releaseDragClassic(st);
 }
 
+// ---------- Crop mode (after PhotoCraft crates/ui-egui/src/tools/crop_mode.rs) ----------
+
+std::array<double, 2> viewToScreen(const ViewState& v, const std::array<double, 2>& viewportCenter,
+                                   const std::array<double, 2>& docPt) {
+    const double dx = (docPt[0] - v.center[0]) * v.zoom;
+    const double dy = (docPt[1] - v.center[1]) * v.zoom;
+    const double rad = v.rotation * DEG2RAD;
+    const double c = std::cos(rad), s = std::sin(rad);
+    double rx = c * dx - s * dy;
+    const double ry = s * dx + c * dy;
+    if (v.flip) rx = -rx;
+    return {viewportCenter[0] + rx, viewportCenter[1] + ry};
+}
+
+std::array<double, 2> viewUnmapVec(const ViewState& v, const std::array<double, 2>& screenVec) {
+    const double sx = v.flip ? -screenVec[0] : screenVec[0];
+    const double sy = screenVec[1];
+    const double rad = -v.rotation * DEG2RAD;
+    const double c = std::cos(rad), s = std::sin(rad);
+    const double invZ = 1.0 / (std::max)(v.zoom, 1e-6);
+    return {(c * sx - s * sy) * invZ, (s * sx + c * sy) * invZ};
+}
+
+std::array<double, 2> viewToDoc(const ViewState& v, const std::array<double, 2>& viewportCenter,
+                                const std::array<double, 2>& screenPt) {
+    const auto d = viewUnmapVec(v, {screenPt[0] - viewportCenter[0], screenPt[1] - viewportCenter[1]});
+    return {v.center[0] + d[0], v.center[1] + d[1]};
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs turns_view)
+bool turnsView(const State& st, bool isCropTool, bool hasDoc) {
+    return isCropTool && hasDoc && st.hasRect && rectFinite(st.rect);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs moves_image)
+bool movesImage(bool isCropTool, bool classicMode) {
+    return isCropTool && !classicMode;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs live_center)
+bool liveCenter(bool isCropTool, const ModeOptions& opt) {
+    return movesImage(isCropTool, opt.classicMode) && opt.autoCenterPreview;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs pivot_center)
+std::array<double, 2> pivotCenter(const std::array<double, 2>& cCenter, const std::array<double, 2>& c,
+                                  double fromDeg, double toDeg, bool flip) {
+    if (!std::isfinite(cCenter[0]) || !std::isfinite(cCenter[1]) || !std::isfinite(c[0]) || !std::isfinite(c[1]) ||
+        !std::isfinite(fromDeg) || !std::isfinite(toDeg)) {
+        return cCenter;
+    }
+    const ViewState a{1.0, cCenter, fromDeg, flip};
+    const auto off = viewToScreen(a, {0.0, 0.0}, c);
+    const ViewState b{1.0, cCenter, toDeg, flip};
+    const auto u = viewUnmapVec(b, off);
+    const std::array<double, 2> n = {c[0] - u[0], c[1] - u[1]};
+    if (std::isfinite(n[0]) && std::isfinite(n[1])) return n;
+    return cCenter;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs sync)
+void syncView(State& st, ViewState& view, bool isCropTool, bool hasDoc, bool classicMode,
+              std::optional<std::array<double, 2>> pivot) {
+    if (!turnsView(st, isCropTool, hasDoc)) return;
+    const double want = classicMode ? 0.0 : normalizedAngle(-angleOf(st));
+    if (view.rotation != want) {
+        if (pivot && std::isfinite((*pivot)[0]) && std::isfinite((*pivot)[1])) {
+            view.center = pivotCenter(view.center, *pivot, view.rotation, want, view.flip);
+        }
+        view.rotation = want;
+    }
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs sync_frame)
+void syncFrameView(State& st, ViewState& view, bool isCropTool, bool hasDoc, bool classicMode) {
+    std::optional<std::array<double, 2>> piv;
+    if (st.hasRect && rectFinite(st.rect)) piv = center(st.rect);
+    syncView(st, view, isCropTool, hasDoc, classicMode, piv);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs upright)
+void uprightView(ViewState& view, bool isCropTool) {
+    if (!isCropTool) return;
+    view.rotation = 0.0;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs image_turn)
+double imageTurn(double frameAngle) {
+    const double a = normalizedAngle(-frameAngle);
+    return a == 0.0 ? 0.0 : a;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs kept_inside)
+std::optional<std::array<double, 4>> keptInside(const std::array<double, 4>& rect, double deg, double cw, double ch) {
+    const double w = rect[2] - rect[0], h = rect[3] - rect[1];
+    if (!rectFinite(rect) || !std::isfinite(w) || !std::isfinite(h) || !std::isfinite(cw) ||
+        !std::isfinite(ch) || !std::isfinite(deg) || w <= 0.0 || h <= 0.0 || cw <= 0.0 || ch <= 0.0) {
+        return std::nullopt;
+    }
+    const double rad = deg * DEG2RAD;
+    const double s = std::fabs(std::sin(rad)), c = std::fabs(std::cos(rad));
+    const double ex = (w * c + h * s) / 2.0, ey = (w * s + h * c) / 2.0;
+    const auto m = center(rect);
+    auto fits = [](double v, double e, double len) {
+        return v - e >= -FIT_TOLERANCE && v + e <= len + FIT_TOLERANCE;
+    };
+    if (fits(m[0], ex, cw) && fits(m[1], ey, ch)) return rect;
+    double k = (std::min)(cw / (2.0 * ex), ch / (2.0 * ey));
+    if (k >= 1.0 - 1e-9) k = 1.0;
+    auto along = [](double v, double e, double len) {
+        if (2.0 * e >= len) return len / 2.0;
+        return (std::max)(e, (std::min)(len - e, v));
+    };
+    const std::array<double, 2> n = {along(m[0], ex * k, cw), along(m[1], ey * k, ch)};
+    std::array<double, 4> r{};
+    if (k == 1.0) {
+        const double dx = n[0] - m[0], dy = n[1] - m[1];
+        r = {rect[0] + dx, rect[1] + dy, rect[2] + dx, rect[3] + dy};
+    } else {
+        const double hw = w * k / 2.0, hh = h * k / 2.0;
+        r = {n[0] - hw, n[1] - hh, n[0] + hw, n[1] + hh};
+    }
+    if (rectFinite(r)) return r;
+    return std::nullopt;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs keep_inside)
+void keepInside(State& st, ViewState& view, const std::array<double, 4>& pressRect, double fromDeg,
+                double cw, double ch, bool ctrlHeld, bool contentAware) {
+    if (!st.hasRect || !rectFinite(st.rect)) return;
+    const auto now = st.rect;
+    const bool insideAtPress = keptInside(pressRect, fromDeg, cw, ch) == std::optional<std::array<double, 4>>(pressRect);
+    std::array<double, 4> want = pressRect;
+    if (!ctrlHeld && !contentAware && insideAtPress) {
+        if (const auto fitted = keptInside(pressRect, angleOf(st), cw, ch)) want = *fitted;
+    }
+    if (want == now) return;
+    const auto a = center(now), b = center(want);
+    shiftImage(st, view, {a[0] - b[0], a[1] - b[1]});
+    st.rect = want;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs resized_frame)
+std::optional<std::pair<std::array<double, 4>, std::array<double, 2>>> resizedFrame(const LiveResize& g) {
+    if (!rectFinite(g.rect) || !std::isfinite(g.deg) || !std::isfinite(g.start[0]) || !std::isfinite(g.start[1]) ||
+        !std::isfinite(g.q[0]) || !std::isfinite(g.q[1])) {
+        return std::nullopt;
+    }
+    const auto c0 = center(g.rect);
+    const double w0 = g.rect[2] - g.rect[0], h0 = g.rect[3] - g.rect[1];
+    const auto d = turn({g.q[0] - g.start[0], g.q[1] - g.start[1]}, {0.0, 0.0}, -g.deg);
+    const std::array<double, 4> local = {-w0 / 2.0, -h0 / 2.0, w0 / 2.0, h0 / 2.0};
+    const auto n = resized(local, g.hx, g.hy, d, g.ratio, true);
+    const double w1 = n[2] - n[0], h1 = n[3] - n[1];
+    const std::array<double, 2> shift = g.alt
+        ? std::array<double, 2>{0.0, 0.0}
+        : std::array<double, 2>{static_cast<double>(g.hx) * (w1 - w0) / 2.0, static_cast<double>(g.hy) * (h1 - h0) / 2.0};
+    const auto s = turn(shift, {0.0, 0.0}, g.deg);
+    const std::array<double, 2> c1 = {c0[0] + s[0], c0[1] + s[1]};
+    const std::array<double, 4> f = {c1[0] - w1 / 2.0, c1[1] - h1 / 2.0, c1[0] + w1 / 2.0, c1[1] + h1 / 2.0};
+    if (rectFinite(f) && std::isfinite(s[0]) && std::isfinite(s[1])) {
+        return std::make_pair(f, s);
+    }
+    return std::nullopt;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs live_resize)
+void liveResize(State& st, ViewState& view, const LiveResize& g, const PressView& press) {
+    const auto res = resizedFrame(g);
+    if (!res) return;
+    st.hasRect = true;
+    st.rect = res->first;
+    const std::array<double, 2> nc = {press.center[0] + res->second[0], press.center[1] + res->second[1]};
+    if (std::isfinite(nc[0]) && std::isfinite(nc[1])) {
+        view.center = nc;
+    }
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs shift_image)
+void shiftImage(State& st, ViewState& view, const std::array<double, 2>& d) {
+    if (!st.hasRect || !rectFinite(st.rect) || !std::isfinite(d[0]) || !std::isfinite(d[1])) return;
+    const std::array<double, 4> n = {st.rect[0] - d[0], st.rect[1] - d[1], st.rect[2] - d[0], st.rect[3] - d[1]};
+    if (!rectFinite(n)) return;
+    st.rect = n;
+    const std::array<double, 2> nc = {view.center[0] - d[0], view.center[1] - d[1]};
+    if (std::isfinite(nc[0]) && std::isfinite(nc[1])) {
+        view.center = nc;
+    }
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs press_view)
+PressView pressViewOf(const ViewState& view) {
+    return {view.zoom, view.center, view.rotation, view.flip, 1.0};
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs remap)
+std::array<double, 2> remapPoint(const std::array<double, 2>& p, const PressView& from, const PressView& to, bool flip) {
+    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(from.rotation) || !std::isfinite(to.rotation) ||
+        !std::isfinite(from.center[0]) || !std::isfinite(from.center[1]) ||
+        !std::isfinite(to.center[0]) || !std::isfinite(to.center[1])) {
+        return p;
+    }
+    const ViewState vf{1.0, from.center, from.rotation, flip};
+    const ViewState vt{1.0, to.center, to.rotation, flip};
+    const auto q = viewToDoc(vt, {0.0, 0.0}, viewToScreen(vf, {0.0, 0.0}, p));
+    if (std::isfinite(q[0]) && std::isfinite(q[1])) return q;
+    return p;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs to_press)
+std::array<double, 2> toPress(const ViewState& now, std::optional<PressView> press, const std::array<double, 2>& p) {
+    if (!press) return p;
+    const PressView cur = pressViewOf(now);
+    if (press->rotation == cur.rotation && press->center == cur.center) return p;
+    return remapPoint(p, cur, *press, now.flip);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs from_press)
+std::array<double, 2> fromPress(const ViewState& now, const PressView& press, const std::array<double, 2>& p) {
+    const PressView cur = pressViewOf(now);
+    if (press.rotation == cur.rotation && press.center == cur.center) return p;
+    return remapPoint(p, press, cur, now.flip);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs offset_image)
+void offsetImage(State& st, ViewState& view, const std::array<double, 4>& rect, std::optional<PressView> press,
+                 const std::array<double, 2>& d) {
+    if (!std::isfinite(d[0]) || !std::isfinite(d[1])) return;
+    const std::array<double, 4> n = {rect[0] - d[0], rect[1] - d[1], rect[2] - d[0], rect[3] - d[1]};
+    if (!rectFinite(n)) return;
+    st.hasRect = true;
+    st.rect = n;
+    if (!press) return;
+    const std::array<double, 2> nc = {press->center[0] - d[0], press->center[1] - d[1]};
+    if (std::isfinite(nc[0]) && std::isfinite(nc[1])) {
+        view.center = nc;
+    }
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs screen_to_doc_vec)
+std::array<double, 2> screenToDocVec(const std::array<double, 2>& s, double viewRotationDeg, bool flip) {
+    const ViewState vf{1.0, {0.0, 0.0}, viewRotationDeg, flip};
+    return viewUnmapVec(vf, s);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs auto_center)
+void autoCenter(State& st, ViewState& view, bool isCropTool, bool hasDoc, const ModeOptions& opt) {
+    if (!turnsView(st, isCropTool, hasDoc) || opt.classicMode || !opt.autoCenterPreview) return;
+    const auto c = center(st.rect);
+    if (std::isfinite(c[0]) && std::isfinite(c[1])) {
+        view.center = c;
+    }
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs begin_drag — both modes)
+void beginDrag(State& st, ViewState& view, bool isCropTool, int docId, const std::array<double, 2>& p, const ModeOptions& opt) {
+    if (!isCropTool || !std::isfinite(p[0]) || !std::isfinite(p[1])) return;
+    st.hasDoc = true;
+    st.docId = docId;
+    st.editing = true;
+    st.dragMoved = false;
+    st.hasPressStep = true;
+    st.pressStep = stepOf(st);
+    syncView(st, view, true, true, opt.classicMode, p);
+    const double deg = angleOf(st);
+    Drag d{};
+    if (st.hasRect && rectFinite(st.rect)) {
+        const Hit h = hitTurned(st.rect, deg, p, tolerance(view.zoom));
+        if (h.kind == HitKind::Handle) {
+            d.kind = DragKind::Resize;
+            d.hx = h.hx; d.hy = h.hy;
+            d.start = p; d.rect = st.rect;
+            if (liveCenter(true, opt)) {
+                d.hasView = true;
+                d.view = pressViewOf(view);
+            }
+        } else if (h.kind == HitKind::Inside && !st.defaultFrame) {
+            if (movesImage(true, opt.classicMode)) {
+                d.kind = DragKind::MoveImage;
+                d.start = p; d.rect = st.rect;
+                d.hasView = true;
+                d.view = pressViewOf(view);
+            } else {
+                d.kind = DragKind::Move;
+                d.start = p; d.rect = st.rect;
+            }
+        } else if (h.kind == HitKind::Outside) {
+            const auto c = center(st.rect);
+            const double grab = std::atan2(p[1] - c[1], p[0] - c[0]);
+            if (movesImage(true, opt.classicMode)) {
+                d.kind = DragKind::TurnImage;
+                d.center = c; d.grab = grab; d.from = deg; d.rect = st.rect;
+                d.hasView = true;
+                d.view = pressViewOf(view);
+            } else {
+                d.kind = DragKind::Rotate;
+                d.center = c; d.grab = grab; d.from = deg;
+            }
+        } else {
+            st.angle = 0.0;
+            d.kind = DragKind::Draw;
+            d.anchor = p; d.cur = p; d.last = p;
+            d.hasPrev = st.hasRect; d.prev = st.rect;
+        }
+    } else {
+        st.angle = 0.0;
+        d.kind = DragKind::Draw;
+        d.anchor = p; d.cur = p; d.last = p;
+        d.hasPrev = false;
+    }
+    st.drag = d;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs update / follow_view_drag — both modes)
+void updateDrag(State& st, ViewState& view, bool isCropTool, const std::array<double, 2>& p, Modifiers mods,
+                std::optional<double> presetRatio, double docW, double docH, const ModeOptions& opt) {
+    if (!isCropTool || !std::isfinite(p[0]) || !std::isfinite(p[1])) return;
+    if (st.drag.kind == DragKind::TurnImage) {
+        const auto at = toPress(view, st.drag.hasView ? std::optional<PressView>(st.drag.view) : std::nullopt, p);
+        const double turned = st.drag.from - (std::atan2(at[1] - st.drag.center[1], at[0] - st.drag.center[0]) - st.drag.grab) * RAD2DEG;
+        if (std::isfinite(turned)) {
+            st.angle = normalizedAngle(mods.shift ? std::round(turned / 15.0) * 15.0 : turned);
+            syncFrameView(st, view, true, true, opt.classicMode);
+            keepInside(st, view, st.drag.rect, st.drag.from, docW, docH, mods.command, opt.contentAware);
+        }
+    } else if (st.drag.kind == DragKind::MoveImage) {
+        const auto at = toPress(view, st.drag.hasView ? std::optional<PressView>(st.drag.view) : std::nullopt, p);
+        offsetImage(st, view, st.drag.rect, st.drag.hasView ? std::optional<PressView>(st.drag.view) : std::nullopt,
+                    {at[0] - st.drag.start[0], at[1] - st.drag.start[1]});
+    } else if (st.drag.kind == DragKind::Resize && st.drag.hasView) {
+        const auto inPress = toPress(view, st.drag.view, p);
+        const auto at = resizePoint(st.drag.rect, angleOf(st), st.drag.hx, st.drag.hy, st.drag.start, inPress, mods, presetRatio.has_value());
+        const auto ratio = resizeRatio(st.drag.rect, presetRatio, mods);
+        liveResize(st, view, LiveResize{st.drag.rect, angleOf(st), st.drag.hx, st.drag.hy, st.drag.start, at, ratio, mods.alt}, st.drag.view);
+    } else {
+        updateDragClassic(st, p, mods, presetRatio);
+    }
+    st.dragMoved = st.dragMoved || dragChanged(st);
+    syncFrameView(st, view, true, true, opt.classicMode);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs release / finish_frame / restore_frame — both modes)
+void releaseDrag(State& st, ViewState& view, bool isCropTool, const ModeOptions& opt) {
+    if (st.drag.kind == DragKind::None) return;
+    const Drag d = st.drag;
+    st.drag = Drag{};
+    const bool ok = st.hasRect && sizeOk(st.rect);
+    bool changed = false;
+    if (d.kind == DragKind::Rotate || d.kind == DragKind::TurnImage) {
+        changed = d.from != angleOf(st);
+    } else if (d.kind == DragKind::MoveImage) {
+        changed = !st.hasRect || st.rect != d.rect;
+    } else {
+        changed = st.dragMoved;
+    }
+    if (ok && changed) st.defaultFrame = false;
+    if (ok) {
+        if (d.kind == DragKind::Draw) {
+            syncFrameView(st, view, isCropTool, true, opt.classicMode);
+            autoCenter(st, view, isCropTool, true, opt);
+        }
+    } else {
+        if (d.kind == DragKind::Draw) {
+            st.hasRect = d.hasPrev;
+            st.rect = d.prev;
+        } else if (d.kind == DragKind::Move || (d.kind == DragKind::Resize && !d.hasView)) {
+            st.hasRect = true;
+            st.rect = d.rect;
+        } else if (d.kind == DragKind::Resize && d.hasView) {
+            offsetImage(st, view, d.rect, d.view, {0.0, 0.0});
+        }
+    }
+    pushPressStep(st);
+    syncFrameView(st, view, isCropTool, true, opt.classicMode);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs nudge — both modes)
+bool nudge(State& st, ViewState& view, bool isCropTool, double dx, double dy, const ModeOptions& opt) {
+    if (!takesKeys(st, isCropTool)) return false;
+    if (movesImage(isCropTool, opt.classicMode)) {
+        if (std::isfinite(dx) && std::isfinite(dy)) {
+            st.defaultFrame = false;
+            st.editing = true;
+            syncFrameView(st, view, true, true, opt.classicMode);
+            const auto d = screenToDocVec({dx, dy}, view.rotation, view.flip);
+            shiftImage(st, view, d);
+        }
+        return true;
+    }
+    return nudgeClassic(st, isCropTool, dx, dy);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs swap_orientation — both modes)
+bool swapOrientation(State& st, ViewState& view, bool isCropTool, std::string& ratioKey, double docW, double docH,
+                     std::optional<double> activeRatio, bool sized, const ModeOptions& opt) {
+    if (!swapOrientationState(st, isCropTool, ratioKey, docW, docH, activeRatio, sized)) return false;
+    syncFrameView(st, view, isCropTool, true, opt.classicMode);
+    if (!activeRatio) autoCenter(st, view, isCropTool, true, opt);
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs step — both modes)
+bool stepHistoryWithView(State& st, ViewState& view, bool isCropTool, bool redo, const ModeOptions& opt) {
+    std::array<double, 2> delta = {0.0, 0.0};
+    if (!stepHistory(st, redo, &delta)) return false;
+    if (movesImage(isCropTool, opt.classicMode)) {
+        const std::array<double, 2> nc = {view.center[0] + delta[0], view.center[1] + delta[1]};
+        if (std::isfinite(nc[0]) && std::isfinite(nc[1])) view.center = nc;
+    }
+    syncFrameView(st, view, isCropTool, true, opt.classicMode);
+    autoCenter(st, view, isCropTool, true, opt);
+    return true;
+}
+
 } // namespace Crop
