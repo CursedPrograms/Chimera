@@ -3466,6 +3466,7 @@ static int penSub = -1;                 // the subpath being drawn (open), -1 no
 static int penGrabSub = -1, penGrabKnot = -1, penGrabPart = 0;   // dragging: 0 anchor, 1 in handle, 2 out handle, 3 the whole subpath
 static std::vector<float> penFree;      // the Freeform Pen's points as it's dragged
 static float penStrokeWidth = 4;
+static float penCurveFit = 2;
 static int penPathOperation = PATH_COMBINE;
 static float penMergeTolerance = 0.1f;
 static std::vector<int> penPathSelectedComponents;
@@ -3948,6 +3949,32 @@ bool transformPath(BezierPath& path, float scaleX, float scaleY, float degrees) 
         }
     path = std::move(transformed);
     return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen.rs freeform_finish_owned, near_start)
+bool fitFreeformPenPath(const std::vector<std::array<double, 2>>& points, float viewZoom, double tolerance, Subpath& result) {
+    result = Subpath{};
+    if (points.size() < 2 || !std::isfinite(viewZoom)) return false;
+    const double zoom = std::max((double)viewZoom, 0.01);
+    const auto& first = points.front();
+    const auto& last = points.back();
+    double length = 0;
+    bool finiteLength = true;
+    for (size_t i = 1; i < points.size(); ++i) {
+        const auto& a = points[i - 1];
+        const auto& b = points[i];
+        if (!std::isfinite(a[0]) || !std::isfinite(a[1]) || !std::isfinite(b[0]) || !std::isfinite(b[1])) {
+            finiteLength = false;
+            break;
+        }
+        length += std::hypot(b[0] - a[0], b[1] - a[1]);
+    }
+    const double reach = 3.0 / zoom + 1e-3;
+    const bool closed = finiteLength && std::isfinite(first[0]) && std::isfinite(first[1]) &&
+                        std::isfinite(last[0]) && std::isfinite(last[1]) &&
+                        std::fabs(first[0] - last[0]) <= reach && std::fabs(first[1] - last[1]) <= reach &&
+                        length > 24.0 / zoom;
+    return VectorTrace::fitTrace(points, tolerance, closed, result);
 }
 
 // after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee)
@@ -6314,20 +6341,20 @@ static void canvasInput() {
                 penAnchorSelectionSignature = penSelectedAnchors.empty() ? 0 : penPathSignature(doc.workPath);
                 break;
             }
-            if (penMode() == PN_FREE && penFree.size() >= 6) {   // the dragged line as a smooth path (a point every few pixels)
-                remember("Freeform Pen");
+            if (penMode() == PN_FREE && penFree.size() >= 4) {
+                std::vector<VectorTrace::Point> trace;
+                trace.reserve(penFree.size() / 2 + 1);
+                for (size_t i = 0; i + 1 < penFree.size(); i += 2) trace.push_back({penFree[i], penFree[i + 1]});
+                if (std::hypot(trace.back()[0] - c.x, trace.back()[1] - c.y) > 1e-6)
+                    trace.push_back({c.x, c.y});
                 Subpath sp;
-                sp.op = doc.workPath.empty() ? PATH_COMBINE : penPathOperation;
-                const float step = 12 / std::max(zoom, 0.05f);
-                float lx = penFree[0], ly = penFree[1];
-                Knot k0; k0.ax = lx; k0.ay = ly; sp.knots.push_back(k0);
-                for (size_t i = 2; i + 1 < penFree.size(); i += 2)
-                    if (std::hypot(penFree[i] - lx, penFree[i + 1] - ly) >= step || i + 2 >= penFree.size()) { Knot k; k.ax = lx = penFree[i]; k.ay = ly = penFree[i + 1]; sp.knots.push_back(k); }
-                sp.closed = sp.knots.size() >= 3 && std::hypot(sp.knots.back().ax - sp.knots[0].ax, sp.knots.back().ay - sp.knots[0].ay) * zoom < 12;
-                if (sp.closed) sp.knots.pop_back();
-                smoothAll(sp);
-                doc.workPath.push_back(sp);
-                changed();
+                if (App::fitFreeformPenPath(trace, zoom, penCurveFit, sp)) {
+                    remember("Freeform Pen");
+                    sp.op = doc.workPath.empty() ? PATH_COMBINE : penPathOperation;
+                    doc.workPath.push_back(std::move(sp));
+                    selectedPath = "work";
+                    changed();
+                }
             }
             penFree.clear();
             penGrabSub = penGrabKnot = -1;
@@ -8968,6 +8995,10 @@ static void optionsBar() {
                 penPathSelectionSignature = penPathSignature(doc.workPath);
             }
         }
+        if (penMode() == PN_FREE) {
+            ImGui::SameLine(0, 8);
+            sliderF("Curve Fit", &penCurveFit, 0.5f, 10.0f, "%.1f px");
+        }
         size_t componentCount = 0;
         bool closedComponents = true;
         for (size_t i = 0; i < doc.workPath.size(); ++i) {
@@ -10822,6 +10853,29 @@ static bool jobRunning() { return !clOut.empty() || !btOut.empty() || !mmRun.out
 bool busy() { return jobRunning() || Changeling::stepsLoading(); }
 
 void script(const std::string& what) {
+    if (what == "freeform-pen") {
+        noDoc = false;
+        doc = newDoc(640, 420, true); hist = History();
+        addLayer(doc, emptyLayer(doc, "Freeform Pen"));
+        std::vector<VectorTrace::Point> trace;
+        for (int i = 0; i < 80; ++i) {
+            const double angle = i * 2.0 * 3.14159265358979323846 / 80.0;
+            trace.push_back({320 + 110 * std::cos(angle), 210 + 110 * std::sin(angle)});
+        }
+        trace.push_back({432.9, 212.9});
+        Subpath path;
+        if (!App::fitFreeformPenPath(trace, 1, penCurveFit, path)) {
+            fprintf(stderr, "freeform-pen: trace could not be fitted\n");
+            return;
+        }
+        doc.workPath = {path};
+        selectedPath = "work";
+        Toolbar::select(Toolbar::FREEFORM_PEN); syncTool();
+        selChanged(); changed(); fitNext = true;
+        fprintf(stderr, "freeform-pen: fitted %zu anchors; closed=%d; Curve Fit=%.1f px\n",
+                path.knots.size(), path.closed, penCurveFit);
+        return;
+    }
     if (what == "paths" || what == "paths-transform") {
         noDoc = false;
         doc = newDoc(640, 420, true); hist = History();

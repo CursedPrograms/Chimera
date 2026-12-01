@@ -36,6 +36,7 @@ bool alignPathComponents(BezierPath& path, const std::vector<int>& componentHead
 bool distributePathComponents(BezierPath& path, const std::vector<int>& componentHeads, PathDistribute distribution);
 bool mergePathComponents(const BezierPath& path, double tolerance, BezierPath& merged, std::string& error);
 bool transformPath(BezierPath& path, float scaleX, float scaleY, float degrees);
+bool fitFreeformPenPath(const std::vector<std::array<double, 2>>& points, float zoom, double tolerance, Subpath& result);
 std::vector<std::array<int, 2>> pathAnchorsInRect(const BezierPath& path, float x0, float y0, float x1, float y1);
 bool movePathAnchors(BezierPath& path, const std::vector<std::array<int, 2>>& anchors, float dx, float dy);
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs): SDL2 IME composition events.

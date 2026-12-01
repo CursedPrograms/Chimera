@@ -628,6 +628,31 @@ static bool freehandTraceRejectsHostileInput() {
            });
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen.rs freeform_finish_owned)
+static bool freeformPenFitsCurvesAndUsesPhotoShopCloseTolerance() {
+    std::vector<VectorTrace::Point> loop;
+    for (int i = 0; i < 80; ++i) {
+        const double angle = i * 2.0 * 3.14159265358979323846 / 80.0;
+        loop.push_back({100 + 40 * std::cos(angle), 100 + 40 * std::sin(angle)});
+    }
+    loop.push_back({142.9, 102.9});
+    Subpath path;
+    if (!App::fitFreeformPenPath(loop, 1, 2, path) || !path.closed) return false;
+    loop.back()[0] = 143.01;
+    if (!App::fitFreeformPenPath(loop, 1, 2, path) || path.closed) return false;
+    const std::vector<VectorTrace::Point> shortLoop = {{0, 0}, {5, 0}, {5, 5}, {0, 5}, {2, 2}};
+    if (!App::fitFreeformPenPath(shortLoop, 1, 2, path) || path.closed) return false;
+    const std::vector<VectorTrace::Point> line = {{0, 0}, {60, 0}};
+    if (!App::fitFreeformPenPath(line, 1, 2, path) || path.closed || path.knots.size() != 2 ||
+        App::fitFreeformPenPath({{10, 10}, {10, 10}}, 1, 2, path)) return false;
+    std::vector<VectorTrace::Point> sine;
+    for (int i = 0; i <= 160; ++i) sine.push_back({i * 2.0, 80 + 30 * std::sin(i / 160.0 * 6.283185307179586)});
+    Subpath tight, loose;
+    return App::fitFreeformPenPath(sine, 1, 0.5, tight) && App::fitFreeformPenPath(sine, 1, 8, loose) &&
+           traceMaxDeviation(tight, sine) <= 0.55 && traceMaxDeviation(loose, sine) <= 8.05 &&
+           traceMaxDeviation(tight, sine) < traceMaxDeviation(loose, sine);
+}
+
 // after PhotoCraft (crates/vector/src/trace.rs corners_have_bounded_work_for_many_tiny_segments)
 static bool pathCornerDetectionWorkIsBounded() {
     std::vector<VectorTrace::Point> points;
@@ -3132,6 +3157,7 @@ int runSelfTests() {
         {"selection tracing preserves rectangle corners", tracedRectangleHasCorners},
         {"freehand path fitting follows curve fixtures", freehandTraceFitsFixtures},
         {"freehand path fitting rejects hostile input", freehandTraceRejectsHostileInput},
+        {"Freeform Pen fits curves and applies close tolerance", freeformPenFitsCurvesAndUsesPhotoShopCloseTolerance},
         {"path corner detection has bounded work", pathCornerDetectionWorkIsBounded},
         {"path tracing rejects invalid masks", pathContoursRejectInvalidMasks},
         {"deep knockout uses the Background floor", deepKnockoutUsesBackgroundFloor},
