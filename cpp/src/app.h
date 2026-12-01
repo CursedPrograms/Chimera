@@ -23,6 +23,7 @@ bool busy();                                    // a Changeling still running (-
 bool customShapeFitPath(const BezierPath& source, float x0, float y0, float x1, float y1, bool keepRatio, BezierPath& result);
 bool saveCustomShapeLibrary(const std::filesystem::path& file, const std::vector<CustomShapePreset>& presets, std::string& error);
 bool loadCustomShapeLibrary(const std::filesystem::path& file, std::vector<CustomShapePreset>& presets, std::string& error);
+bool pathContextHit(const BezierPath& path, float x, float y, float zoom, float tolerancePixels);
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs): SDL2 IME composition events.
 bool imeActive();
 bool imeComposing();

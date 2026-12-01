@@ -229,6 +229,19 @@ static bool customShapePresetsFitAndPreserveBezierGeometry() {
     return std::all_of(fitted[0].knots.begin(), fitted[0].knots.end(), [](const Knot& knot) { return knot.ax == 0; });
 }
 
+// after PhotoCraft (crates/ui-egui/src/canvas/canvas_tool_menu.rs): right-click targets path outlines.
+static bool canvasPathContextHitUsesOutlineAndScreenTolerance() {
+    const BezierPath closed = rectangularPath(4, 4, 12, 12);
+    Knot a; a.ax = a.ix = a.ox = 0; a.ay = a.iy = a.oy = 0;
+    Knot b; b.ax = b.ix = b.ox = 10; b.ay = b.iy = b.oy = 0;
+    const BezierPath open = {Subpath{{a, b}, false, PATH_COMBINE}};
+    return App::pathContextHit(closed, 8, 4, 1, 2) &&
+           !App::pathContextHit(closed, 8, 8, 1, 2) &&
+           App::pathContextHit(open, 5, 1, 2, 2) &&
+           !App::pathContextHit(open, 5, 1.1f, 2, 2) &&
+           !App::pathContextHit(open, 5, 0, 0, 2);
+}
+
 static bool customShapePresetLibraryPersistsNamedPaths() {
     const std::filesystem::path file = std::filesystem::temp_directory_path() / "chimera-custom-shapes-selftest.chimera";
     const std::vector<App::CustomShapePreset> source = {
@@ -2907,6 +2920,7 @@ int runSelfTests() {
         {"named path save, duplicate, rename, delete and clipping", namedPathCommandsFollowPhotoshopRules},
         {"Make Selection dialog rendering and operations", pathSelectionDialogRenderingAndOperations},
         {"Custom shape presets fit and preserve Bezier geometry", customShapePresetsFitAndPreserveBezierGeometry},
+        {"Canvas path context hit follows outline and zoom", canvasPathContextHitUsesOutlineAndScreenTolerance},
         {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},
         {"Stroke Path pressure tapers both ends", pathStrokeDialogPressureTapersBothEnds},
