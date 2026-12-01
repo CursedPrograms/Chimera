@@ -3457,6 +3457,8 @@ int runSelfTests() {
     }
     extern int runCropSelfTests(int& totalOut);
     failed += runCropSelfTests(total);
+    extern int runMergeSelfTests(int& totalOut);
+    failed += runMergeSelfTests(total);
     fprintf(stderr, "selftest: %d/%d passed\n", total - failed, total);
     return failed ? 1 : 0;
 }

@@ -22,6 +22,7 @@
 #include "crop.h"
 #include "lutfile.h"
 #include "vector_trace.h"
+#include "merge.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -1927,6 +1928,104 @@ static void drawWarpText() {
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) { wtRestore(); ImGui::CloseCurrentPopup(); }
     ImGui::EndPopup();
+}
+// ---------- Merge family dialogs (after PhotoCraft align_cmds.rs, photo_cmds.rs, stack_dialog.rs) ----------
+static bool aaAsk = false;
+static int aaProjection = 0;       // 0 Auto, 1 Perspective, 2 Collage, 3 Cylindrical, 4 Spherical, 5 Reposition
+static bool aaGeometric = false;
+static int aaRegistration = 0;     // 0 Auto, 1 Features, 2 Intensity
+static int aaInterp = 2;           // 0 Nearest, 1 Bilinear, 2 Bicubic
+static int aaRefChoice = 0;        // 0 Auto, 1..N index into selected pixel layers
+static std::string aaErr;
+
+static std::vector<int> mergeSelectedLayers() {
+    if (!layerSelection.empty()) return layerSelection;
+    if (doc.active >= 0 && doc.active < (int)doc.layers.size()) return {doc.active};
+    return {};
+}
+
+static void openAutoAlign() {
+    aaAsk = true;
+    aaErr.clear();
+    aaRefChoice = 0;
+}
+
+static void drawAutoAlign() {
+    if (aaAsk) { aaAsk = false; ImGui::OpenPopup("Auto-Align Layers"); }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Auto-Align Layers", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const auto pixIds = Merge::selectedPixelLayers(doc, mergeSelectedLayers());
+    if (pixIds.size() < 2) {
+        ImGui::TextUnformatted("Select two or more pixel layers in the Layers panel.");
+        if (ImGui::Button("Close", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    ImGui::TextUnformatted("Projection");
+    const char* projNames[6] = {"Auto", "Perspective", "Collage", "Cylindrical", "Spherical", "Reposition"};
+    for (int i = 0; i < 6; ++i) {
+        if (ImGui::RadioButton(projNames[i], aaProjection == i)) aaProjection = i;
+        if (i == 2) ImGui::Spacing();
+    }
+    ImGui::Separator();
+    ImGui::TextUnformatted("Lens Correction");
+    ImGui::Checkbox("Geometric Distortion", &aaGeometric);
+    ImGui::Separator();
+    ImGui::PushItemWidth(220);
+    const char* regNames[3] = {"Auto", "Features", "Intensity"};
+    ImGui::Combo("Registration", &aaRegistration, regNames, 3);
+    const char* interpNames[3] = {"Nearest", "Bilinear", "Bicubic"};
+    ImGui::Combo("Interpolation", &aaInterp, interpNames, 3);
+    std::vector<std::string> refLabels;
+    refLabels.push_back("Auto (Locked / Bottom)");
+    for (int idx : pixIds) refLabels.push_back(doc.layers[idx].name);
+    if (aaRefChoice >= (int)refLabels.size()) aaRefChoice = 0;
+    if (ImGui::BeginCombo("Reference Layer", refLabels[aaRefChoice].c_str())) {
+        for (int i = 0; i < (int)refLabels.size(); ++i) {
+            if (ImGui::Selectable(refLabels[i].c_str(), aaRefChoice == i)) aaRefChoice = i;
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::PopItemWidth();
+    if (!aaErr.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", aaErr.c_str());
+    }
+    ImGui::Separator();
+    if (ImGui::Button("OK", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+        Merge::AutoAlignOpts opts;
+        const Merge::Layout layouts[6] = {
+            Merge::Layout::Auto, Merge::Layout::Perspective, Merge::Layout::Collage,
+            Merge::Layout::Cylindrical, Merge::Layout::Spherical, Merge::Layout::Reposition
+        };
+        opts.projection = layouts[std::clamp(aaProjection, 0, 5)];
+        opts.geometricCorrection = aaGeometric;
+        opts.registration = aaRegistration == 1 ? Merge::RegistrationMode::Features
+                          : (aaRegistration == 2 ? Merge::RegistrationMode::Intensity : Merge::RegistrationMode::Auto);
+        opts.interpolation = aaInterp == 0 ? Merge::Interp::Nearest
+                           : (aaInterp == 1 ? Merge::Interp::Bilinear : Merge::Interp::Bicubic);
+        opts.referenceLayer = aaRefChoice > 0 ? pixIds[aaRefChoice - 1] : -1;
+        Doc trial = doc;
+        Merge::AutoAlignResult res;
+        std::string err;
+        if (Merge::autoAlignLayers(trial, pixIds, opts, res, err)) {
+            remember("Auto-Align Layers");
+            doc = std::move(trial);
+            changed();
+            say("Aligned " + std::to_string(res.aligned.size()) + " layer(s) (" + Merge::layoutLabel(res.layout) + ", " + res.registrationUsed + ")");
+            aaErr.clear();
+            ImGui::CloseCurrentPopup();
+        } else {
+            aaErr = err;
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) { aaErr.clear(); ImGui::CloseCurrentPopup(); }
+    ImGui::EndPopup();
+}
+
+static void drawMergeDialogs() {
+    drawAutoAlign();
 }
 // ---------- Filter > Style Transfer: repainted in a painting's style (four ready styles, or any picture's) ----------
 static bool stAsk = false;
@@ -10399,6 +10498,11 @@ static void menus() {
         if (item("Flip Horizontal")) { remember("Flip"); flipLayer(doc, true); changed(); }
         if (item("Flip Vertical")) { remember("Flip"); flipLayer(doc, false); changed(); }
         ImGui::Separator();
+        const bool canMultiPixel = Merge::selectedPixelLayers(doc, mergeSelectedLayers()).size() >= 2;
+        if (item("Auto-Align Layers...", nullptr, canMultiPixel)) openAutoAlign();
+        if (!canMultiPixel && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", "Select two or more pixel layers in the Layers panel");
+        ImGui::Separator();
         if (ImGui::BeginMenu("Preferences")) {
             if (item("Type...")) ImGui::OpenPopup("Type Preferences");
             ImGui::EndMenu();
@@ -11024,6 +11128,7 @@ void frame() {
     drawWarpText();
     drawLayerStyle();
     layerCompsPanel();
+    drawMergeDialogs();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();

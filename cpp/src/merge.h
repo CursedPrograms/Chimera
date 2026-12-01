@@ -1,0 +1,278 @@
+// Chimera - computational-photography merge family: Auto-Align Layers, Auto-Blend Layers,
+// Photomerge, Merge to HDR Pro and Smart Object Stack Modes.
+// Ported from PhotoCraft (crates/algo/src/features.rs, direct.rs, panorama.rs, panorama/blend.rs,
+// pyramid.rs, dff.rs, hdr.rs, tone/checked_hdr.rs, stack.rs; crates/engine/src/cmd/align_cmds.rs,
+// photo_cmds.rs, smart_cmds/stack_cache.rs).
+#pragma once
+#include "doc.h"
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace Merge {
+
+// ---------- numeric helpers (after PhotoCraft crates/algo/src/photo_util.rs) ----------
+
+// Advance SplitMix64 state one step.
+uint64_t splitmix64(uint64_t& state);
+
+struct Rng {
+    uint64_t state = 0;
+    explicit Rng(uint64_t s = 0) : state(s) {}
+    uint64_t next() { return splitmix64(state); }
+    double unit() { return double(next() >> 11) / double(1ULL << 53); }
+    size_t below(size_t n) { return size_t(next() % (n > 0 ? uint64_t(n) : 1ULL)); }
+};
+
+// Solve dense n x n linear system A x = b (row-major) by Gaussian elimination with partial pivoting.
+std::optional<std::vector<double>> solveDense(size_t n, std::vector<double> a, std::vector<double> b);
+
+// Weighted normal equations A^T A x = A^T b.
+struct Normal {
+    size_t n = 0;
+    std::vector<double> ata;
+    std::vector<double> atb;
+    explicit Normal(size_t n_);
+    void add(const std::vector<std::pair<size_t, double>>& row, double rhs, double w);
+    std::optional<std::vector<double>> solve() const;
+};
+
+float bilinear(const float* buf, size_t w, size_t h, size_t ch, size_t c, float x, float y);
+std::array<float, 4> catmullRom(float t);
+
+// ---------- projective transforms and resampling (after PhotoCraft crates/algo/src/transform.rs) ----------
+
+struct Homography {
+    std::array<double, 9> m = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+
+    static Homography identity() { return Homography{}; }
+    bool isIdentity() const;
+    std::pair<double, double> apply(double x, double y) const;
+    double w(double x, double y) const { return m[6] * x + m[7] * y + m[8]; }
+    double frontSide(const std::array<double, 4>& r) const;
+    Homography mul(const Homography& o) const;
+    std::optional<Homography> inverse() const;
+    static std::optional<Homography> rectToQuad(const std::array<double, 4>& r, const std::array<std::array<double, 2>, 4>& quad);
+    double localScale(double x, double y) const;
+    bool operator==(const Homography& o) const { return m == o.m; }
+};
+
+enum class Interp { Nearest, Bilinear, Bicubic };
+Interp parseInterp(const std::string& s);
+std::array<double, 4> bicubicWeights(double t);
+
+// ---------- feature detection, descriptors and RANSAC (after PhotoCraft crates/algo/src/features.rs) ----------
+
+constexpr size_t PATCH_RADIUS = 15;
+
+struct Corner {
+    float x = 0.0f;
+    float y = 0.0f;
+    float score = 0.0f;
+};
+
+using Descriptor = std::array<uint64_t, 4>;
+
+enum class FeatureModel { Translation, Similarity, Homography };
+
+std::vector<float> boxBlur(size_t w, size_t h, const float* v, size_t r);
+std::vector<Corner> harris(size_t w, size_t h, const float* img, size_t maxCorners, float minDist, const uint8_t* valid = nullptr);
+std::vector<Descriptor> describe(size_t w, size_t h, const float* img, const std::vector<Corner>& corners, bool upright);
+uint32_t hamming(const Descriptor& a, const Descriptor& b);
+std::vector<std::pair<size_t, size_t>> matchDescriptors(const std::vector<Descriptor>& a, const std::vector<Descriptor>& b, float ratio);
+std::optional<Homography> fitModel(FeatureModel model, const std::vector<std::array<double, 2>>& src, const std::vector<std::array<double, 2>>& dst);
+std::optional<std::pair<Homography, std::vector<size_t>>> ransac(
+    FeatureModel model, const std::vector<std::array<double, 2>>& src, const std::vector<std::array<double, 2>>& dst,
+    size_t iters, double threshold, uint64_t seed);
+std::optional<std::pair<Homography, size_t>> registerPair(
+    size_t w, size_t h, const float* reference, const float* moving,
+    const uint8_t* validRef, const uint8_t* validMov, FeatureModel model);
+
+// ---------- panorama alignment (after PhotoCraft crates/algo/src/panorama.rs) ----------
+
+enum class Layout { Auto, Perspective, Cylindrical, Spherical, Collage, Reposition };
+std::optional<Layout> parseLayout(const std::string& s);
+const char* layoutName(Layout l);
+const char* layoutLabel(Layout l);
+
+enum class Projection { Plane, Cylinder, Sphere };
+enum class Motion { Translation, Euclidean, Similarity, Homography };
+
+std::optional<Homography> fitMotion(Motion motion, const std::vector<std::array<double, 2>>& src, const std::vector<std::array<double, 2>>& dst);
+std::optional<std::pair<Homography, std::vector<size_t>>> ransacMotion(
+    Motion motion, const std::vector<std::array<double, 2>>& src, const std::vector<std::array<double, 2>>& dst,
+    size_t iters, double threshold, uint64_t seed);
+
+struct Placement {
+    Projection projection = Projection::Plane;
+    double focal = 1.0;
+    std::array<double, 2> center = {0.0, 0.0};
+    double k1 = 0.0;
+    Homography h = Homography::identity();
+
+    std::array<double, 2> project(double x, double y) const;
+    std::optional<std::pair<double, double>> unproject(double a, double b) const;
+    std::pair<double, double> forward(double x, double y) const;
+    std::optional<std::pair<double, double>> inverse(double u, double v) const;
+    Placement scaled(double k) const;
+    Placement translated(double dx, double dy) const;
+    std::array<double, 4> bounds(double w, double h) const;
+};
+
+struct ImageFeatures {
+    size_t w = 0, h = 0;
+    std::vector<std::array<double, 2>> points;
+    std::vector<Descriptor> desc;
+};
+
+struct PairMatch {
+    size_t a = 0, b = 0;
+    std::vector<std::array<double, 2>> ptsA;
+    std::vector<std::array<double, 2>> ptsB;
+    Homography homography = Homography::identity();
+};
+
+struct AlignOptions {
+    Layout layout = Layout::Auto;
+    std::optional<double> focal;
+    std::optional<size_t> reference;
+    bool geometric = false;
+};
+
+struct Alignment {
+    Layout layout = Layout::Perspective;
+    size_t reference = 0;
+    std::vector<std::optional<Placement>> placements;
+    double focal = 0.0;
+    double k1 = 0.0;
+    std::vector<std::tuple<size_t, size_t, size_t>> pairs;
+    double rms = 0.0;
+};
+
+ImageFeatures detectFeatures(size_t w, size_t h, const float* luma, const uint8_t* valid, size_t maxCorners);
+std::vector<PairMatch> matchPairs(const std::vector<ImageFeatures>& feats);
+std::optional<double> focalFromHomography(const Homography& h, std::array<double, 2> ca, std::array<double, 2> cb);
+std::optional<Alignment> alignFeatures(const std::vector<ImageFeatures>& feats, const std::vector<PairMatch>& matches, const AlignOptions& opts);
+
+// ---------- direct (intensity-based) registration (after PhotoCraft crates/algo/src/direct.rs) ----------
+
+struct Pose {
+    static constexpr size_t N = 8;
+    double dx = 0.0, dy = 0.0;
+    double scale = 1.0, rot = 0.0;
+    double aspect = 1.0, shear = 0.0;
+    double px = 0.0, py = 0.0;
+
+    static Pose identity() { return Pose{}; }
+    std::array<double, N> toVec() const { return {dx, dy, scale, rot, aspect, shear, px, py}; }
+    static Pose fromVec(const std::array<double, N>& v) { return Pose{v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]}; }
+    static std::array<bool, N> freeParams(Motion motion);
+    Homography matrix(size_t w, size_t h) const;
+    bool operator==(const Pose& o) const { return toVec() == o.toVec(); }
+};
+
+struct Plane {
+    size_t w = 0, h = 0;
+    const float* luma = nullptr;
+    const uint8_t* valid = nullptr; // optional: 0 = uncovered, non-zero = covered
+};
+
+struct Registration {
+    Pose pose;
+    Homography h = Homography::identity();
+    double rms = 1e9;
+    size_t overlap = 0;
+    double correlation = 0.0;
+};
+
+struct DirectCost {
+    double rms = 1e9;
+    size_t overlap = 0;
+    double correlation = 0.0;
+};
+
+Registration directRegister(const Plane& reference, const Plane& target, Motion motion, Pose init, size_t coarsen = 0);
+std::pair<std::vector<float>, std::vector<uint8_t>> directWarp(const Plane& src, const Pose& pose);
+// Exposed for direct unit tests (after PhotoCraft crates/algo/src/direct.rs tests)
+DirectCost directCost(const Plane& reference, const Plane& target, const Pose& pose);
+std::vector<std::pair<size_t, size_t>> directPyramidSizes(size_t w, size_t h);
+std::vector<double> nelderMead(
+    const std::function<double(const std::vector<double>&)>& f,
+    const std::vector<double>& x0, const std::vector<double>& lo, const std::vector<double>& hi,
+    const std::vector<double>& step, const std::vector<double>& tol);
+
+// ---------- layer warping & Edit > Auto-Align Layers (after PhotoCraft photo_cmds.rs & align_cmds.rs) ----------
+
+enum class RegistrationMode { Auto, Features, Intensity };
+
+struct LayerSlice {
+    const Layer* layer = nullptr;
+    Rect area;
+};
+
+constexpr const char* NO_DETAIL_ERR = "Auto-Align couldn't find enough matching detail between the layers";
+
+// Content bounds of a layer in document coordinates (tightest rect of alpha > 0).
+Rect layerContentBounds(const Layer& l);
+
+// Downsampled luminance and coverage of a layer over `area` by factor `k`.
+void lumaAlpha(const Layer& l, Rect area, size_t k, size_t& sw, size_t& sh, std::vector<float>& luma, std::vector<float>& alpha);
+
+std::optional<Homography> planeMatrix(const Placement& pl, std::pair<double, double> origin);
+
+// Register images by features or intensity (shared by Auto-Align and Photomerge).
+std::optional<Alignment> registerLayers(
+    const std::vector<LayerSlice>& images, Layout layout, std::optional<size_t> reference,
+    bool geometric, std::optional<double> focal35 = std::nullopt);
+
+bool registerLayersDirect(
+    const std::vector<LayerSlice>& images, Layout layout, size_t reference,
+    Alignment& out, std::string& err);
+
+// Warp a layer's pixels (and optional mask, preserving its border default) through a Placement.
+bool warpPlacedLayer(
+    const Layer& src, Rect srcRect, std::pair<double, double> origin,
+    const Placement& pl, std::pair<double, double> offset, Interp interp,
+    const Rect* keepMaskBounds, Layer& dst, std::string& err);
+
+struct AutoAlignOpts {
+    Layout projection = Layout::Auto;
+    int referenceLayer = -1; // index into doc.layers, or -1 for auto (pinned / bottom selected)
+    bool geometricCorrection = false;
+    Interp interpolation = Interp::Bicubic;
+    RegistrationMode registration = RegistrationMode::Auto;
+};
+
+struct AlignedLayerInfo {
+    int layerIndex = -1;
+    std::string model;
+    size_t matches = 0;
+    std::optional<Homography> matrix;
+};
+
+struct AutoAlignResult {
+    int referenceLayer = -1;
+    Layout layout = Layout::Perspective;
+    std::string registrationUsed; // "features" or "intensity"
+    double focal = 0.0;
+    double k1 = 0.0;
+    double rms = 0.0;
+    std::vector<AlignedLayerInfo> aligned;
+    std::vector<int> failed;
+};
+
+// Pixel layers among `selected` (sorted bottom to top, de-duplicated).
+std::vector<int> selectedPixelLayers(const Doc& d, const std::vector<int>& selected);
+
+// Whether a layer is pinned against moving (locked group). Background (layer 0 named "Background") is not pinned.
+bool isLayerPinned(const Doc& d, int layerIndex);
+
+// Edit > Auto-Align Layers (after PhotoCraft crates/engine/src/cmd/align_cmds.rs auto_align).
+bool autoAlignLayers(Doc& d, const std::vector<int>& selected, const AutoAlignOpts& opts, AutoAlignResult& out, std::string& err);
+
+} // namespace Merge
