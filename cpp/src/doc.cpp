@@ -948,6 +948,200 @@ void composite(const Doc& d, Image& out, Rect r, bool showMask) {
     compositeFlat(flat, out, r, false);
 }
 
+// ---- layer comps, after PhotoCraft (crates/doc/src/comps.rs and crates/engine/src/cmd/comps_cmds.rs)
+void ensureLayerUids(Doc& d) {
+    uint32_t next = 1;
+    for (const Layer& l : d.layers) next = std::max(next, l.uid + 1);
+    std::vector<uint32_t> seen;
+    for (Layer& l : d.layers) {
+        if (!l.uid || std::find(seen.begin(), seen.end(), l.uid) != seen.end()) l.uid = next++;   // new, or a copy
+        seen.push_back(l.uid);
+    }
+}
+// the top-left of a layer's content (comps.rs position_bounds): its pixels' bounds; none for adjustments and plain fills
+static bool compPosition(const Layer& l, int& x, int& y) {
+    if (l.isAdjust() || (l.isFill() && !l.isShape() && !l.isText())) return false;
+    int x0 = INT32_MAX, y0 = INT32_MAX;
+    for (int py = 0; py < l.img.h; ++py)
+        for (int px = 0; px < l.img.w; ++px)
+            if (l.img.at(px, py)[3]) { x0 = std::min(x0, px); y0 = std::min(y0, py); break; }
+    if (x0 == INT32_MAX) return false;
+    x = l.x + x0; y = l.y + y0;
+    return true;
+}
+static CompAppearance compAppearanceOf(const Layer& l) { return {l.blend, l.opacity, l.fillOpacity, l.effectsOn, l.effects}; }
+static bool sameAppearance(const CompAppearance& a, const CompAppearance& b) {
+    if (a.blend != b.blend || a.opacity != b.opacity || a.fillOpacity != b.fillOpacity || a.effectsOn != b.effectsOn || a.effects.size() != b.effects.size()) return false;
+    for (size_t i = 0; i < a.effects.size(); ++i) if (a.effects[i].save() != b.effects[i].save()) return false;
+    return true;
+}
+std::vector<CompLayerState> captureCompStates(const Doc& d) {
+    std::vector<CompLayerState> out;
+    for (const LayerTreeEntry& e : layerTreeWalk(d)) {
+        CompLayerState s;
+        if (e.group) {
+            auto g = std::find_if(d.groups.begin(), d.groups.end(), [&](const LayerGroup& q) { return q.id == e.id; });
+            if (g == d.groups.end()) continue;
+            s.key = (uint32_t)g->id; s.group = true; s.visible = g->visible;
+            for (const Artboard& a : d.artboards) if (a.groupId == g->id) { s.hasPosition = true; s.x = a.rect.x0; s.y = a.rect.y0; }
+            s.hasAppearance = true; s.appearance.blend = g->blend; s.appearance.opacity = g->opacity;
+        } else {
+            const Layer& l = d.layers[e.layerIndex];
+            s.key = l.uid; s.visible = l.visible;
+            s.hasPosition = compPosition(l, s.x, s.y);
+            s.hasAppearance = true; s.appearance = compAppearanceOf(l);
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+static const CompLayerState* compState(const LayerComp& c, uint32_t key, bool group) {
+    for (const CompLayerState& s : c.states) if (s.key == key && s.group == group) return &s;
+    return nullptr;
+}
+// apply_comp: walk order, parents first (a moved artboard carries its children, which are then placed absolutely)
+void applyLayerComp(Doc& d, const LayerComp& c, bool all) {
+    const bool vis = all || c.applyVisibility, pos = all || c.applyPosition, app = all || c.applyAppearance;
+    for (const LayerTreeEntry& e : layerTreeWalk(d)) {
+        if (e.group) {
+            const CompLayerState* s = compState(c, (uint32_t)e.id, true);
+            auto g = std::find_if(d.groups.begin(), d.groups.end(), [&](const LayerGroup& q) { return q.id == e.id; });
+            if (!s || g == d.groups.end()) continue;
+            if (pos && s->hasPosition)
+                for (int b = 0; b < (int)d.artboards.size(); ++b)
+                    if (d.artboards[b].groupId == e.id && (d.artboards[b].rect.x0 != s->x || d.artboards[b].rect.y0 != s->y)) {
+                        const Rect r = d.artboards[b].rect;
+                        setArtboardRect(d, b, {s->x, s->y, s->x + r.x1 - r.x0, s->y + r.y1 - r.y0}, true);
+                    }
+            g = std::find_if(d.groups.begin(), d.groups.end(), [&](const LayerGroup& q) { return q.id == e.id; });
+            if (vis && s->visible >= 0) g->visible = s->visible != 0;
+            if (app && s->hasAppearance) { g->blend = s->appearance.blend; g->opacity = s->appearance.opacity; }
+            continue;
+        }
+        Layer& l = d.layers[e.layerIndex];
+        const CompLayerState* s = compState(c, l.uid, false);
+        if (!s) continue;
+        int cx, cy;
+        if (pos && s->hasPosition && compPosition(l, cx, cy) && (cx != s->x || cy != s->y)) {
+            const int64_t dx = (int64_t)s->x - cx, dy = (int64_t)s->y - cy;
+            if (dx >= INT32_MIN && dx <= INT32_MAX && dy >= INT32_MIN && dy <= INT32_MAX) {   // a move that doesn't fit is skipped
+                l.x += (int)dx; l.y += (int)dy;
+                if (l.isFill()) renderFill(d, l);
+            }
+        }
+        if (vis && s->visible >= 0) l.visible = s->visible != 0;
+        if (app && s->hasAppearance) {
+            l.blend = s->appearance.blend; l.opacity = s->appearance.opacity; l.fillOpacity = s->appearance.fillOpacity;
+            l.effectsOn = s->appearance.effectsOn; l.effects = s->appearance.effects;
+        }
+    }
+    d.dirty = true;
+}
+uint32_t nextCompId(const Doc& d) {
+    uint32_t id = 1;
+    for (const LayerComp& c : d.comps) id = std::max(id, c.id + 1);
+    while (!id || std::any_of(d.comps.begin(), d.comps.end(), [&](const LayerComp& c) { return c.id == id; })) ++id;
+    return id;
+}
+std::string nextCompName(const Doc& d) {
+    for (size_t n = 1;; ++n) {
+        const std::string name = "Layer Comp " + std::to_string(n);
+        if (std::none_of(d.comps.begin(), d.comps.end(), [&](const LayerComp& c) { return c.name == name; })) return name;
+    }
+}
+int newLayerComp(Doc& d, const std::string& name, bool vis, bool pos, bool app) {
+    ensureLayerUids(d);
+    LayerComp c;
+    c.id = nextCompId(d); c.name = name.empty() ? nextCompName(d) : name;
+    c.applyVisibility = vis; c.applyPosition = pos; c.applyAppearance = app;
+    c.states = captureCompStates(d);
+    d.comps.push_back(std::move(c));
+    d.lastAppliedComp = d.comps.back().id;
+    d.dirty = true;
+    return (int)d.comps.size() - 1;
+}
+// whether the layout still matches what the last applied comp restores (so cycling comps keeps the first backup)
+static bool matchesLastComp(const Doc& d, const std::vector<CompLayerState>& now) {
+    auto c = std::find_if(d.comps.begin(), d.comps.end(), [&](const LayerComp& q) { return q.id == d.lastAppliedComp; });
+    if (!d.lastAppliedComp || c == d.comps.end() || now.size() != c->states.size()) return false;
+    for (const CompLayerState& live : now) {
+        const CompLayerState* saved = compState(*c, live.key, live.group);
+        if (!saved) return false;
+        if (c->applyVisibility && saved->visible >= 0 && saved->visible != live.visible) return false;
+        if (c->applyPosition && saved->hasPosition && (!live.hasPosition || saved->x != live.x || saved->y != live.y)) return false;
+        if (c->applyAppearance && saved->hasAppearance && !sameAppearance(saved->appearance, live.appearance)) return false;
+    }
+    return true;
+}
+bool applyCompById(Doc& d, uint32_t id) {
+    auto it = std::find_if(d.comps.begin(), d.comps.end(), [&](const LayerComp& q) { return q.id == id; });
+    if (it == d.comps.end()) return false;
+    ensureLayerUids(d);
+    const LayerComp comp = *it;
+    std::vector<CompLayerState> now = captureCompStates(d);
+    if (!matchesLastComp(d, now)) {   // an edited layout since: it becomes the Last Document State
+        d.lastDocumentState = LayerComp{};
+        d.lastDocumentState.name = "Last Document State";
+        d.lastDocumentState.states = std::move(now);
+        d.hasLastDocumentState = true;
+    }
+    applyLayerComp(d, comp, false);
+    d.lastAppliedComp = id;
+    return true;
+}
+bool stepLayerComp(Doc& d, int delta) {
+    if (d.comps.empty()) return false;
+    const int n = (int)d.comps.size();
+    int cur = -1;
+    for (int i = 0; i < n; ++i) if (d.comps[i].id == d.lastAppliedComp) cur = i;
+    const int next = cur >= 0 ? ((cur + delta) % n + n) % n : (delta > 0 ? 0 : n - 1);
+    return applyCompById(d, d.comps[next].id);
+}
+bool restoreLastDocumentState(Doc& d) {
+    if (!d.hasLastDocumentState) return false;
+    applyLayerComp(d, d.lastDocumentState, true);
+    d.lastAppliedComp = 0;
+    return true;
+}
+void updateLayerComp(Doc& d, int index, int what) {
+    if (index < 0 || index >= (int)d.comps.size()) return;
+    ensureLayerUids(d);
+    const std::vector<CompLayerState> now = captureCompStates(d);
+    LayerComp& c = d.comps[index];
+    if (what == 0) { c.states = now; d.dirty = true; return; }
+    // one property: refreshed on every live layer, the others kept as recorded
+    std::vector<CompLayerState> states;
+    for (const CompLayerState& live : now) {
+        const CompLayerState* old = compState(c, live.key, live.group);
+        CompLayerState s = old ? *old : CompLayerState{};
+        s.key = live.key; s.group = live.group;
+        if (!old) { s.visible = -1; s.hasPosition = false; s.hasAppearance = false; }
+        if (what == 1) s.visible = live.visible;
+        else if (what == 2) { s.hasPosition = live.hasPosition; s.x = live.x; s.y = live.y; }
+        else { s.hasAppearance = live.hasAppearance; s.appearance = live.appearance; }
+        states.push_back(std::move(s));
+    }
+    c.states = std::move(states);
+    d.dirty = true;
+}
+static bool compKeyLive(const Doc& d, const CompLayerState& s) {
+    if (s.group) return std::any_of(d.groups.begin(), d.groups.end(), [&](const LayerGroup& g) { return (uint32_t)g.id == s.key; });
+    return std::any_of(d.layers.begin(), d.layers.end(), [&](const Layer& l) { return l.uid == s.key; });
+}
+int compMissingLayers(const Doc& d, const LayerComp& c) {
+    int n = 0;
+    for (const CompLayerState& s : c.states) if (!compKeyLive(d, s)) ++n;
+    return n;
+}
+void clearCompWarnings(Doc& d, int index) {
+    for (int i = 0; i < (int)d.comps.size(); ++i) {
+        if (index >= 0 && i != index) continue;
+        auto& st = d.comps[i].states;
+        st.erase(std::remove_if(st.begin(), st.end(), [&](const CompLayerState& s) { return !compKeyLive(d, s); }), st.end());
+    }
+    d.dirty = true;
+}
+
 // Render one artboard group and crop its transparent canvas to the board bounds.
 bool renderArtboard(const Doc& d, int groupId, Image& out) {
     auto board = std::find_if(d.artboards.begin(), d.artboards.end(), [groupId](const Artboard& a) { return a.groupId == groupId; });
@@ -1326,6 +1520,44 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                 if (count != n.layers.size() || r.i + (size_t)count * 32 > b.size()) r.ok = false;
                 for (uint32_t i = 0; i < count && r.ok; ++i) { memcpy(&n.layers[i].blendIf[0][0][0], b.data() + r.i, 32); r.i += 32; }
             }
+            if (r.ok && r.i < b.size()) {
+                if (r.i + 8 > b.size() || memcmp(b.data() + r.i, "CMP1", 4)) { err = "The project has an unknown extension"; return false; }
+                r.i += 4;
+                const uint32_t count = r.u32();
+                if (count != n.layers.size()) r.ok = false;
+                for (uint32_t i = 0; i < count && r.ok; ++i) n.layers[i].uid = r.u32();
+                n.lastAppliedComp = r.u32();
+                const uint32_t comps = r.u32();
+                if (comps > 10000) r.ok = false;
+                for (uint32_t k = 0; k < comps && r.ok; ++k) {
+                    LayerComp c;
+                    c.id = r.u32();
+                    auto name = r.bytes(); c.name.assign(name.begin(), name.end());
+                    auto comment = r.bytes(); c.comment.assign(comment.begin(), comment.end());
+                    const uint32_t f = r.u32();
+                    c.applyVisibility = f & 1; c.applyPosition = f & 2; c.applyAppearance = f & 4;
+                    const uint32_t states = r.u32();
+                    if (states > 100000) { r.ok = false; break; }
+                    for (uint32_t s = 0; s < states && r.ok; ++s) {
+                        CompLayerState st;
+                        st.key = r.u32();
+                        const uint32_t sf = r.u32();
+                        st.group = sf & 1; st.visible = (int)((sf >> 1) & 3) - 1; st.hasPosition = sf & 8; st.hasAppearance = sf & 16; st.appearance.effectsOn = sf & 32;
+                        st.x = r.i32(); st.y = r.i32();
+                        st.appearance.blend = (int)r.u32(); st.appearance.opacity = r.f(); st.appearance.fillOpacity = r.f();
+                        if (st.appearance.blend < 0 || st.appearance.blend >= BM_Count || st.visible > 1) r.ok = false;
+                        const uint32_t fx = r.u32();
+                        if (fx > 1000) { r.ok = false; break; }
+                        for (uint32_t e = 0; e < fx && r.ok; ++e) {
+                            const std::vector<uint8_t> t = r.bytes();
+                            LayerEffect le;
+                            if (!le.load(std::string(t.begin(), t.end()))) r.ok = false; else st.appearance.effects.push_back(le);
+                        }
+                        c.states.push_back(std::move(st));
+                    }
+                    n.comps.push_back(std::move(c));
+                }
+            }
             for (const LayerGroup& g : n.groups) {
                 if (g.stackIndex < 0 || g.stackIndex > (int)n.layers.size()) { r.ok = false; break; }
                 int parent = g.parentId;
@@ -1498,6 +1730,27 @@ bool saveProject(const Doc& d, const std::string& path, std::string& err) {
     o.insert(o.end(), {'B', 'I', 'F', '1'});
     putU32(o, (uint32_t)d.layers.size());
     for (const Layer& l : d.layers) o.insert(o.end(), &l.blendIf[0][0][0], &l.blendIf[0][0][0] + 32);
+    // layer comps: the layers' uids, then each comp (layerfx.cpp's text form for the effects)
+    o.insert(o.end(), {'C', 'M', 'P', '1'});
+    putU32(o, (uint32_t)d.layers.size());
+    for (const Layer& l : d.layers) putU32(o, l.uid);
+    putU32(o, d.lastAppliedComp);
+    putU32(o, (uint32_t)d.comps.size());
+    for (const LayerComp& c : d.comps) {
+        putU32(o, c.id);
+        putBytes(o, (const uint8_t*)c.name.data(), c.name.size());
+        putBytes(o, (const uint8_t*)c.comment.data(), c.comment.size());
+        putU32(o, (c.applyVisibility ? 1u : 0u) | (c.applyPosition ? 2u : 0u) | (c.applyAppearance ? 4u : 0u));
+        putU32(o, (uint32_t)c.states.size());
+        for (const CompLayerState& s : c.states) {
+            putU32(o, s.key);
+            putU32(o, (s.group ? 1u : 0u) | (uint32_t)(s.visible + 1) << 1 | (s.hasPosition ? 8u : 0u) | (s.hasAppearance ? 16u : 0u) | (s.appearance.effectsOn ? 32u : 0u));
+            putU32(o, (uint32_t)s.x); putU32(o, (uint32_t)s.y);
+            putU32(o, (uint32_t)s.appearance.blend); putF(o, s.appearance.opacity); putF(o, s.appearance.fillOpacity);
+            putU32(o, (uint32_t)s.appearance.effects.size());
+            for (const LayerEffect& e : s.appearance.effects) { const std::string t = e.save(); putBytes(o, (const uint8_t*)t.data(), t.size()); }
+        }
+    }
     if (!writeFile(path, o)) { err = "Can't write " + path; return false; }
     return true;
 }

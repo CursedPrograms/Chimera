@@ -6417,6 +6417,137 @@ static bool lsBlendIfBar(const char* id, uint8_t r[4], int channel) {
     ImGui::TextUnformatted(txt);
     return changed;
 }
+// ---------- Window > Layer Comps, after PhotoCraft (crates/ui-egui/src/panels/comps_ui.rs and engine comps_cmds.rs)
+static bool showLayerComps = false;
+static int compsSel = -1, compsOptions = -1;   // the selected comp; the comp whose Options are open
+static char compsName[128], compsComment[512];
+static bool compsVis = true, compsPos = true, compsApp = true;
+// File > Export > Layer Comps to Files: one PNG per comp, <name>_<index>_<comp>.png in a folder beside the choice
+static void exportLayerComps() {
+    if (noDoc || doc.comps.empty()) return;
+    const std::string chosen = fileDialog(true, "PNG|*.png|", "png", doc.path.empty() ? "comps.png" : doc.path);
+    if (chosen.empty()) return;
+    const std::filesystem::path sel = std::filesystem::u8path(chosen);
+    const std::filesystem::path folder = sel.parent_path() / (sel.stem().string() + "_comps");
+    std::error_code ec; std::filesystem::create_directories(folder, ec);
+    if (ec) { say("Could not create the export folder"); return; }
+    ensureLayerUids(doc);
+    for (size_t i = 0; i < doc.comps.size(); ++i) {
+        Doc one = doc;
+        applyLayerComp(one, doc.comps[i], false);
+        Image pixels(one.w, one.h);
+        composite(one, pixels, {0, 0, one.w, one.h}, false);
+        Doc out = newDoc(one.w, one.h, false); out.layers[0].img = std::move(pixels);
+        char num[16]; snprintf(num, sizeof num, "%04d", (int)i);
+        const std::string name = safeSliceFilename(sel.stem().u8string() + "_" + num + "_" + doc.comps[i].name);
+        std::string err;
+        if (!saveImage(out, (folder / std::filesystem::u8path(name + ".png")).u8string(), err)) { say(err); return; }
+    }
+    say("Exported " + std::to_string(doc.comps.size()) + " layer comps");
+}
+static void layerCompsPanel() {
+    if (!showLayerComps) return;
+    ImGui::SetNextWindowSize(ImVec2(320, 360), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Layer Comps", &showLayerComps)) { ImGui::End(); return; }
+    if (noDoc) { ImGui::TextDisabled("Open a picture first"); ImGui::End(); return; }
+    ImGui::BeginChild("comps", ImVec2(0, -34), true);
+    if (doc.hasLastDocumentState) {
+        if (ImGui::Selectable("Last Document State", doc.lastAppliedComp == 0)) { remember("Restore Last Document State"); restoreLastDocumentState(doc); changed(); }
+        ImGui::Separator();
+    }
+    for (int i = 0; i < (int)doc.comps.size(); ++i) {
+        LayerComp& c = doc.comps[i];
+        ImGui::PushID((int)c.id);
+        // the apply marker: the comp the document shows now
+        ImGui::TextUnformatted(doc.lastAppliedComp == c.id ? ">" : " ");
+        ImGui::SameLine();
+        const int missing = compMissingLayers(doc, c);
+        if (ImGui::Selectable(c.name.c_str(), compsSel == i, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(missing ? 200.0f : 0.0f, 0))) {
+            compsSel = i;
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) compsOptions = i;
+            else { remember("Apply Layer Comp"); applyCompById(doc, c.id); changed(); }
+        }
+        if (ImGui::IsItemHovered() && !c.comment.empty()) ImGui::SetTooltip("%s", c.comment.c_str());
+        if (ImGui::BeginPopupContextItem("menu")) {
+            compsSel = i;
+            if (ImGui::MenuItem("Layer Comp Options...")) compsOptions = i;
+            if (ImGui::MenuItem("Duplicate Layer Comp")) {
+                remember("Duplicate Layer Comp");
+                LayerComp copy = c; copy.id = nextCompId(doc); copy.name += " copy";
+                doc.comps.insert(doc.comps.begin() + i + 1, copy); changed();
+            }
+            if (ImGui::MenuItem("Update Visibility")) { remember("Update Layer Comp Visibility"); updateLayerComp(doc, i, 1); }
+            if (ImGui::MenuItem("Update Position")) { remember("Update Layer Comp Position"); updateLayerComp(doc, i, 2); }
+            if (ImGui::MenuItem("Update Appearance (Layer Style)")) { remember("Update Layer Comp Appearance"); updateLayerComp(doc, i, 3); }
+            if (ImGui::MenuItem("Move Up", nullptr, false, i > 0)) { remember("Reorder Layer Comp"); std::swap(doc.comps[i], doc.comps[i - 1]); compsSel = i - 1; }
+            if (ImGui::MenuItem("Move Down", nullptr, false, i + 1 < (int)doc.comps.size())) { remember("Reorder Layer Comp"); std::swap(doc.comps[i], doc.comps[i + 1]); compsSel = i + 1; }
+            if (ImGui::MenuItem("Clear Layer Comp Warning", nullptr, false, missing > 0)) { remember("Clear Layer Comp Warning"); clearCompWarnings(doc, i); }
+            if (ImGui::MenuItem("Delete Layer Comp")) {
+                remember("Delete Layer Comp");
+                if (doc.lastAppliedComp == c.id) doc.lastAppliedComp = 0;
+                doc.comps.erase(doc.comps.begin() + i); compsSel = -1;
+                ImGui::EndPopup(); ImGui::PopID(); break;
+            }
+            ImGui::EndPopup();
+        }
+        if (missing) {   // Photoshop's warning triangle: layers recorded here were deleted since; click clears it
+            ImGui::SameLine();
+            if (ImGui::SmallButton("!")) { remember("Clear Layer Comp Warning"); clearCompWarnings(doc, i); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%d recorded layer%s no longer exist%s; click to forget them", missing, missing == 1 ? "" : "s", missing == 1 ? "s" : "");
+        }
+        ImGui::PopID();
+    }
+    if (doc.comps.empty()) ImGui::TextDisabled("Set the layers up, then New to remember\ntheir visibility, position and style");
+    ImGui::EndChild();
+    auto btn = [&](const char* label, const char* tip, bool on = true) {
+        ImGui::BeginDisabled(!on); const bool r = ImGui::Button(label); ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tip);
+        ImGui::SameLine(0, 4); return r;
+    };
+    if (btn("<", "Apply the previous comp", !doc.comps.empty())) { remember("Apply Layer Comp"); stepLayerComp(doc, -1); changed(); }
+    if (btn(">", "Apply the next comp", !doc.comps.empty())) { remember("Apply Layer Comp"); stepLayerComp(doc, 1); changed(); }
+    if (btn("Update", "Update the selected comp to the layers as they are now (right-click a comp to update one property)", compsSel >= 0 && compsSel < (int)doc.comps.size())) {
+        remember("Update Layer Comp"); updateLayerComp(doc, compsSel, 0);
+    }
+    if (btn("New", "A new comp from the layers as they are now")) {
+        snprintf(compsName, sizeof compsName, "%s", nextCompName(doc).c_str()); compsComment[0] = 0;
+        compsVis = compsPos = compsApp = true; compsOptions = -2;
+    }
+    if (btn("Delete", "Delete the selected comp", compsSel >= 0 && compsSel < (int)doc.comps.size())) {
+        remember("Delete Layer Comp");
+        if (doc.lastAppliedComp == doc.comps[compsSel].id) doc.lastAppliedComp = 0;
+        doc.comps.erase(doc.comps.begin() + compsSel); compsSel = -1;
+    }
+    // New Layer Comp / Layer Comp Options
+    if (compsOptions != -1) {
+        if (compsOptions >= 0 && compsOptions < (int)doc.comps.size()) {
+            const LayerComp& c = doc.comps[compsOptions];
+            snprintf(compsName, sizeof compsName, "%s", c.name.c_str()); snprintf(compsComment, sizeof compsComment, "%s", c.comment.c_str());
+            compsVis = c.applyVisibility; compsPos = c.applyPosition; compsApp = c.applyAppearance;
+        }
+        ImGui::OpenPopup("Layer Comp Options");
+        compsOptions = compsOptions == -2 ? -3 : compsOptions + 100000;   // opened: -3 new, >= 100000 editing that one
+    }
+    if (ImGui::BeginPopupModal("Layer Comp Options", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SetNextItemWidth(260); ImGui::InputText("Name", compsName, sizeof compsName);
+        ImGui::TextUnformatted("Apply To Layers:");
+        ImGui::Checkbox("Visibility", &compsVis); ImGui::Checkbox("Position", &compsPos); ImGui::Checkbox("Appearance (Layer Style)", &compsApp);
+        ImGui::InputTextMultiline("Comment", compsComment, sizeof compsComment, ImVec2(260, 60));
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            if (compsOptions == -3) { remember("New Layer Comp"); compsSel = newLayerComp(doc, compsName, compsVis, compsPos, compsApp); doc.comps[compsSel].comment = compsComment; }
+            else if (compsOptions >= 100000 && compsOptions - 100000 < (int)doc.comps.size()) {
+                remember("Layer Comp Options");
+                LayerComp& c = doc.comps[compsOptions - 100000];
+                c.name = compsName; c.comment = compsComment; c.applyVisibility = compsVis; c.applyPosition = compsPos; c.applyAppearance = compsApp;
+            }
+            compsOptions = -1; ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) { compsOptions = -1; ImGui::CloseCurrentPopup(); }
+        ImGui::EndPopup();
+    }
+    ImGui::End();
+}
 static void drawLayerStyle() {
     syncFxPatterns();
     if (lsAsk) {
@@ -8532,6 +8663,7 @@ static void menus() {
         if (item("Export PNG / JPG...", "Ctrl+Shift+S", !noDoc)) saveAs(false);
         if (item("Export Slices as Images...", nullptr, !noDoc)) exportSlices();
         if (item("Export Artboards to Files...", nullptr, !noDoc && !doc.artboards.empty())) exportArtboards();
+        if (item("Export Layer Comps to Files...", nullptr, !noDoc && !doc.comps.empty())) exportLayerComps();
         if (item("Export ICO...", nullptr, !noDoc)) saveAs(false, true);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "A Windows icon: the picture at 16, 24, 32, 48, 64, 128 and 256 px in one .ico (not square: fitted, transparent round it)");
         if (item("Save with Inoculant...", nullptr, !noDoc && inoculantHave())) inoculantSave();
@@ -8848,6 +8980,7 @@ static void menus() {
         if (item("Zoom Out", "Ctrl+-")) zoomAt(zoom / 1.25f, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
         ImGui::Separator();
         if (ImGui::MenuItem("Contextual Task Bar", nullptr, showContextualTaskBar)) showContextualTaskBar = !showContextualTaskBar;
+        if (ImGui::MenuItem("Layer Comps", nullptr, showLayerComps)) showLayerComps = !showLayerComps;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) { if (item("About Chimera")) openDlg(D_ABOUT); ImGui::EndMenu(); }
@@ -9133,6 +9266,7 @@ void frame() {
     drawStyle();
     drawWarpText();
     drawLayerStyle();
+    layerCompsPanel();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -9972,7 +10106,7 @@ void script(const std::string& what) {
         changed();
         return;
     }
-    if (what == "layer-style" || what == "layer-style-dialog" || what == "layer-style-blending") {
+    if (what == "layer-style" || what == "layer-style-dialog" || what == "layer-style-blending" || what == "layer-comps") {
         // after PhotoCraft's layer style dialog: four shapes over a mid grey, each with a different stack (drop shadow +
         // inner bevel, outer glow + stroke, gradient overlay + satin + inner shadow, emboss + pattern overlay), saved and
         // read back; -dialog opens Layer Style on the first with Bevel & Emboss picked
@@ -10017,6 +10151,15 @@ void script(const std::string& what) {
         const bool shadow = under[0] < 120;
         fprintf(stderr, "layer-style: %s; saved=%d same settings=%d same pixels=%d shadow=%d\n", saved && same && pixels && shadow ? "passed" : "failed", saved, same, pixels, shadow);
         if (what == "layer-style-dialog") { doc.active = 1; openLayerStyle(FX_BEVEL); }
+        if (what == "layer-comps") {   // two comps: everything shown, then the star hidden and the box moved; the panel open
+            newLayerComp(doc, "All shapes", true, true, true);
+            doc.layers[2].visible = false; doc.layers[1].x += 120; doc.layers[1].effectsOn = false; renderFill(doc, doc.layers[1]);
+            newLayerComp(doc, "Box moved, no star", true, true, true);
+            doc.comps[1].comment = "For the second slide";
+            applyCompById(doc, doc.comps[0].id);
+            showLayerComps = true;
+            fprintf(stderr, "layer-comps: %s; %d comps, star shown=%d\n", doc.layers[2].visible && doc.lastAppliedComp == doc.comps[0].id ? "passed" : "failed", (int)doc.comps.size(), (int)doc.layers[2].visible);
+        }
         if (what == "layer-style-blending") { doc.active = 1; doc.layers[1].blendIf[0][1][2] = 150; doc.layers[1].blendIf[0][1][3] = 220; changed(); openLayerStyle(-1); }
         changed();
         return;

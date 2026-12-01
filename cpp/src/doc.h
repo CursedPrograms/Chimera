@@ -93,6 +93,7 @@ struct Layer {
     Text text; bool hasText = false;             // a text layer (a fill layer only where its letters are)
     bool isText() const { return hasText; }
     uint8_t maskAt(int lx, int ly) const { return hasMask && maskOn ? mask[(size_t)ly * img.w + lx] : 255; }
+    uint32_t uid = 0;                            // a stable id (layer comps find layers by it); 0 = not given yet
     // its layer style (Photoshop's layer effects, layerfx.h) and the Blending Options that go with it
     std::vector<LayerEffect> effects;
     bool effectsOn = true;                       // the Layers panel's eye on "Effects"
@@ -108,6 +109,23 @@ struct Layer {
         for (const auto& ch : blendIf) for (const auto& r : ch) if (r[0] || r[1] || r[2] != 255 || r[3] != 255) return false;
         return true;
     }
+};
+
+// ---- layer comps (Window > Layer Comps), after PhotoCraft (crates/doc/src/comps.rs, engine/src/cmd/comps_cmds.rs):
+// per layer (and group) its visibility, position and appearance; three flags choose what applying a comp restores
+struct CompAppearance { int blend = 0; float opacity = 1, fillOpacity = 1; bool effectsOn = true; std::vector<LayerEffect> effects; };
+struct CompLayerState {
+    uint32_t key = 0;                            // a layer's uid, or a group's id when group is set
+    bool group = false;
+    int visible = -1;                            // -1 not recorded, 0 hidden, 1 shown
+    bool hasPosition = false; int x = 0, y = 0;  // the top-left of its content (an artboard: its board)
+    bool hasAppearance = false; CompAppearance appearance;
+};
+struct LayerComp {
+    uint32_t id = 0;                             // never 0 (Photoshop's Last Document State)
+    std::string name, comment;
+    bool applyVisibility = true, applyPosition = true, applyAppearance = true;
+    std::vector<CompLayerState> states;
 };
 
 struct Doc {
@@ -130,6 +148,9 @@ struct Doc {
     // of the document don't copy it
     std::shared_ptr<const std::vector<Layer>> historyState;
     GlobalLight light;                           // Layer Style's Use Global Light
+    std::vector<LayerComp> comps;                // Window > Layer Comps
+    uint32_t lastAppliedComp = 0;                // 0 none
+    bool hasLastDocumentState = false; LayerComp lastDocumentState;   // the layout before the first comp was applied
     bool dirty = false;
 
     Layer& cur() { return layers[active]; }
@@ -206,6 +227,19 @@ bool setArtboardRect(Doc& d, int board, Rect r, bool moveContents);
 Rect artboardBesideRect(const Doc& d, int board, int side); // same size, a gap away, past any board in the way
 int addArtboardBeside(Doc& d, int board, int side, bool duplicate);   // the new board's index, -1 refused
 int duplicateGroupTree(Doc& d, int groupId);                // a copy of the group and everything in it, on top
+// layer comps (after PhotoCraft comps.rs / comps_cmds.rs)
+void ensureLayerUids(Doc& d);                    // every layer a uid, copies (duplicates) a new one
+std::vector<CompLayerState> captureCompStates(const Doc& d);   // layers and groups, in tree order
+void applyLayerComp(Doc& d, const LayerComp& c, bool all);    // what its flags choose (all: everything)
+uint32_t nextCompId(const Doc& d);
+std::string nextCompName(const Doc& d);
+int newLayerComp(Doc& d, const std::string& name, bool vis, bool pos, bool app);   // its index
+bool applyCompById(Doc& d, uint32_t id);         // keeps the Last Document State, as Photoshop does
+bool stepLayerComp(Doc& d, int delta);           // the next (1) or previous (-1) comp
+bool restoreLastDocumentState(Doc& d);
+void updateLayerComp(Doc& d, int index, int what);   // what: 0 all, 1 visibility, 2 position, 3 appearance
+int compMissingLayers(const Doc& d, const LayerComp& c);   // recorded layers since deleted (the warning)
+void clearCompWarnings(Doc& d, int index);       // -1: every comp
 bool renderArtboard(const Doc& d, int groupId, Image& out);
 void mergeDown(Doc& d);
 void mergeVisible(Doc& d);

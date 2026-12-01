@@ -2516,6 +2516,88 @@ static bool lutColorLookupLayerRendersAndSaves() {
     return c2.load(curves.save()) && !c2.lut;
 }
 
+// ---- layer comps, after PhotoCraft (crates/doc/src/comps.rs tests and engine/src/cmd/comps_cmds/tests.rs)
+// a 64 x 64 white document with layer "A": a red square at (10, 12)-(20, 22)
+static Doc compsDoc() {
+    Doc d = newDoc(64, 64, true);
+    Layer a = emptyLayer(d, "A");
+    for (int y = 12; y < 22; ++y) for (int x = 10; x < 20; ++x) { uint8_t* p = a.img.at(x, y); p[0] = 255; p[1] = 0; p[2] = 0; p[3] = 255; }
+    d.layers.push_back(a);
+    return d;
+}
+static bool layerCompsCaptureIdsAndWarnings() {
+    // capture_records_every_layer
+    Doc d = compsDoc();
+    ensureLayerUids(d);
+    const std::vector<CompLayerState> s = captureCompStates(d);
+    if (s.size() != 2 || !s[1].hasPosition || s[1].x != 10 || s[1].y != 12 || s[1].visible != 1 || !s[1].hasAppearance) return false;
+    // missing_layers_and_ids: ids from 1, a deleted layer is a warning, Clear forgets it
+    if (newLayerComp(d, "", true, true, true) != 0 || d.comps[0].id != 1 || d.comps[0].name != "Layer Comp 1" || nextCompId(d) != 2 || nextCompName(d) != "Layer Comp 2") return false;
+    d.layers.pop_back();
+    if (compMissingLayers(d, d.comps[0]) != 1) return false;
+    clearCompWarnings(d, -1);
+    if (compMissingLayers(d, d.comps[0]) != 0 || d.comps[0].states.size() != 1) return false;
+    // a duplicated layer gets a uid of its own
+    Doc e = compsDoc();
+    ensureLayerUids(e);
+    e.layers.push_back(e.layers.back());
+    ensureLayerUids(e);
+    return e.layers[1].uid != e.layers[2].uid && e.layers[1].uid && e.layers[2].uid;
+}
+static bool layerCompsApplyByFlagsAndCycle() {
+    Doc d = compsDoc();
+    newLayerComp(d, "Shown", true, true, true);                    // A visible at (10, 12), Normal, 100 %
+    Layer& a = d.layers[1];
+    a.visible = false; a.x += 5; a.y += 3; a.opacity = 0.5f; a.blend = BM_Multiply; a.effects.push_back(defaultEffect(FX_DROP_SHADOW));
+    newLayerComp(d, "Hidden", true, true, true);
+    d.layers[1].y += 1;   // edited since the last comp: applying another keeps this layout as the Last Document State
+    // applying "Shown" restores everything; the layout before it becomes the Last Document State
+    if (!applyCompById(d, d.comps[0].id)) return false;
+    const Layer& l = d.layers[1];
+    if (!l.visible || l.x != 0 || l.y != 0 || l.opacity != 1 || l.blend != BM_Normal || !l.effects.empty() || !d.hasLastDocumentState) return false;
+    // cycling comps without editing keeps that first backup; Next wraps round
+    if (!stepLayerComp(d, 1) || d.lastAppliedComp != d.comps[1].id || d.layers[1].visible || d.layers[1].x != 5) return false;
+    if (!stepLayerComp(d, 1) || d.lastAppliedComp != d.comps[0].id) return false;
+    if (d.lastDocumentState.states[1].visible != 0) return false;   // still the edited layout from before the first apply
+    // a comp that applies only visibility leaves position and style alone
+    d.comps[1].applyPosition = d.comps[1].applyAppearance = false;
+    applyCompById(d, d.comps[1].id);
+    if (d.layers[1].visible || d.layers[1].x != 0 || d.layers[1].opacity != 1) return false;
+    // Restore Last Document State brings back the edited layout, every property
+    if (!restoreLastDocumentState(d) || d.lastAppliedComp != 0 || d.layers[1].x != 5 || d.layers[1].opacity != 0.5f || d.layers[1].blend != BM_Multiply) return false;
+    // update one property: only visibility refreshes, the recorded position stays
+    d.layers[1].visible = true; d.layers[1].x = 20;
+    updateLayerComp(d, 0, 1);
+    return d.comps[0].states[1].visible == 1 && d.comps[0].states[1].x == 10;
+}
+static bool layerCompsGroupsArtboardsAndProjects() {
+    // groups are recorded too: their visibility, and an artboard's place
+    Doc d = newDoc(200, 120, false);
+    const int board = newArtboard(d, {10, 10, 60, 60}, ARTBOARD_WHITE);
+    newLayerComp(d, "Left", true, true, true);
+    const int gid = d.artboards[board].groupId;
+    setArtboardRect(d, board, {110, 10, 160, 60}, true);
+    for (LayerGroup& g : d.groups) if (g.id == gid) g.visible = false;
+    newLayerComp(d, "Right hidden", true, true, true);
+    applyCompById(d, d.comps[0].id);
+    bool groupShown = false;
+    for (const LayerGroup& g : d.groups) if (g.id == gid) groupShown = g.visible;
+    if (d.artboards[board].rect.x0 != 10 || !groupShown) return false;
+    // saved and read back: comps, their states and the last applied one
+    std::string err;
+    const std::string path = (std::filesystem::temp_directory_path() / "chimera-comps.chimera").u8string();
+    Doc back;
+    if (!saveProject(d, path, err) || !openDoc(path, back, err)) return false;
+    std::filesystem::remove(std::filesystem::u8path(path));
+    if (back.comps.size() != 2 || back.comps[1].name != "Right hidden" || back.lastAppliedComp != d.lastAppliedComp) return false;
+    for (size_t i = 0; i < d.layers.size(); ++i) if (back.layers[i].uid != d.layers[i].uid) return false;
+    if (back.comps[1].states.size() != d.comps[1].states.size()) return false;
+    applyCompById(back, back.comps[1].id);
+    bool hidden = false;
+    for (const LayerGroup& g : back.groups) if (g.id == gid) hidden = !g.visible;
+    return hidden && back.artboards[board].rect.x0 == 110;
+}
+
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -2654,6 +2736,9 @@ int runSelfTests() {
         {"Color Lookup .3dl shapers, meshes and refusals match Photoshop", lutThreeDlShapersMatchPhotoshop},
         {"Color Lookup .cube / .look parsing, domains, sampling and built-in looks", lutCubeLookAndSampling},
         {"Color Lookup adjustment layer renders, saves and reads old projects", lutColorLookupLayerRendersAndSaves},
+        {"layer comps capture, ids, duplicated layers and warnings", layerCompsCaptureIdsAndWarnings},
+        {"layer comps apply by their flags, cycle, keep the Last Document State, update one property", layerCompsApplyByFlagsAndCycle},
+        {"layer comps record groups and artboards, and survive the project file", layerCompsGroupsArtboardsAndProjects},
     };
     int total = (int)(sizeof(tests) / sizeof(tests[0]));
     int failed = 0;

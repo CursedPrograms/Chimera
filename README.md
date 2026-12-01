@@ -194,6 +194,9 @@ Mimic is installed, or in a Mimic folder nearby; otherwise use **Filter > Mimic 
   contour presets, the global light, Fill opacity, Blend Interior Effects as Group, several strokes / shadows /
   overlays per layer, **Blend If** (This Layer / Underlying Layer by Gray, Red, Green or Blue, Alt splits a point), Copy / Paste / Clear Layer Style and Rasterize Layer Style. The fx badge on a layer switches its
   effects on and off. Ported from PhotoCraft's renderer, checked against Photoshop's own readings.
+- **Layer comps** (View > Layer Comps): remember the layers' visibility, position and layer style as named comps,
+  step through them with the arrows, update one property at a time, get back the Last Document State, and export
+  every comp as a PNG (File > Export > Layer Comps to Files). A warning marks comps whose layers were deleted.
 - **Artboards:** draw boards, drag one to move it with everything on it, drag its handles to resize it (Shift keeps
   the proportions), and click a "+" beside it for a new board of the same size (Alt: a copy with its contents). The
   canvas grows in any direction to hold every board. Size presets (iPhone, iPad, web, Instagram, Letter, A4), Make
