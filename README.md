@@ -145,7 +145,12 @@ Mimic is installed, or in a Mimic folder nearby; otherwise use **Filter > Mimic 
 - **Point text and paragraph text:** click to type, or drag a box; text wraps in the box, and resizing it from its
   eight handles rewraps it. Move, rotate and scale the text while editing (Ctrl-drag scales point text).
 - **Area type:** click inside a closed shape or path and the text wraps inside it, row by row, even round holes in compound
-  paths (Combine, Subtract, Intersect, Exclude); Type > Release from Path turns it back into a text box.
+  paths (Combine, Subtract, Intersect, Exclude); Type > Release from Path turns it back into a text box. The cursor
+  shows a dotted ring inside a shape and a wave on its outline, so you know which you'll get.
+- **Every language:** right-to-left text (Arabic, Hebrew) per paragraph with Auto/LTR/RTL, and Japanese, Chinese
+  and Korean typing through the input method, with fallback fonts for missing characters.
+- **Fonts and panels:** pick any style of a font family, OpenType features (ligatures, number styles) and the full
+  Character, Paragraph and Type Options panels with size and tracking presets.
 - **Text on a path:** click a Work Path to set text along it; drag the start and end markers or the text itself along
   the path, flip it to the other side, on open or closed paths.
 - **Rich text:** character and paragraph styles in runs, so one layer can mix fonts, sizes and colours; the fonts on
