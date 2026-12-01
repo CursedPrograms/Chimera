@@ -20,6 +20,7 @@
 #include "util.h"
 #include "inpaint.h"
 #include "crop.h"
+#include "lutfile.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -8234,6 +8235,45 @@ static void propertiesPanel() {
             if (ImGui::RadioButton("Absolute", !rel)) { remember("Selective Color"); a.flag = false; changed(); }
             break;
         }
+        case ADJ_COLOR_LOOKUP: {
+            // after PhotoCraft (Image > Adjustments > Color Lookup): a built-in look or a 3D LUT file (.cube, .3dl, .look)
+            auto useLut = [&](const LutFile& f, const std::string& name) {
+                remember("Color Lookup");
+                a.lutName = name.empty() ? f.title : name; a.lutSize = f.size;
+                a.lut = std::make_shared<const std::vector<float>>(f.data);
+                changed();
+            };
+            ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("3D LUT"); ImGui::SameLine(0, 5);
+            if (ImGui::BeginCombo("##lut", a.lut ? a.lutName.c_str() : "None")) {
+                if (ImGui::Selectable("None", !a.lut)) { remember("Color Lookup"); a.lut.reset(); a.lutSize = 0; a.lutName.clear(); changed(); }
+                ImGui::Separator();
+                for (int i = 0; i < builtinLutCount(); ++i) {
+                    LutFile f;
+                    if (ImGui::Selectable(builtinLutLabel(i), a.lut && a.lutName == builtinLutLabel(i)) && builtinLut(builtinLutId(i), f)) useLut(f, builtinLutLabel(i));
+                }
+                ImGui::Separator();
+                if (ImGui::Selectable("Load 3D LUT...")) {
+                    const std::string path = fileDialog(false, "3D LUTs|*.cube;*.3dl;*.look|All files|*.*|", nullptr, "");
+                    if (!path.empty()) {
+                        std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+                        const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                        LutFile f; std::string err;
+                        const std::string name = std::filesystem::u8path(path).filename().u8string();
+                        if (!parseLut(name, bytes, f, err)) say("Can't read that LUT: " + err);
+                        else if (!f.domainIsDefault()) say("That LUT expects inputs outside 0..1 (DOMAIN_MIN/MAX), which Color Lookup can't apply yet");
+                        else useLut(f, name);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            bool tet = a.flag, dith = a.flag2;
+            if (ImGui::Checkbox("Tetrahedral", &tet)) { remember("Color Lookup"); a.flag = tet; changed(); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Interpolate inside tetrahedra instead of trilinearly: smoother on some LUTs");
+            ImGui::SameLine(0, 12);
+            if (ImGui::Checkbox("Dither", &dith)) { remember("Color Lookup"); a.flag2 = dith; changed(); }
+            if (a.lut) ImGui::TextDisabled("%d x %d x %d table", a.lutSize, a.lutSize, a.lutSize);
+            break;
+        }
         default: break;
     }
     ImGui::PopItemWidth();
@@ -9978,6 +10018,17 @@ void script(const std::string& what) {
         fprintf(stderr, "layer-style: %s; saved=%d same settings=%d same pixels=%d shadow=%d\n", saved && same && pixels && shadow ? "passed" : "failed", saved, same, pixels, shadow);
         if (what == "layer-style-dialog") { doc.active = 1; openLayerStyle(FX_BEVEL); }
         if (what == "layer-style-blending") { doc.active = 1; doc.layers[1].blendIf[0][1][2] = 150; doc.layers[1].blendIf[0][1][3] = 220; changed(); openLayerStyle(-1); }
+        changed();
+        return;
+    }
+    if (what == "color-lookup") {
+        // after PhotoCraft (Image > Adjustments > Color Lookup): Teal & Orange on the picture as an adjustment layer
+        addAdjustmentLayer(doc, ADJ_COLOR_LOOKUP);
+        LutFile look;
+        const bool ok = builtinLut("tealOrange", look);
+        Adjustment& a = doc.cur().adj;
+        a.lutName = "Teal & Orange"; a.lutSize = look.size; a.lut = std::make_shared<const std::vector<float>>(look.data);
+        fprintf(stderr, "color-lookup: %s; %d^3 table on %s\n", ok ? "passed" : "failed", look.size, doc.cur().name.c_str());
         changed();
         return;
     }

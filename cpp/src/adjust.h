@@ -4,6 +4,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,7 +12,7 @@ enum AdjKind {
     ADJ_NONE,
     ADJ_BRIGHTNESS_CONTRAST, ADJ_LEVELS, ADJ_CURVES, ADJ_EXPOSURE, ADJ_VIBRANCE, ADJ_HUE_SATURATION,
     ADJ_COLOR_BALANCE, ADJ_BLACK_WHITE, ADJ_PHOTO_FILTER, ADJ_CHANNEL_MIXER, ADJ_INVERT, ADJ_POSTERIZE,
-    ADJ_THRESHOLD, ADJ_GRADIENT_MAP, ADJ_SELECTIVE_COLOR,
+    ADJ_THRESHOLD, ADJ_GRADIENT_MAP, ADJ_SELECTIVE_COLOR, ADJ_COLOR_LOOKUP,
     ADJ_COUNT
 };
 const char* adjName(int kind);
@@ -28,7 +29,7 @@ struct Adjustment {
     // Photo Filter: v[0] density 0..1, flag = preserve luminosity, color[]
     // Posterize: v[0] levels 2..255;  Threshold: v[0] level 0..1;  Gradient Map: flag = reverse, flag2 = dither
     // Color Balance: flag = preserve luminosity;  Channel Mixer: flag = monochrome;  Selective Color: flag = relative
-    // Black & White: flag = tint
+    // Black & White: flag = tint;  Color Lookup: flag = tetrahedral, flag2 = dither
     float v[4] = {0, 0, 0, 0};
     bool flag = false, flag2 = false;
     LevelsCh levels[4];                          // master, red, green, blue
@@ -41,6 +42,11 @@ struct Adjustment {
     float mixer[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};   // rows: out R, G, B = in R, G, B, constant
     std::vector<std::array<float, 4>> stops;     // Gradient Map: position, r, g, b (0..1)
     float selective[9][4] = {};                  // reds..magentas, whites, neutrals, blacks x cyan, magenta, yellow, black %
+    // Color Lookup (after PhotoCraft doc/src/adjust.rs ColorLookup): a lutSize^3 RGB table, red fastest, 0..1; shared, so
+    // undo's copies of the document don't copy it. None = identity.
+    std::string lutName;
+    int lutSize = 0;
+    std::shared_ptr<const std::vector<float>> lut;
 
     static Adjustment make(int kind);            // with Photoshop's starting values
     std::string save() const;                    // a byte blob for .chimera projects

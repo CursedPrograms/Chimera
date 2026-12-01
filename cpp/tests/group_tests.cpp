@@ -3,6 +3,7 @@
 #include "blend.h"
 #include "text.h"
 #include "stylewarp.h"
+#include "lutfile.h"
 #include <cmath>
 #include "imgui_internal.h"
 
@@ -2402,6 +2403,119 @@ static bool blendIfHidesByThisAndUnderlying() {
     return memcmp(back.layers.back().blendIf, e.layers.back().blendIf, 32) == 0 && back.layers.front().blendIfDefault();
 }
 
+// ---- Color Lookup, after PhotoCraft (crates/cms/src/lutfile.rs tests, compose adjust/color.rs lut3d_sample)
+// an identity .3dl of edge n (12-bit nodes, blue fastest) under a shaper row
+static std::string identity3dl(const std::vector<unsigned>& shaper, int n) {
+    std::string t;
+    for (size_t i = 0; i < shaper.size(); ++i) t += (i ? " " : "") + std::to_string(shaper[i]);
+    t += "\n";
+    auto node = [&](int i) { return std::to_string(i * 4095 / (n - 1)); };
+    for (int r = 0; r < n; ++r) for (int g = 0; g < n; ++g) for (int b = 0; b < n; ++b) t += node(r) + " " + node(g) + " " + node(b) + "\n";
+    return t;
+}
+static float lutGrey(const LutFile& l) { const float in[3] = {128.0f / 255, 128.0f / 255, 128.0f / 255}; float o[3]; lutSample(l, in, o); return std::round(o[0] * 255); }
+static bool lutThreeDlShapersMatchPhotoshop() {
+    LutFile l; std::string err;
+    // three_dl_shaper_applies_before_the_table (#8982): grey 128 through 0 114 455 1023 gives 71; a squared shaper 64
+    if (!parse3dl(identity3dl({0, 114, 455, 1023}, 4), l, err) || lutGrey(l) != 71) return false;
+    const LutFile bent = l;
+    std::vector<unsigned> squared;
+    for (int i = 0; i < 17; ++i) squared.push_back((unsigned)std::lround(1023.0 * std::pow(i / 16.0, 2)));
+    if (!parse3dl(identity3dl(squared, 17), l, err) || lutGrey(l) != 64) return false;
+    if (!parse3dl(identity3dl({0, 341, 682, 1023}, 4), l, err) || lutGrey(l) != 128) return false;
+    // the ends stay put, each channel bent on its own
+    const float ends[3] = {0, 1, 0}, mid[3] = {1.0f / 3, 0, 2.0f / 3};
+    float o[3];
+    lutSample(bent, ends, o);
+    if (o[0] != 0 || o[1] != 1 || o[2] != 0) return false;
+    lutSample(bent, mid, o);
+    if (std::fabs(o[0] - 114.0f / 1023) > 1e-4f || std::fabs(o[2] - 455.0f / 1023) > 1e-4f) return false;
+    // a shaper finer than the table keeps its curve; a two-point shaper is applied, not dropped
+    if (!parse3dl(identity3dl({0, 0, 512, 1023}, 2), l, err) || lutGrey(l) != 65) return false;
+    if (!parse3dl(identity3dl({0, 512}, 2), l, err)) return false;
+    const float top[3] = {1, 1, 1};
+    lutSample(l, top, o);
+    if (std::fabs(o[0] - 512.0f / 1023) > 1e-4f) return false;
+    // knots survive a table that doesn't line up with them (5^3 and 17^3)
+    for (int n : {5, 17}) {
+        if (!parse3dl(identity3dl({0, 0, 512, 1023}, n), l, err)) return false;
+        const float third[3] = {1.0f / 3, 0, 0};
+        lutSample(l, third, o);
+        if (std::fabs(o[0]) > 1e-6f) return false;
+    }
+    // refused: non-finite shapers, a junk token, two shaper rows, a shaper too fine to keep
+    std::string body = identity3dl({0, 1, 2, 3}, 4);
+    body = body.substr(body.find('\n') + 1);
+    for (const char* bad : {"0 NaN 682 1023", "0 341 inf 1023", "NaN 341 682 1023", "0oops 114 455 1023", "0 341 junk 682 1023"})
+        if (parse3dl(std::string(bad) + "\n" + body, l, err)) return false;
+    if (parse3dl("0 114 455 1023\n0 114 455 1023\n" + body, l, err) || !parse3dl("0 114 455 1023\n" + body, l, err)) return false;
+    std::vector<unsigned> fine;
+    for (unsigned i = 0; i < 257; ++i) fine.push_back(std::min(i * 1023 / 256 + (i % 2 ? 40u : 0u), 1023u));
+    if (parse3dl(identity3dl(fine, 2), l, err)) return false;
+    // the 3DMESH / Title preamble still reads
+    if (!parse3dl("3DMESH\nTitle lut 12\n" + identity3dl({0, 114, 455, 1023}, 4), l, err) || lutGrey(l) != 71) return false;
+    // a float shaper is held to a float ramp: 0 0.1 0.3 1.0 gives grey 51
+    return parse3dl("0 0.1 0.3 1.0\n" + body, l, err) && lutGrey(l) == 51;
+}
+static bool lutCubeLookAndSampling() {
+    LutFile l; std::string err;
+    // cube_title_with_hash_round_trips
+    const std::string rows = "0 0 0 # x\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    if (!parseCube("TITLE \"A #b\" # note\nLUT_3D_SIZE 2 # c\n# comment\n" + rows, l, err) || l.title != "A #b") return false;
+    LutFile named = lutIdentity(2); named.title = "Look #3";
+    if (!parseCube(writeCube(named), l, err) || l.title != "Look #3") return false;
+    // a non-default domain round-trips through writeCube; a 1D cube becomes 33^3; bad files are refused
+    LutFile dom = lutIdentity(2); for (int k = 0; k < 3; ++k) { dom.domainMin[k] = 0.1f; dom.domainMax[k] = 0.9f; }
+    if (!parseCube(writeCube(dom), l, err) || l.domainIsDefault() || std::fabs(l.domainMin[0] - 0.1f) > 1e-6f) return false;
+    if (!parseCube("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n", l, err) || l.size != 33) return false;
+    if (parseCube("LUT_3D_SIZE 2\n0 0 0\n", l, err) || parseCube("hello\n", l, err) || parseCube("LUT_3D_SIZE 500\n", l, err)) return false;
+    // .look: hex little-endian floats, RGB or RGBA, comments with tag-like text skipped
+    std::string hex;
+    const LutFile id2 = lutIdentity(2);
+    for (float f : id2.data) { uint8_t b[4]; memcpy(b, &f, 4); char h[9]; snprintf(h, sizeof h, "%02X%02X%02X%02X", b[0], b[1], b[2], b[3]); hex += h; }
+    if (!parseLook("<!-- <size>9</size> --><look><size>2</size><data>" + hex + "</data></look>", l, err) || l.size != 2 || l.data != id2.data) return false;
+    if (parseLook("<look><size>2</size><data>ABC</data></look>", l, err)) return false;
+    if (!parseLut("x.look", "<look><size>2</size><data>" + hex + "</data></look>", l, err) || !parseLut("x.cube", writeCube(id2), l, err)) return false;
+    // lut3d_sample: an identity table leaves colours alone, trilinear and tetrahedral alike; a short table too
+    const LutFile id5 = lutIdentity(5);
+    for (bool tet : {false, true})
+        for (const float c : {0.0f, 0.13f, 0.5f, 0.77f, 1.0f}) {
+            const float in[3] = {c, 1 - c, c * 0.5f};
+            float o[3];
+            lut3dSample(id5.data, 5, in, tet, o);
+            for (int k = 0; k < 3; ++k) if (std::fabs(o[k] - in[k]) > 1e-5f) return false;
+        }
+    const float in[3] = {0.2f, 0.4f, 0.6f};
+    float o[3];
+    lut3dSample(std::vector<float>(10, 0.5f), 5, in, false, o);
+    if (o[0] != 0.2f || o[2] != 0.6f) return false;
+    // the built-in looks are 33^3 and move colours
+    LutFile warm;
+    if (!builtinLut("warm", warm) || warm.size != 33 || builtinLutCount() != 8 || builtinLut("nope", warm)) return false;
+    lut3dSample(warm.data, 33, in, false, o);
+    return o[0] > in[0] && o[2] < in[2];
+}
+static bool lutColorLookupLayerRendersAndSaves() {
+    Doc d = newDoc(4, 4, false);
+    for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) { uint8_t* p = d.layers[0].img.at(x, y); p[0] = 200; p[1] = 100; p[2] = 50; p[3] = 255; }
+    addAdjustmentLayer(d, ADJ_COLOR_LOOKUP);
+    Image before, after;
+    composite(d, before, {0, 0, 4, 4}, false);
+    if (before.at(1, 1)[0] != 200 || before.at(1, 1)[2] != 50) return false;   // no table: identity
+    LutFile mono;
+    if (!builtinLut("monoContrast", mono)) return false;
+    Adjustment& a = d.layers.back().adj;
+    a.lutName = "Mono High Contrast"; a.lutSize = mono.size; a.lut = std::make_shared<const std::vector<float>>(mono.data);
+    composite(d, after, {0, 0, 4, 4}, false);
+    const uint8_t* q = after.at(1, 1);
+    if (!(q[0] == q[1] && q[1] == q[2])) return false;                              // the look made it grey
+    Adjustment back;
+    if (!back.load(a.save()) || back.kind != ADJ_COLOR_LOOKUP || back.lutName != a.lutName || !back.lut || *back.lut != *a.lut) return false;
+    // an adjustment saved before Color Lookup existed still loads
+    Adjustment curves = Adjustment::make(ADJ_CURVES), c2;
+    return c2.load(curves.save()) && !c2.lut;
+}
+
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -2537,6 +2651,9 @@ int runSelfTests() {
         {"layer style stack composites: shadow, Fill 0 % stroke, overlay, switch, round trip", LayerFxTests::compositesOverBackdrop},
         {"Blend If ranges, Gray and levels weigh as Photoshop", blendIfRangesWeighAsPhotoshop},
         {"Blend If hides by This Layer and Underlying Layer, hard points inclusive, saved", blendIfHidesByThisAndUnderlying},
+        {"Color Lookup .3dl shapers, meshes and refusals match Photoshop", lutThreeDlShapersMatchPhotoshop},
+        {"Color Lookup .cube / .look parsing, domains, sampling and built-in looks", lutCubeLookAndSampling},
+        {"Color Lookup adjustment layer renders, saves and reads old projects", lutColorLookupLayerRendersAndSaves},
     };
     int total = (int)(sizeof(tests) / sizeof(tests[0]));
     int failed = 0;

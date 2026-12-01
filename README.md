@@ -42,9 +42,10 @@ modes, selections with Select Subject, tonal adjustments and filters, in a dark 
   (feather), curve or level it like any picture; invert it, switch it off (Shift-click), view it on its own
   (Alt-click), turn it into a selection, apply it or delete it. While a mask is the target the colours turn black
   and white, and your own come back when you go back to the pixels.
-- **Adjustment layers:** Photoshop's 15 adjustments as layers that change everything below them and stay editable:
+- **Adjustment layers:** Photoshop's 16 adjustments as layers that change everything below them and stay editable:
   Brightness/Contrast, Levels, Curves, Exposure, Vibrance, Hue/Saturation, Color Balance, Black & White, Photo
-  Filter, Channel Mixer, Invert, Posterize, Threshold, Gradient Map and Selective Color. Their settings are in the
+  Filter, Channel Mixer, Invert, Posterize, Threshold, Gradient Map, Selective Color and **Color Lookup** (3D LUTs: .cube, .3dl or
+  .look files, or eight built-in looks such as Teal & Orange and Bleach Bypass). Their settings are in the
   Properties panel above the layers; each has its own mask, opacity and blend mode, they're saved in `.chimera`
   projects, and Merge Down bakes one into the layer below (Layer > New Adjustment Layer, or **Adj** under the
   layers).

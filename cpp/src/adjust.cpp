@@ -1,6 +1,7 @@
 // Chimera - adjustments (see adjust.h). Ported from PhotoCraft (MIT OR Apache-2.0): crates/compose/src/adjust.rs,
 // adjust/tone.rs, adjust/color.rs, adjust/channels.rs and crates/doc/src/adjust.rs; 8-bit RGB documents.
 #include "adjust.h"
+#include "lutfile.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +12,7 @@ static const int LUT = 4096;
 const char* adjName(int k) {
     static const char* n[] = {"None", "Brightness/Contrast", "Levels", "Curves", "Exposure", "Vibrance", "Hue/Saturation",
                               "Color Balance", "Black & White", "Photo Filter", "Channel Mixer", "Invert", "Posterize",
-                              "Threshold", "Gradient Map", "Selective Color"};
+                              "Threshold", "Gradient Map", "Selective Color", "Color Lookup"};
     return k >= 0 && k < ADJ_COUNT ? n[k] : "?";
 }
 
@@ -45,6 +46,12 @@ std::string Adjustment::save() const {
     put(color, sizeof color); put(mixer, sizeof mixer);
     const uint32_t ns = (uint32_t)stops.size(); put(&ns, 4); if (ns) put(stops.data(), ns * 16);
     put(selective, sizeof selective);
+    // Color Lookup: its name and table (older projects end before this)
+    if (kind == ADJ_COLOR_LOOKUP) {
+        const uint32_t nl = (uint32_t)lutName.size(); put(&nl, 4); put(lutName.data(), nl);
+        const uint32_t sz = lut ? (uint32_t)lutSize : 0; put(&sz, 4);
+        if (sz) put(lut->data(), lut->size() * 4);
+    }
     return o;
 }
 
@@ -59,7 +66,21 @@ bool Adjustment::load(const std::string& b) {
     if (!get(ranges, sizeof ranges) || !get(balance, sizeof balance) || !get(bw, sizeof bw) || !get(tint, sizeof tint)) return false;
     if (!get(color, sizeof color) || !get(mixer, sizeof mixer)) return false;
     uint32_t ns; if (!get(&ns, 4) || ns > 256) return false; stops.resize(ns); if (ns && !get(stops.data(), ns * 16)) return false;
-    return get(selective, sizeof selective);
+    if (!get(selective, sizeof selective)) return false;
+    lutName.clear(); lutSize = 0; lut.reset();
+    if (kind == ADJ_COLOR_LOOKUP && at < b.size()) {
+        uint32_t nl, sz;
+        if (!get(&nl, 4) || nl > 4096) return false;
+        lutName.assign(b.data() + at, std::min((size_t)nl, b.size() - at)); at += nl;
+        if (!get(&sz, 4) || sz == 1 || sz > (uint32_t)LUT_MAX_SIZE) return false;
+        if (sz) {
+            std::vector<float> t((size_t)sz * sz * sz * 3);
+            if (!get(t.data(), t.size() * 4)) return false;
+            for (float v : t) if (!std::isfinite(v)) return false;
+            lutSize = (int)sz; lut = std::make_shared<const std::vector<float>>(std::move(t));
+        }
+    }
+    return true;
 }
 
 // ---------- tone (tone.rs) ----------
@@ -515,6 +536,14 @@ void adjApply(const Adjustment& a, const AdjPrepared* p, float c[3], int x, int 
         }
         case ADJ_COLOR_BALANCE: for (int i = 0; i < 3; ++i) c[i] = p->balance[i].eval(c[i]); break;
         case ADJ_SELECTIVE_COLOR: selectiveColor(c, a.flag, a.selective); break;
+        case ADJ_COLOR_LOOKUP: {   // after PhotoCraft compose adjust.rs: the 3D table, an ordered dither of half a step
+            if (!a.lut) break;
+            float o[3];
+            lut3dSample(*a.lut, a.lutSize, c, a.flag, o);
+            if (a.flag2) { const float d = bayer4(x, y) / 255; for (int i = 0; i < 3; ++i) o[i] = std::clamp(o[i] + d, 0.0f, 1.0f); }
+            memcpy(c, o, sizeof o);
+            break;
+        }
         default: break;
     }
 }
