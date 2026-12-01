@@ -1799,4 +1799,520 @@ bool setShieldCustomColorHex(ShieldOptions& s, const std::string& hex) {
     return true;
 }
 
+// ---------- Crop size, units & presets (after PhotoCraft crop_size.rs & crop_presets.rs) ----------
+
+static std::string trimAscii(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+static std::string lowerAscii(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+
+static std::optional<double> parseNumDotOrComma(const std::string& raw) {
+    std::string s = trimAscii(raw);
+    if (s.empty()) return std::nullopt;
+    for (char& c : s) if (c == ',') c = '.';
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || !std::isfinite(v)) return std::nullopt;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return std::nullopt;
+    return v;
+}
+
+std::string fmtNumPrec(double v, int prec) {
+    if (!std::isfinite(v)) return "0";
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+    std::string out(buf);
+    if (out.find('.') != std::string::npos) {
+        while (!out.empty() && out.back() == '0') out.pop_back();
+        if (!out.empty() && out.back() == '.') out.pop_back();
+    }
+    if (out == "-0") out = "0";
+    return out;
+}
+
+std::string fmtNum2(double v) {
+    return fmtNumPrec(v, 2);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs unit_of)
+std::optional<LengthUnit> unitFromSuffix(const std::string& suffix) {
+    const std::string s = lowerAscii(trimAscii(suffix));
+    if (s == "px" || s == "pixel" || s == "pixels") return LengthUnit::Pixels;
+    if (s == "in" || s == "inch" || s == "inches" || s == "\"") return LengthUnit::Inches;
+    if (s == "cm" || s == "centimeter" || s == "centimeters" || s == "centimetre" || s == "centimetres") return LengthUnit::Centimeters;
+    if (s == "mm" || s == "millimeter" || s == "millimeters" || s == "millimetre" || s == "millimetres") return LengthUnit::Millimeters;
+    if (s == "pt" || s == "point" || s == "points") return LengthUnit::Points;
+    if (s == "pc" || s == "pica" || s == "picas") return LengthUnit::Picas;
+    return std::nullopt;
+}
+
+const char* unitSuffix(LengthUnit u) {
+    switch (u) {
+    case LengthUnit::Pixels: return "px";
+    case LengthUnit::Inches: return "in";
+    case LengthUnit::Centimeters: return "cm";
+    case LengthUnit::Millimeters: return "mm";
+    case LengthUnit::Points: return "pt";
+    case LengthUnit::Picas: return "pc";
+    }
+    return "px";
+}
+
+const char* unitName(LengthUnit u) {
+    switch (u) {
+    case LengthUnit::Pixels: return "Pixels";
+    case LengthUnit::Inches: return "Inches";
+    case LengthUnit::Centimeters: return "Centimeters";
+    case LengthUnit::Millimeters: return "Millimeters";
+    case LengthUnit::Points: return "Points";
+    case LengthUnit::Picas: return "Picas";
+    }
+    return "Pixels";
+}
+
+double unitToPx(double v, LengthUnit u, double dpi, double ptPerIn) {
+    switch (u) {
+    case LengthUnit::Pixels: return v;
+    case LengthUnit::Inches: return v * dpi;
+    case LengthUnit::Centimeters: return v * dpi / 2.54;
+    case LengthUnit::Millimeters: return v * dpi / 25.4;
+    case LengthUnit::Points: return v * dpi / ptPerIn;
+    case LengthUnit::Picas: return v * 12.0 * dpi / ptPerIn;
+    }
+    return v;
+}
+
+double unitFromPx(double px, LengthUnit u, double dpi, double ptPerIn) {
+    if (!std::isfinite(dpi) || dpi <= 0.0 || !std::isfinite(ptPerIn) || ptPerIn <= 0.0) return std::numeric_limits<double>::quiet_NaN();
+    switch (u) {
+    case LengthUnit::Pixels: return px;
+    case LengthUnit::Inches: return px / dpi;
+    case LengthUnit::Centimeters: return px * 2.54 / dpi;
+    case LengthUnit::Millimeters: return px * 25.4 / dpi;
+    case LengthUnit::Points: return px * ptPerIn / dpi;
+    case LengthUnit::Picas: return px * ptPerIn / (12.0 * dpi);
+    }
+    return px;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs parse_number)
+static std::optional<std::pair<double, LengthUnit>> parseLengthSigned(const std::string& raw, LengthUnit fallback) {
+    const std::string text = trimAscii(raw);
+    if (text.empty() || text.size() > 64) return std::nullopt;
+    size_t split = text.size();
+    for (size_t i = 0; i < text.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(text[i]);
+        // Do not split on 'e'/'E' in scientific notation when preceded by a digit and followed by digit/+/-
+        if ((ch == 'e' || ch == 'E') && i > 0 && text[i - 1] >= '0' && text[i - 1] <= '9' && i + 1 < text.size()) {
+            const char nx = text[i + 1];
+            if ((nx >= '0' && nx <= '9') || nx == '+' || nx == '-') continue;
+        }
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '"' || ch == '%') {
+            split = i;
+            break;
+        }
+    }
+    const std::string numStr = trimAscii(text.substr(0, split));
+    const std::string sufStr = trimAscii(text.substr(split));
+    const auto v = parseNumDotOrComma(numStr);
+    if (!v || !std::isfinite(*v)) return std::nullopt;
+    LengthUnit unit = fallback;
+    if (!sufStr.empty()) {
+        const auto u = unitFromSuffix(sufStr);
+        if (!u) return std::nullopt;
+        unit = *u;
+    }
+    return std::make_pair(*v, unit);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs parse_length)
+std::optional<std::pair<double, LengthUnit>> parseLength(const std::string& text, LengthUnit fallback) {
+    const auto p = parseLengthSigned(text, fallback);
+    if (!p || p->first <= 0.0 || p->first > MAX_FIELD) return std::nullopt;
+    return p;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs format_length)
+std::string formatLength(double v, LengthUnit u) {
+    const int dec = (u == LengthUnit::Inches) ? 3 : 2;
+    return fmtNumPrec(v, (std::max)(dec, 2)) + " " + unitSuffix(u);
+}
+
+static LengthUnit fieldUnitOf(const std::string& stored) {
+    const auto p = parseLength(stored, LengthUnit::Pixels);
+    return p ? p->second : LengthUnit::Pixels;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs normalize_length)
+std::string normalizeLength(const std::string& typed, const std::string& previous) {
+    if (trimAscii(typed).empty()) return "";
+    const auto p = parseLength(typed, fieldUnitOf(previous));
+    if (!p) return previous;
+    const std::string text = formatLength(p->first, p->second);
+    return parseLength(text, p->second).has_value() ? text : previous;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs normalize_resolution)
+std::string normalizeResolution(const std::string& typed, const std::string& previous) {
+    if (trimAscii(typed).empty()) return "";
+    const auto v = parseNumDotOrComma(typed);
+    if (v && std::isfinite(*v) && *v > 0.0 && *v <= MAX_FIELD) return fmtNum2(*v);
+    return previous;
+}
+
+static std::string alertNumber(double v) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.3f", v);
+    return buf;
+}
+
+static std::pair<double, double> resolutionLimits(bool perCm) {
+    return perCm ? std::make_pair(1.0 / 2.54, PCROP_MAX_PPI / 2.54) : std::make_pair(1.0, PCROP_MAX_PPI);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs fit_resolution)
+std::string fitResolution(double v, bool perCm) {
+    auto [lo, hi] = resolutionLimits(perCm);
+    lo = std::ceil(lo * 1000.0) / 1000.0;
+    hi = std::floor(hi * 1000.0) / 1000.0;
+    const double rounded = (std::max)(lo, (std::min)(hi, std::round(v * 1000.0) / 1000.0));
+    return fmtNumPrec(rounded, 3);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs clamp_length)
+std::pair<std::string, std::optional<std::string>> clampLength(const std::string& typed, const std::string& previous,
+                                                               double dpi, double ptPerIn) {
+    if (trimAscii(typed).empty()) return {"", std::nullopt};
+    const auto p = parseLengthSigned(typed, fieldUnitOf(previous));
+    if (!p) return {previous, std::string("Invalid numeric entry. Restored last valid value.")};
+    const double lo = unitFromPx(1.0, p->second, dpi, ptPerIn);
+    const double hi = unitFromPx(PCROP_MAX_PX, p->second, dpi, ptPerIn);
+    if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi) {
+        return {previous, std::string("Invalid numeric entry. Restored last valid value.")};
+    }
+    if (p->first >= lo && p->first <= hi) return {formatLength(p->first, p->second), std::nullopt};
+    const double clamped = (std::max)(lo, (std::min)(hi, p->first));
+    const std::string alert = "A value between " + alertNumber(lo) + " " + unitName(p->second) +
+                              " and " + alertNumber(hi) + " " + unitName(p->second) + " is required. Closest value inserted.";
+    return {formatLength(clamped, p->second), alert};
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs clamp_resolution)
+std::pair<std::string, std::optional<std::string>> clampResolution(const std::string& typed, const std::string& previous, bool perCm) {
+    if (trimAscii(typed).empty()) return {"", std::nullopt};
+    const auto v = parseNumDotOrComma(typed);
+    if (!v || !std::isfinite(*v)) return {previous, std::string("Invalid numeric entry. Restored last valid value.")};
+    const auto [lo, hi] = resolutionLimits(perCm);
+    if (*v >= lo && *v <= hi) return {fitResolution(*v, perCm), std::nullopt};
+    const std::string alert = "A number between " + alertNumber(lo) + " and " + alertNumber(hi) + " is required. Closest value inserted.";
+    return {fitResolution(*v, perCm), alert};
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs resolution_ppi)
+std::optional<double> resolutionPpi(const SizeOptions& o) {
+    const auto v = parseNumDotOrComma(o.resolution);
+    if (!v || !std::isfinite(*v) || *v <= 0.0) return std::nullopt;
+    return o.resolutionUnit == "px/cm" ? (*v * 2.54) : *v;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs target)
+std::optional<SizeTarget> sizeTarget(const SizeOptions& o, double docDpi, double ptPerIn) {
+    if (o.ratio != "whr") return std::nullopt;
+    const auto res = resolutionPpi(o);
+    const double dpi = res.value_or(docDpi);
+    auto toPx = [&](const std::string& text) -> std::optional<double> {
+        const auto p = parseLength(text, LengthUnit::Pixels);
+        if (!p) return std::nullopt;
+        const double px = unitToPx(p->first, p->second, dpi, ptPerIn);
+        if (!std::isfinite(px) || px <= 0.0) return std::nullopt;
+        return px;
+    };
+    const auto w = toPx(o.width), h = toPx(o.height);
+    if (!w || !h) return std::nullopt;
+    return SizeTarget{*w, *h, res};
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs ratio)
+std::optional<double> sizeRatio(const SizeOptions& o, double docDpi, double ptPerIn) {
+    const auto t = sizeTarget(o, docDpi, ptPerIn);
+    if (!t) return std::nullopt;
+    const double k = t->widthPx / t->heightPx;
+    if (!std::isfinite(k) || k <= 0.0) return std::nullopt;
+    return k;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs custom_ratio_fields / select_custom_ratio / set_custom_ratio_fields)
+std::pair<float, float> customRatioFields(const SizeOptions& o, double docW, double docH) {
+    const auto parsed = cropRatioParse(o.ratio, docW, docH);
+    if (parsed && std::isfinite(parsed->first) && std::isfinite(parsed->second) &&
+        parsed->first > 0.0 && parsed->second > 0.0 && parsed->first <= 99999.0 && parsed->second <= 99999.0) {
+        return {static_cast<float>(parsed->first), static_cast<float>(parsed->second)};
+    }
+    return {o.customRatioW, o.customRatioH};
+}
+
+void selectCustomRatio(SizeOptions& o) {
+    const auto parsed = cropRatioParse(o.ratio, 0.0, 0.0);
+    if (parsed && std::isfinite(parsed->first) && std::isfinite(parsed->second) &&
+        parsed->first > 0.0 && parsed->second > 0.0 && parsed->first <= 99999.0 && parsed->second <= 99999.0) {
+        o.customRatioW = static_cast<float>(parsed->first);
+        o.customRatioH = static_cast<float>(parsed->second);
+    } else {
+        o.customRatioW = 0.0f;
+        o.customRatioH = 0.0f;
+    }
+}
+
+void setCustomRatioFields(SizeOptions& o, float width, float height) {
+    o.customRatioW = width;
+    o.customRatioH = height;
+    if (std::isfinite(width) && std::isfinite(height) && width > 0.0f && height > 0.0f) {
+        o.ratio = fmtNumPrec(width, RATIO_DECIMALS) + ":" + fmtNumPrec(height, RATIO_DECIMALS);
+    } else {
+        o.ratio.clear();
+    }
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs front_image)
+void frontImageSize(SizeOptions& o, int docW, int docH, double docDpi) {
+    if (docW <= 0 || docH <= 0 || !std::isfinite(docDpi) || docDpi <= 0.0) return;
+    o.ratio = "whr";
+    o.width = formatLength(static_cast<double>(docW), LengthUnit::Pixels);
+    o.height = formatLength(static_cast<double>(docH), LengthUnit::Pixels);
+    const double res = (o.resolutionUnit == "px/cm") ? (docDpi / 2.54) : docDpi;
+    o.resolution = fmtNum2(res);
+}
+
+void clearSize(SizeOptions& o) {
+    o.width.clear();
+    o.height.clear();
+    o.resolution.clear();
+}
+
+void clearRatio(SizeOptions& o) {
+    if (o.ratio == "whr") {
+        clearSize(o);
+    } else {
+        o.ratio.clear();
+        o.customRatioW = 0.0f;
+        o.customRatioH = 0.0f;
+    }
+}
+
+bool swapSize(SizeOptions& o) {
+    if (o.ratio == "whr") {
+        std::swap(o.width, o.height);
+        return true;
+    }
+    if (const auto sw = swappedRatio(o.ratio, 0.0, 0.0)) {
+        o.ratio = *sw;
+        std::swap(o.customRatioW, o.customRatioH);
+        return true;
+    }
+    if (o.customRatioW > 0.0f || o.customRatioH > 0.0f) {
+        std::swap(o.customRatioW, o.customRatioH);
+        return true;
+    }
+    return false;
+}
+
+void convertResolutionUnit(SizeOptions& o, const std::string& newUnit) {
+    if (o.resolutionUnit == newUnit) return;
+    o.resolutionUnit = newUnit;
+    const auto v = parseNumDotOrComma(o.resolution);
+    if (v && std::isfinite(*v) && *v > 0.0) {
+        const double nv = (newUnit == "px/cm") ? (*v / 2.54) : (*v * 2.54);
+        o.resolution = fmtNum2(nv);
+    }
+}
+
+const std::vector<BuiltinSizePreset>& builtinSizePresets() {
+    static const std::vector<BuiltinSizePreset> presets = {
+        {"preset:4x5in", "4 x 5 in 300 ppi", "4 in", "5 in", "300"},
+        {"preset:8.5x11in", "8.5 x 11 in 300 ppi", "8.5 in", "11 in", "300"},
+        {"preset:1024x768px", "1024 x 768 px 92 ppi", "1024 px", "768 px", "92"},
+        {"preset:1280x800px", "1280 x 800 px 113 ppi", "1280 px", "800 px", "113"},
+        {"preset:1366x768px", "1366 x 768 px 135 ppi", "1366 px", "768 px", "135"},
+        {"preset:4x6in", "4 x 6 in 300 ppi", "4 in", "6 in", "300"},
+        {"preset:5x7in", "5 x 7 in 300 ppi", "5 in", "7 in", "300"},
+        {"preset:8x10in", "8 x 10 in 300 ppi", "8 in", "10 in", "300"},
+    };
+    return presets;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_presets.rs shows_selection)
+bool showsSelectionEntry(const State& st) {
+    return st.defaultFrame && st.frameFromSelection;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_presets.rs savable)
+std::optional<std::pair<SavedPreset, std::string>> savablePreset(const SizeOptions& o) {
+    if (o.ratio == "whr") {
+        const auto pw = parseLength(o.width, LengthUnit::Pixels);
+        const auto ph = parseLength(o.height, LengthUnit::Pixels);
+        if (!pw || !ph) return std::nullopt;
+        auto numOnly = [](double v, LengthUnit u) {
+            const std::string s = formatLength(v, u);
+            const size_t sp = s.find(' ');
+            return sp == std::string::npos ? s : s.substr(0, sp);
+        };
+        std::string name = (pw->second == ph->second)
+            ? (numOnly(pw->first, pw->second) + " x " + numOnly(ph->first, ph->second) + " " + unitSuffix(pw->second))
+            : (formatLength(pw->first, pw->second) + " x " + formatLength(ph->first, ph->second));
+        const auto r = parseNumDotOrComma(o.resolution);
+        if (r && std::isfinite(*r) && *r > 0.0) {
+            const char* u = (o.resolutionUnit == "px/cm") ? "px/cm" : "ppi";
+            name += " " + fmtNum2(*r) + " " + u;
+        }
+        SavedPreset p;
+        p.name = name;
+        p.ratio = "whr";
+        p.width = o.width;
+        p.height = o.height;
+        p.resolution = o.resolution;
+        p.resolutionUnit = (o.resolutionUnit == "px/cm") ? "px/cm" : "px/in";
+        return std::make_pair(p, name);
+    }
+    if (o.ratio == "original") return std::nullopt;
+    const auto parsed = cropRatioParse(o.ratio, 0.0, 0.0);
+    if (!parsed || !std::isfinite(parsed->first) || !std::isfinite(parsed->second) ||
+        parsed->first <= 0.0 || parsed->second <= 0.0) {
+        return std::nullopt;
+    }
+    const std::string name = fmtNumPrec(parsed->first, RATIO_DECIMALS) + " : " + fmtNumPrec(parsed->second, RATIO_DECIMALS);
+    SavedPreset p;
+    p.name = name;
+    p.ratio = o.ratio;
+    return std::make_pair(p, name);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_presets.rs matches / button_label)
+bool presetMatches(const SizeOptions& o, const SavedPreset& p) {
+    if (o.ratio != p.ratio) return false;
+    if (p.ratio == "whr") {
+        return o.width == p.width && o.height == p.height && o.resolution == p.resolution &&
+               o.resolutionUnit == p.resolutionUnit;
+    }
+    return true;
+}
+
+std::string presetButtonLabel(const SizeOptions& o, const std::vector<SavedPreset>& users, bool showSelection) {
+    if (showSelection && o.ratio.empty()) return "Selection";
+    for (auto it = users.rbegin(); it != users.rend(); ++it) {
+        if (presetMatches(o, *it)) return it->name;
+    }
+    if (o.ratio == "whr") {
+        for (const auto& b : builtinSizePresets()) {
+            if (o.width == b.width && o.height == b.height && o.resolution == b.resolution && o.resolutionUnit == "px/in") {
+                return b.label;
+            }
+        }
+        return "W x H x Resolution";
+    }
+    if (o.ratio == "original") return "Original Ratio";
+    if (o.ratio == "1:1") return "1 : 1 (Square)";
+    if (o.ratio == "4:5") return "4 : 5 (8 : 10)";
+    if (o.ratio == "5:7") return "5 : 7";
+    if (o.ratio == "2:3") return "2 : 3 (4 : 6)";
+    if (o.ratio == "16:9") return "16 : 9";
+    return "Ratio";
+}
+
+std::optional<std::string> validatePresetName(const std::string& raw) {
+    const std::string n = trimAscii(raw);
+    if (n.empty() || n.size() > MAX_PRESET_NAME) return std::nullopt;
+    return n;
+}
+
+// ---------- Crop straighten (after PhotoCraft crates/ui-egui/src/tools/crop_straighten.rs) ----------
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_straighten.rs mode)
+bool straightenMode(bool isCropTool, const State& st, const StraightenState& s) {
+    return isCropTool && st.drag.kind == DragKind::None && (s.armed || s.held || s.hasLine);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_straighten.rs frame_angle + analysis_cmds.rs straighten_angle)
+std::optional<double> straightenFrameAngle(const std::array<double, 2>& a, const std::array<double, 2>& b, double minLen) {
+    const double dx = b[0] - a[0], dy = b[1] - a[1];
+    const double len = std::hypot(dx, dy);
+    if (!std::isfinite(len) || len < (std::max)(minLen, (std::numeric_limits<double>::min)())) return std::nullopt;
+    const double ang = std::atan2(-dy, dx) * RAD2DEG;
+    const double rot = ang - 90.0 * std::round(ang / 90.0);
+    if (!std::isfinite(rot)) return std::nullopt;
+    const double out = normalizedAngle(-rot);
+    return out == 0.0 ? 0.0 : out;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_straighten.rs fitted)
+std::optional<std::array<double, 4>> straightenFitted(double w, double h, double cw, double ch, double deg) {
+    if (!std::isfinite(w) || !std::isfinite(h) || !std::isfinite(cw) || !std::isfinite(ch) || !std::isfinite(deg) ||
+        w <= 0.0 || h <= 0.0 || cw <= 0.0 || ch <= 0.0) {
+        return std::nullopt;
+    }
+    const double rad = deg * DEG2RAD;
+    const double s = std::fabs(std::sin(rad)), c = std::fabs(std::cos(rad));
+    const double k = (std::min)(cw / (w * c + h * s), ch / (w * s + h * c));
+    if (!std::isfinite(k) || k <= 0.0) return std::nullopt;
+    const double hw = w * k / 2.0, hh = h * k / 2.0;
+    const double cx = cw / 2.0, cy = ch / 2.0;
+    return std::array<double, 4>{cx - hw, cy - hh, cx + hw, cy + hh};
+}
+
+// after PhotoCraft (crates/ui-egui/src/canvas/paint.rs angle_readout)
+std::string angleReadout(double deg) {
+    double a = normalizedAngle(deg);
+    double r = std::round(a * 10.0) / 10.0;
+    if (r == 0.0) r = 0.0;
+    if (r == -180.0) r = 180.0;
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%.1f\xC2\xB0", r);
+    return buf;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_straighten.rs apply)
+bool straightenApply(State& st, ViewState& view, bool isCropTool, double docW, double docH,
+                     const std::array<double, 2>& a, const std::array<double, 2>& b,
+                     double zoom, bool fit, bool classicMode) {
+    const double minLen = (std::isfinite(zoom) && zoom > 0.0) ? (STRAIGHTEN_MIN_LINE_PX / zoom) : STRAIGHTEN_MIN_LINE_PX;
+    const auto degOpt = straightenFrameAngle(a, b, minLen);
+    if (!degOpt || docW <= 0.0 || docH <= 0.0) return false;
+    const double deg = *degOpt;
+    std::array<double, 4> nextRect{};
+    if (fit) {
+        const double fw = (st.hasRect && rectFinite(st.rect)) ? (st.rect[2] - st.rect[0]) : docW;
+        const double fh = (st.hasRect && rectFinite(st.rect)) ? (st.rect[3] - st.rect[1]) : docH;
+        const auto f = straightenFitted(fw, fh, docW, docH, deg);
+        if (!f) return false;
+        nextRect = *f;
+    } else {
+        nextRect = (st.hasRect && rectFinite(st.rect)) ? st.rect : std::array<double, 4>{0.0, 0.0, docW, docH};
+    }
+    if (st.hasRect && st.rect == nextRect && angleOf(st) == deg) return false;
+    const Step before = stepOf(st);
+    st.hasRect = true;
+    st.rect = nextRect;
+    st.angle = deg;
+    st.defaultFrame = false;
+    st.editing = true;
+    if (stepOf(st) != before) {
+        st.undo.push_back(before);
+        st.redo.clear();
+    }
+    syncFrameView(st, view, isCropTool, true, classicMode);
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_task_bar.rs eligible)
+bool taskBarEligible(bool isCropTool, bool taskBarEnabled, bool dialogOpen, bool hasDoc, const State& st) {
+    return isCropTool && taskBarEnabled && !dialogOpen && hasDoc && st.hasRect;
+}
+
 } // namespace Crop

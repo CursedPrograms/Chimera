@@ -881,6 +881,220 @@ static bool testCropShieldFillOpacityColorAndStartedRules() {
     return !Crop::setShieldCustomColorHex(hx, "nope");
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs tests)
+static bool testCropSizeParsingUnitsAndNormalization() {
+    auto checkParse = [](const char* s, double wantV, Crop::LengthUnit wantU) {
+        const auto p = Crop::parseLength(s, Crop::LengthUnit::Pixels);
+        return p && std::fabs(p->first - wantV) < 1e-6 && p->second == wantU;
+    };
+    if (!checkParse("4 in", 4.0, Crop::LengthUnit::Inches)) return false;
+    if (!checkParse("4in", 4.0, Crop::LengthUnit::Inches)) return false;
+    if (!checkParse("10 cm", 10.0, Crop::LengthUnit::Centimeters)) return false;
+    if (!checkParse("25 MM", 25.0, Crop::LengthUnit::Millimeters)) return false;
+    if (!checkParse("8,5 in", 8.5, Crop::LengthUnit::Inches)) return false;
+    if (!checkParse("3 pc", 3.0, Crop::LengthUnit::Picas)) return false;
+    if (!checkParse("72 pt", 72.0, Crop::LengthUnit::Points)) return false;
+    if (!checkParse("640", 640.0, Crop::LengthUnit::Pixels)) return false;
+    if (Crop::parseLength("").has_value() || Crop::parseLength("0 in").has_value() ||
+        Crop::parseLength("-5 px").has_value() || Crop::parseLength("50 %").has_value() ||
+        Crop::parseLength("5 foo").has_value()) {
+        return false;
+    }
+
+    // PostScript 72 pt/in vs Traditional 72.27 pt/in.
+    if (std::fabs(Crop::unitToPx(72.0, Crop::LengthUnit::Points, 300.0, 72.0) - 300.0) >= 1e-6) return false;
+    if (std::fabs(Crop::unitToPx(72.27, Crop::LengthUnit::Points, 300.0, 72.27) - 300.0) >= 1e-6) return false;
+    if (std::fabs(Crop::unitToPx(6.0, Crop::LengthUnit::Picas, 300.0, 72.0) - 300.0) >= 1e-6) return false;
+    if (std::fabs(Crop::unitToPx(2.54, Crop::LengthUnit::Centimeters, 300.0) - 300.0) >= 1e-6) return false;
+    if (std::fabs(Crop::unitToPx(25.4, Crop::LengthUnit::Millimeters, 300.0) - 300.0) >= 1e-6) return false;
+
+    // Normalization & 0.001 rounding guard (bare number inherits previous field's unit, or px when empty).
+    if (Crop::normalizeLength("  4in ", "2 in") != "4 in") return false;
+    if (Crop::normalizeLength("800", "4 in") != "800 in") return false;
+    if (Crop::normalizeLength("800", "") != "800 px") return false;
+    if (Crop::normalizeLength("", "4 in") != "") return false;
+    if (Crop::normalizeLength("nope", "4 in") != "4 in") return false;
+    if (Crop::normalizeLength("0.0001 px", "4 in") != "4 in") return false;
+    if (Crop::normalizeResolution("300.00", "72") != "300") return false;
+    if (Crop::normalizeResolution("bad", "72") != "72") return false;
+
+    // Perspective Crop clamping limits (1..300000 px, 1..29999.999 ppi).
+    const auto clHi = Crop::clampLength("500000 px", "100 px", 72.0);
+    if (clHi.first != "300000 px" || !clHi.second.has_value()) return false;
+    const auto clLo = Crop::clampLength("0.2 px", "100 px", 72.0);
+    if (clLo.first != "1 px" || !clLo.second.has_value()) return false;
+    const auto clOk = Crop::clampLength("1000 px", "100 px", 72.0);
+    if (clOk.first != "1000 px" || clOk.second.has_value()) return false;
+    const auto crHi = Crop::clampResolution("50000", "72", false);
+    if (crHi.first != "29999.999" || !crHi.second.has_value()) return false;
+    const auto crLo = Crop::clampResolution("0.5", "72", false);
+    if (crLo.first != "1" || !crLo.second.has_value()) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs target/front_image/clear/swap/custom_ratio_fields)
+static bool testCropSizeTargetFrontImageClearSwapAndCustomRatio() {
+    Crop::SizeOptions o;
+    o.ratio = "whr"; o.width = "4 in"; o.height = "5 in"; o.resolution = "300"; o.resolutionUnit = "px/in";
+    const auto tgt = Crop::sizeTarget(o, 72.0);
+    if (!tgt || std::fabs(tgt->widthPx - 1200.0) > 1e-6 || std::fabs(tgt->heightPx - 1500.0) > 1e-6 ||
+        !tgt->resolutionPpi || std::fabs(*tgt->resolutionPpi - 300.0) > 1e-6) {
+        return false;
+    }
+    const auto sr = Crop::sizeRatio(o, 72.0);
+    if (!sr || std::fabs(*sr - 0.8) > 1e-6) return false;
+
+    // px/cm conversion preserves physical PPI.
+    Crop::convertResolutionUnit(o, "px/cm");
+    if (o.resolutionUnit != "px/cm") return false;
+    const auto rp = Crop::resolutionPpi(o);
+    if (!rp || std::fabs(*rp - 300.0) > 0.2) return false;
+
+    // Front Image fills px dimensions and keeps current resolution unit.
+    Crop::SizeOptions fi;
+    fi.resolutionUnit = "px/cm";
+    Crop::frontImageSize(fi, 800, 600, 254.0);
+    if (fi.ratio != "whr" || fi.width != "800 px" || fi.height != "600 px" || fi.resolution != "100") return false;
+
+    // Swap swaps W & H in whr and ratio in ratio mode.
+    if (!Crop::swapSize(fi) || fi.width != "600 px" || fi.height != "800 px") return false;
+    Crop::clearSize(fi);
+    if (fi.ratio != "whr" || !fi.width.empty() || !fi.height.empty() || !fi.resolution.empty()) return false;
+
+    // Custom ratio 3-decimal precision (#10885) & partial entry preservation.
+    Crop::SizeOptions ro;
+    Crop::setCustomRatioFields(ro, 1.414f, 1.0f);
+    if (ro.ratio != "1.414:1") return false;
+    if (!Crop::swapSize(ro) || ro.ratio != "1:1.414") return false;
+    Crop::setCustomRatioFields(ro, 5.0f, 0.0f);
+    if (!ro.ratio.empty()) return false;
+    const auto partial = Crop::customRatioFields(ro, 200.0, 100.0);
+    if (partial.first != 5.0f || partial.second != 0.0f) return false;
+    Crop::clearRatio(ro);
+    if (!ro.ratio.empty() || ro.customRatioW != 0.0f || ro.customRatioH != 0.0f) return false;
+    return Crop::builtinSizePresets().size() == 8;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_presets.rs & crop_options_labels_tests.rs)
+static bool testCropPresetsSavableMatchesLabelsAndSelection() {
+    Crop::SizeOptions sameU;
+    sameU.ratio = "whr"; sameU.width = "4 in"; sameU.height = "5 in"; sameU.resolution = "300";
+    const auto s1 = Crop::savablePreset(sameU);
+    if (!s1 || s1->second != "4 x 5 in 300 ppi") return false;
+
+    Crop::SizeOptions mixedU;
+    mixedU.ratio = "whr"; mixedU.width = "4 in"; mixedU.height = "10 cm"; mixedU.resolution = "300"; mixedU.resolutionUnit = "px/cm";
+    const auto s2 = Crop::savablePreset(mixedU);
+    if (!s2 || s2->second != "4 in x 10 cm 300 px/cm") return false;
+
+    Crop::SizeOptions noRes;
+    noRes.ratio = "whr"; noRes.width = "1920 px"; noRes.height = "1080 px";
+    const auto s3 = Crop::savablePreset(noRes);
+    if (!s3 || s3->second != "1920 x 1080 px") return false;
+
+    Crop::SizeOptions ratioP; ratioP.ratio = "2:3";
+    const auto s4 = Crop::savablePreset(ratioP);
+    if (!s4 || s4->second != "2 : 3") return false;
+
+    Crop::SizeOptions emptyP;
+    if (Crop::savablePreset(emptyP).has_value()) return false;
+    Crop::SizeOptions origP; origP.ratio = "original";
+    if (Crop::savablePreset(origP).has_value()) return false;
+    Crop::SizeOptions oneSide; oneSide.ratio = "whr"; oneSide.width = "4 in";
+    if (Crop::savablePreset(oneSide).has_value()) return false;
+
+    std::vector<Crop::SavedPreset> users;
+    Crop::SavedPreset mine = s1->first; mine.name = "My Portrait";
+    users.push_back(mine);
+    if (!Crop::presetMatches(sameU, mine)) return false;
+    if (Crop::presetButtonLabel(sameU, users, false) != "My Portrait") return false;
+    if (Crop::presetButtonLabel(emptyP, users, true) != "Selection") return false;
+    if (Crop::presetButtonLabel(emptyP, users, false) != "Ratio") return false;
+    if (Crop::presetButtonLabel(ratioP, users, true) != "2 : 3 (4 : 6)") return false;
+
+    if (Crop::validatePresetName("   ").has_value()) return false;
+    if (Crop::validatePresetName("  Wide  ") != std::optional<std::string>("Wide")) return false;
+    if (Crop::validatePresetName(std::string(256, 'a')).has_value()) return false;
+
+    if (std::string(Crop::fillLabel(true)) != "Background (default)") return false;
+    if (std::string(Crop::fillLabel(false)) != "Transparent (default)") return false;
+    Crop::State st;
+    const std::array<int, 4> sel = {10, 20, 110, 80};
+    Crop::ensureDefaultFrame(st, true, 0, 1, 200, 100, true, sel, std::nullopt, false);
+    if (!Crop::showsSelectionEntry(st)) return false;
+    st.defaultFrame = false;
+    if (Crop::showsSelectionEntry(st)) return false;
+    Crop::State plain;
+    Crop::ensureDefaultFrame(plain, true, 0, 1, 200, 100, false, {0, 0, 0, 0}, std::nullopt, false);
+    if (Crop::showsSelectionEntry(plain)) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_straighten.rs frame_angle / fitted / angle_readout)
+static bool testCropStraightenAngleFittedAndReadout() {
+    const auto a1 = Crop::straightenFrameAngle({0.0, 0.0}, {100.0, 10.0}, 1.0);
+    if (!a1 || std::fabs(*a1 - std::atan2(10.0, 100.0) * 57.29577951308232) > 1e-6) return false;
+    const auto a1Rev = Crop::straightenFrameAngle({100.0, 10.0}, {0.0, 0.0}, 1.0);
+    if (!a1Rev || std::fabs(*a1Rev - *a1) > 1e-6) return false;
+    const auto wall = Crop::straightenFrameAngle({0.0, 0.0}, {5.0, 100.0}, 1.0);
+    if (!wall || std::fabs(*wall + std::atan2(5.0, 100.0) * 57.29577951308232) > 1e-6) return false;
+    if (Crop::straightenFrameAngle({0.0, 0.0}, {50.0, 0.0}, 1.0) != std::optional<double>(0.0)) return false;
+    if (Crop::straightenFrameAngle({0.0, 0.0}, {0.0, 50.0}, 1.0) != std::optional<double>(0.0)) return false;
+    if (Crop::straightenFrameAngle({0.0, 0.0}, {1.0, 0.0}, 3.0).has_value()) return false;
+    if (Crop::straightenFrameAngle({0.0, std::numeric_limits<double>::quiet_NaN()}, {10.0, 0.0}, 1.0).has_value()) return false;
+
+    const auto fit = Crop::straightenFitted(200.0, 100.0, 200.0, 100.0, 15.0);
+    if (!fit) return false;
+    const double fw = (*fit)[2] - (*fit)[0], fh = (*fit)[3] - (*fit)[1];
+    if (std::fabs(fw / fh - 2.0) > 1e-6) return false;
+    if (std::fabs((*fit)[0] + (*fit)[2] - 200.0) > 1e-6 || std::fabs((*fit)[1] + (*fit)[3] - 100.0) > 1e-6) return false;
+    const auto qs = Crop::corners(*fit, 15.0);
+    for (const auto& q : qs) {
+        if (q[0] < -1e-6 || q[0] > 200.0 + 1e-6 || q[1] < -1e-6 || q[1] > 100.0 + 1e-6) return false;
+    }
+
+    if (Crop::angleReadout(-0.03) != "0.0\xC2\xB0") return false;
+    if (Crop::angleReadout(-179.97) != "180.0\xC2\xB0") return false;
+    if (Crop::angleReadout(12.34) != "12.3\xC2\xB0") return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_straighten.rs apply / mode / undo)
+static bool testCropStraightenApplyModesAndUndo() {
+    Crop::State st;
+    st.hasRect = true; st.rect = {20.0, 10.0, 180.0, 90.0}; st.defaultFrame = true;
+    Crop::ViewState view{1.0, {100.0, 50.0}, 0.0, false};
+    Crop::StraightenState ss;
+    if (Crop::straightenMode(true, st, ss)) return false;
+    ss.toggle();
+    if (!Crop::straightenMode(true, st, ss)) return false;
+
+    if (!Crop::straightenApply(st, view, true, 200.0, 100.0, {0.0, 50.0}, {200.0, 70.0}, 1.0, true, false)) return false;
+    if (st.defaultFrame || !st.editing || st.undo.size() != 1) return false;
+    if (std::fabs(st.angle) < 1.0 || std::fabs(view.rotation + st.angle) > 1e-6) return false;
+    for (const auto& q : Crop::corners(st.rect, st.angle)) {
+        if (q[0] < -1e-6 || q[0] > 200.0 + 1e-6 || q[1] < -1e-6 || q[1] > 100.0 + 1e-6) return false;
+    }
+
+    const auto beforeRect = st.rect;
+    if (!Crop::straightenApply(st, view, true, 200.0, 100.0, {0.0, 50.0}, {200.0, 30.0}, 1.0, false, true)) return false;
+    if (st.rect != beforeRect || std::fabs(view.rotation) > 1e-6 || st.undo.size() != 2) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_task_bar.rs eligible)
+static bool testCropTaskBarEligibility() {
+    Crop::State st;
+    if (Crop::taskBarEligible(true, true, false, true, st)) return false;
+    st.hasRect = true; st.rect = {0, 0, 200, 100};
+    if (!Crop::taskBarEligible(true, true, false, true, st)) return false;
+    if (Crop::taskBarEligible(false, true, false, true, st)) return false;
+    if (Crop::taskBarEligible(true, false, false, true, st)) return false;
+    if (Crop::taskBarEligible(true, true, true, true, st)) return false;
+    if (Crop::taskBarEligible(true, true, false, false, st)) return false;
+    return true;
+}
+
 int runCropSelfTests(int& totalOut) {
     struct Test { const char* name; bool (*run)(); };
     const Test tests[] = {
@@ -908,6 +1122,12 @@ int runCropSelfTests(int& totalOut) {
         {"Crop Golden Triangle perpendiculars and Golden Spiral 4-corner orientations", testCropOverlayTriangleAndGoldenSpiral},
         {"Crop overlay cycling, show modes, untouched look and 48px turning grid", testCropOverlayCyclingShowAndTurnGrid},
         {"Crop shield defaults, Auto Adjust, Match Canvas/Custom, clamping and hex", testCropShieldFillOpacityColorAndStartedRules},
+        {"Crop size length parsing, pt/pc units, normalization and PCrop clamping", testCropSizeParsingUnitsAndNormalization},
+        {"Crop size target, Front Image, px/cm conversion, swap, clear and custom ratio", testCropSizeTargetFrontImageClearSwapAndCustomRatio},
+        {"Crop presets savable names, matching, button labels, Selection entry and Fill label", testCropPresetsSavableMatchesLabelsAndSelection},
+        {"Crop straighten angle (LTR/RTL/vertical), fitted box and readout formatting", testCropStraightenAngleFittedAndReadout},
+        {"Crop straighten apply fit vs Ctrl keep-size, view turn and box Undo", testCropStraightenApplyModesAndUndo},
+        {"Crop contextual task bar eligibility rules", testCropTaskBarEligibility},
     };
     int failed = 0;
     for (const Test& t : tests) {

@@ -376,4 +376,108 @@ std::optional<Rgba8> currentShield(const State& st, const ShieldOptions& s, bool
 bool hidesOutside(const State& st, const ShieldOptions& s, bool isCropTool);
 bool setShieldCustomColorHex(ShieldOptions& s, const std::string& hex);
 
+// ---------- Crop size, units & presets (after PhotoCraft crop_size.rs & crop_presets.rs) ----------
+
+constexpr double MAX_FIELD = 1e9;
+constexpr double PCROP_MAX_PX = 300000.0;
+constexpr double PCROP_MAX_PPI = 29999.999;
+constexpr int RATIO_DECIMALS = 3;
+constexpr size_t MAX_PRESET_NAME = 255;
+
+enum class LengthUnit { Pixels, Inches, Centimeters, Millimeters, Points, Picas };
+
+struct BuiltinSizePreset {
+    const char* key;
+    const char* label;
+    const char* width;
+    const char* height;
+    const char* resolution;
+};
+
+struct SizeOptions {
+    std::string ratio;                   // "", "whr", "original", "1:1", "16:9", ...
+    std::string width;                   // e.g. "4 in", "1024 px"
+    std::string height;                  // e.g. "5 in", "768 px"
+    std::string resolution;              // e.g. "300"
+    std::string resolutionUnit = "px/in"; // "px/in" or "px/cm"
+    float customRatioW = 0.0f;
+    float customRatioH = 0.0f;
+};
+
+struct SizeTarget {
+    double widthPx = 0.0;
+    double heightPx = 0.0;
+    std::optional<double> resolutionPpi;
+};
+
+struct SavedPreset {
+    std::string name;
+    std::string ratio;
+    std::string width;
+    std::string height;
+    std::string resolution;
+    std::string resolutionUnit = "px/in";
+    bool isWhr() const { return ratio == "whr"; }
+};
+
+std::optional<LengthUnit> unitFromSuffix(const std::string& suffix);
+const char* unitSuffix(LengthUnit u);
+const char* unitName(LengthUnit u);
+double unitToPx(double v, LengthUnit u, double dpi, double ptPerIn = 72.0);
+double unitFromPx(double px, LengthUnit u, double dpi, double ptPerIn = 72.0);
+std::optional<std::pair<double, LengthUnit>> parseLength(const std::string& text, LengthUnit fallback = LengthUnit::Pixels);
+std::string formatLength(double v, LengthUnit u);
+std::string fmtNum2(double v);
+std::string fmtNumPrec(double v, int prec);
+std::string normalizeLength(const std::string& typed, const std::string& previous);
+std::string normalizeResolution(const std::string& typed, const std::string& previous);
+std::string fitResolution(double v, bool perCm);
+std::pair<std::string, std::optional<std::string>> clampLength(const std::string& typed, const std::string& previous,
+                                                               double dpi, double ptPerIn = 72.0);
+std::pair<std::string, std::optional<std::string>> clampResolution(const std::string& typed, const std::string& previous, bool perCm);
+std::optional<double> resolutionPpi(const SizeOptions& o);
+std::optional<SizeTarget> sizeTarget(const SizeOptions& o, double docDpi, double ptPerIn = 72.0);
+std::optional<double> sizeRatio(const SizeOptions& o, double docDpi, double ptPerIn = 72.0);
+std::pair<float, float> customRatioFields(const SizeOptions& o, double docW, double docH);
+void selectCustomRatio(SizeOptions& o);
+void setCustomRatioFields(SizeOptions& o, float width, float height);
+void frontImageSize(SizeOptions& o, int docW, int docH, double docDpi);
+void clearSize(SizeOptions& o);
+void clearRatio(SizeOptions& o);
+bool swapSize(SizeOptions& o);
+void convertResolutionUnit(SizeOptions& o, const std::string& newUnit);
+const std::vector<BuiltinSizePreset>& builtinSizePresets();
+
+bool showsSelectionEntry(const State& st);
+std::optional<std::pair<SavedPreset, std::string>> savablePreset(const SizeOptions& o);
+bool presetMatches(const SizeOptions& o, const SavedPreset& p);
+std::string presetButtonLabel(const SizeOptions& o, const std::vector<SavedPreset>& users, bool showSelection);
+std::optional<std::string> validatePresetName(const std::string& raw);
+
+// ---------- Crop straighten (after PhotoCraft crates/ui-egui/src/tools/crop_straighten.rs) ----------
+
+constexpr double STRAIGHTEN_MIN_LINE_PX = 3.0;
+
+struct StraightenState {
+    bool armed = false;
+    bool held = false;
+    bool hasLine = false;
+    std::array<double, 2> start = {0.0, 0.0};
+    std::array<double, 2> end = {0.0, 0.0};
+    void toggle() { armed = !armed; hasLine = false; }
+    void reset() { armed = false; hasLine = false; }
+};
+
+bool straightenMode(bool isCropTool, const State& st, const StraightenState& s);
+std::optional<double> straightenFrameAngle(const std::array<double, 2>& a, const std::array<double, 2>& b, double minLen);
+std::optional<std::array<double, 4>> straightenFitted(double w, double h, double cw, double ch, double deg);
+std::string angleReadout(double deg);
+bool straightenApply(State& st, ViewState& view, bool isCropTool, double docW, double docH,
+                     const std::array<double, 2>& a, const std::array<double, 2>& b,
+                     double zoom, bool fit, bool classicMode);
+
+// ---------- Crop task bar (after PhotoCraft crates/ui-egui/src/tools/crop_task_bar.rs) ----------
+
+bool taskBarEligible(bool isCropTool, bool taskBarEnabled, bool dialogOpen, bool hasDoc, const State& st);
+
 } // namespace Crop

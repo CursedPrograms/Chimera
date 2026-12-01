@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <sstream>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -167,6 +168,8 @@ static float cropShieldOpacity = 75.0f;
 static int cropPreset = 0;
 static char cropWidth[40] = "", cropHeight[40] = "", cropResolution[40] = "";
 static bool cropResolutionCm = false;
+static float cropCustomRatioW = 0.0f, cropCustomRatioH = 0.0f;
+static bool showContextualTaskBar = true;
 // after PhotoCraft (crates/ui-egui/src/tools/crop_straighten.rs)
 static bool straightenArmed=false, straightenLine=false, straightenFit=false;
 static bool cropClassicMode=false, cropAutoCenter=true;
@@ -178,7 +181,7 @@ static float cropMoveRotation=0;
 static void syncCropView();
 static void toggleCropMode(){cropClassicMode=!cropClassicMode;syncCropView();}
 static ImVec2 straightenStart,straightenEnd;
-struct CropPreset { std::string name,width,height,resolution; bool cm=false; };
+struct CropPreset { std::string name,width,height,resolution; bool cm=false; std::string ratio="whr"; };
 static std::vector<CropPreset> cropUserPresets;
 static int cropPresetChoice=0;
 static int cropSavedChoice=0;
@@ -2034,6 +2037,8 @@ static void nudgeCrop(float screenX,float screenY,bool large){
 }
 // after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs swap_orientation): X swaps the frame
 // orientation about its centre, keeping its angle, and swaps W/H or ratio with it.
+static Crop::SizeOptions cropCurrentSizeOptions();
+static void cropApplySizeOptions(const Crop::SizeOptions& o);
 static void swapCropOrientation(){
     cropSyncLegacyToState();
     const std::array<double,4> cur={cropR[0],cropR[1],cropR[2],cropR[3]};
@@ -2043,7 +2048,13 @@ static void swapCropOrientation(){
         cropState.defaultFrame=false;
         cropState.editing=true;
     }
-    const std::string value=cropWidth;strcpy_s(cropWidth,cropHeight);strcpy_s(cropHeight,value.c_str());
+    Crop::SizeOptions o = cropCurrentSizeOptions();
+    if (Crop::swapSize(o)) {
+        cropApplySizeOptions(o);
+    } else {
+        const std::string value=cropWidth;strcpy_s(cropWidth,cropHeight);strcpy_s(cropHeight,value.c_str());
+        std::swap(cropCustomRatioW, cropCustomRatioH);
+    }
     syncCropView();
     if(!cropClassicMode&&cropAutoCenter)centerCropAtScreen(ImVec2(canvasPos.x+canvasSize.x*.5f,canvasPos.y+canvasSize.y*.5f));
 }
@@ -2441,20 +2452,75 @@ static void cropDragTo(ImVec2 p, bool snapAngle = false, bool centerResize = fal
         }
     }
 }
+// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs & crop_presets.rs)
+static std::string cropPresetKeyFromIndex(int idx) {
+    static const char* kKeys[] = {"", "whr", "original", "1:1", "4:5", "5:7", "2:3", "16:9"};
+    if (idx >= 0 && idx < 8) return kKeys[idx];
+    if (idx >= 8 && idx <= 15) return "whr";
+    return "";
+}
+static Crop::SizeOptions cropCurrentSizeOptions() {
+    Crop::SizeOptions o;
+    o.ratio = cropPresetKeyFromIndex(cropPreset);
+    if (cropPreset == 0 && cropCustomRatioW > 0.0f && cropCustomRatioH > 0.0f) {
+        o.ratio = Crop::fmtNumPrec(cropCustomRatioW, Crop::RATIO_DECIMALS) + ":" + Crop::fmtNumPrec(cropCustomRatioH, Crop::RATIO_DECIMALS);
+    }
+    o.width = cropWidth;
+    o.height = cropHeight;
+    o.resolution = cropResolution;
+    o.resolutionUnit = cropResolutionCm ? "px/cm" : "px/in";
+    o.customRatioW = cropCustomRatioW;
+    o.customRatioH = cropCustomRatioH;
+    return o;
+}
+static void cropApplySizeOptions(const Crop::SizeOptions& o) {
+    strcpy_s(cropWidth, o.width.c_str());
+    strcpy_s(cropHeight, o.height.c_str());
+    strcpy_s(cropResolution, o.resolution.c_str());
+    cropResolutionCm = (o.resolutionUnit == "px/cm");
+    cropCustomRatioW = o.customRatioW;
+    cropCustomRatioH = o.customRatioH;
+    if (o.ratio == "whr") cropPreset = 1;
+    else if (o.ratio == "original") cropPreset = 2;
+    else if (o.ratio == "1:1") cropPreset = 3;
+    else if (o.ratio == "4:5") cropPreset = 4;
+    else if (o.ratio == "5:7") cropPreset = 5;
+    else if (o.ratio == "2:3") cropPreset = 6;
+    else if (o.ratio == "16:9") cropPreset = 7;
+    else cropPreset = 0;
+}
+static std::vector<Crop::SavedPreset> cropSavedPresetsVec() {
+    std::vector<Crop::SavedPreset> out;
+    out.reserve(cropUserPresets.size());
+    for (const auto& p : cropUserPresets) {
+        Crop::SavedPreset sp;
+        sp.name = p.name;
+        sp.ratio = p.ratio.empty() ? "whr" : p.ratio;
+        sp.width = p.width;
+        sp.height = p.height;
+        sp.resolution = p.resolution;
+        sp.resolutionUnit = p.cm ? "px/cm" : "px/in";
+        out.push_back(std::move(sp));
+    }
+    return out;
+}
 static float cropLengthPx(const char* text, float dpi) {
-    char* end=nullptr; const float v=std::strtof(text,&end); if(end==text||!std::isfinite(v)||v<=0)return 0;
-    while(*end==' ')++end;
-    if(!_stricmp(end,"in")||!_stricmp(end,"inch")||!_stricmp(end,"inches"))return v*dpi;
-    if(!_stricmp(end,"cm"))return v*dpi/2.54f;
-    if(!_stricmp(end,"mm"))return v*dpi/25.4f;
-    return v;
+    const auto parsed = Crop::parseLength(text ? text : "", Crop::LengthUnit::Pixels);
+    if (!parsed) return 0.0f;
+    const double px = Crop::unitToPx(parsed->first, parsed->second, (double)dpi);
+    return (std::isfinite(px) && px > 0.0) ? (float)px : 0.0f;
 }
 static float cropAspect() {
-    if(cropPreset==2)return doc.h>0?(float)doc.w/doc.h:0;
-    if(cropPreset==1||(cropPreset>=8&&cropPreset<=15)){float ppi=doc.dpi;char* e=nullptr;const float r=std::strtof(cropResolution,&e);if(e!=cropResolution&&r>0)ppi=r*(cropResolutionCm?2.54f:1.0f);return cropLengthPx(cropWidth,ppi)/std::max(1.0f,cropLengthPx(cropHeight,ppi));}
-    static const float ratios[]={0,0,0,1,4.0f/5,5.0f/7,2.0f/3,16.0f/9};
-    if(cropPreset>=3&&cropPreset<8)return ratios[cropPreset];
-    return 0;
+    if (cropPreset == 2) return doc.h > 0 ? (float)doc.w / doc.h : 0.0f;
+    const Crop::SizeOptions o = cropCurrentSizeOptions();
+    if (o.ratio == "whr") {
+        const auto sr = Crop::sizeRatio(o, (double)doc.dpi);
+        return sr ? (float)*sr : 0.0f;
+    }
+    if (const auto r = Crop::cropRatioParse(o.ratio, (double)doc.w, (double)doc.h)) {
+        if (r->second > 0.0) return (float)(r->first / r->second);
+    }
+    return 0.0f;
 }
 // after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs apply_ratio / fit_frame)
 static void fitCropAspect() {
@@ -2473,35 +2539,79 @@ static void fitCropAspect() {
 // after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs front_image): use the active
 // document's pixel dimensions and express resolution in the unit the user already chose.
 static void cropFrontImage(){
-    const auto fields=cropFrontImageFields(doc.w,doc.h,doc.dpi,cropResolutionCm);
-    if(fields[0].empty())return;cropPreset=1;strcpy_s(cropWidth,fields[0].c_str());strcpy_s(cropHeight,fields[1].c_str());strcpy_s(cropResolution,fields[2].c_str());fitCropAspect();
+    Crop::SizeOptions o = cropCurrentSizeOptions();
+    Crop::frontImageSize(o, doc.w, doc.h, (double)doc.dpi);
+    if (o.width.empty()) return;
+    cropApplySizeOptions(o);
+    fitCropAspect();
 }
 static void cropSizeTarget(int& w,int& h,float& ppi) {
-    w=h=0; ppi=doc.dpi;
-    char* end=nullptr; const float rv=std::strtof(cropResolution,&end);
-    if(end!=cropResolution&&std::isfinite(rv)&&rv>0)ppi=rv*(cropResolutionCm?2.54f:1.0f);
-    if(cropPreset!=1 && (cropPreset<8||cropPreset>15))return;
-    const float tw=cropLengthPx(cropWidth,ppi),th=cropLengthPx(cropHeight,ppi);
-    if(tw>=1&&th>=1&&tw<=300000&&th<=300000){w=(int)std::lround(tw);h=(int)std::lround(th);}
+    w = h = 0; ppi = doc.dpi;
+    const Crop::SizeOptions o = cropCurrentSizeOptions();
+    if (const auto rp = Crop::resolutionPpi(o)) ppi = (float)*rp;
+    if (const auto st = Crop::sizeTarget(o, (double)doc.dpi)) {
+        if (st->widthPx >= 1.0 && st->heightPx >= 1.0 && st->widthPx <= Crop::PCROP_MAX_PX && st->heightPx <= Crop::PCROP_MAX_PX) {
+            w = (int)std::lround(st->widthPx);
+            h = (int)std::lround(st->heightPx);
+        }
+        if (st->resolutionPpi) ppi = (float)*st->resolutionPpi;
+    }
 }
 static std::filesystem::path cropPresetFile(){return std::filesystem::path(prefs)/"crop-presets.txt";}
-static void cropLoadUserPresets(){cropUserPresets.clear();std::ifstream f(cropPresetFile());CropPreset p;while(f>>std::quoted(p.name)>>std::quoted(p.width)>>std::quoted(p.height)>>std::quoted(p.resolution)>>p.cm){if(!p.name.empty())cropUserPresets.push_back(p);p=CropPreset{};}}
-static void cropSaveUserPresets(){std::ofstream f(cropPresetFile(),std::ios::trunc);for(const auto&p:cropUserPresets)f<<std::quoted(p.name)<<' '<<std::quoted(p.width)<<' '<<std::quoted(p.height)<<' '<<std::quoted(p.resolution)<<' '<<p.cm<<'\n';}
-static void cropSelectUserPreset(int i){if(i<0||i>=(int)cropUserPresets.size())return;const CropPreset&p=cropUserPresets[i];strcpy_s(cropWidth,p.width.c_str());strcpy_s(cropHeight,p.height.c_str());strcpy_s(cropResolution,p.resolution.c_str());cropResolutionCm=p.cm;cropPreset=1;cropSavedChoice=i;fitCropAspect();}
-static bool straightenCrop(ImVec2 a,ImVec2 b,bool fit) {
-    const float dx=b.x-a.x,dy=b.y-a.y,len=std::hypot(dx,dy);
-    if(!std::isfinite(len)||len*zoom<3.0f)return false;
-    float degrees=std::atan2(dy,dx)*57.295779513f;
-    if(degrees>45)degrees-=90;else if(degrees< -45)degrees+=90;
-    cropAngle=degrees*0.01745329252f;syncCropView();
-    if(fit){
-        const float w=std::fabs(cropR[2]-cropR[0]),h=std::fabs(cropR[3]-cropR[1]);
-        const float cs=std::fabs(std::cos(cropAngle)),sn=std::fabs(std::sin(cropAngle));
-        const float scale=std::min((float)doc.w/std::max(1.0f,w*cs+h*sn),(float)doc.h/std::max(1.0f,w*sn+h*cs));
-        const float nw=w*scale,nh=h*scale,cx=doc.w*.5f,cy=doc.h*.5f;
-        cropR[0]=cx-nw*.5f;cropR[1]=cy-nh*.5f;cropR[2]=cx+nw*.5f;cropR[3]=cy+nh*.5f;
+static void cropLoadUserPresets(){
+    cropUserPresets.clear();
+    std::ifstream f(cropPresetFile());
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty()) continue;
+        std::istringstream ss(line);
+        CropPreset p;
+        if (ss >> std::quoted(p.name) >> std::quoted(p.width) >> std::quoted(p.height) >> std::quoted(p.resolution) >> p.cm) {
+            std::string ratioTok;
+            if (ss >> std::quoted(ratioTok)) p.ratio = ratioTok;
+            else p.ratio = "whr";
+            if (!p.name.empty()) cropUserPresets.push_back(std::move(p));
+        }
     }
-    cropDragPart=-1;return true;
+}
+static void cropSaveUserPresets(){
+    std::ofstream f(cropPresetFile(), std::ios::trunc);
+    for (const auto& p : cropUserPresets) {
+        f << std::quoted(p.name) << ' ' << std::quoted(p.width) << ' ' << std::quoted(p.height) << ' '
+          << std::quoted(p.resolution) << ' ' << p.cm << ' ' << std::quoted(p.ratio.empty() ? "whr" : p.ratio) << '\n';
+    }
+}
+static void cropSelectUserPreset(int i){
+    if (i < 0 || i >= (int)cropUserPresets.size()) return;
+    const CropPreset& p = cropUserPresets[i];
+    Crop::SizeOptions o = cropCurrentSizeOptions();
+    o.ratio = p.ratio.empty() ? "whr" : p.ratio;
+    o.width = p.width;
+    o.height = p.height;
+    o.resolution = p.resolution;
+    o.resolutionUnit = p.cm ? "px/cm" : "px/in";
+    if (o.ratio != "whr") {
+        const auto cr = Crop::customRatioFields(o, (double)doc.w, (double)doc.h);
+        o.customRatioW = cr.first; o.customRatioH = cr.second;
+    }
+    cropApplySizeOptions(o);
+    cropSavedChoice = i;
+    fitCropAspect();
+}
+// after PhotoCraft (crates/ui-egui/src/tools/crop_straighten.rs apply / frame_angle / fitted)
+static bool straightenCrop(ImVec2 a, ImVec2 b, bool fit) {
+    cropSyncLegacyToState();
+    const CropSnapshot before = cropSnapshot();
+    Crop::ViewState v = cropGetViewState();
+    const bool ok = Crop::straightenApply(cropState, v, true, (double)doc.w, (double)doc.h,
+                                          {(double)a.x, (double)a.y}, {(double)b.x, (double)b.y},
+                                          (double)zoom, fit, cropClassicMode);
+    if (!ok) return false;
+    cropSyncStateToLegacy();
+    cropApplyViewState(v);
+    cropHistoryRecord(cropUndo, cropRedo, before, cropSnapshot());
+    cropDragPart = -1;
+    return true;
 }
 // Check that the four corners make a nondegenerate convex quadrilateral.
 static bool pcropValid(const float q[8]) {
@@ -5732,8 +5842,8 @@ static void drawCanvas() {
         for(const ImVec2 h:handles) { dl->AddRectFilled(ImVec2(h.x-3,h.y-3),ImVec2(h.x+3,h.y+3),IM_COL32(255,255,255,240)); dl->AddRect(ImVec2(h.x-3,h.y-3),ImVec2(h.x+3,h.y+3),IM_COL32(30,30,30,255)); }
         // after PhotoCraft (crates/ui-egui/src/canvas/paint.rs draw_tool_state): Angle / W x H readouts beside pointer.
         if (const auto ang = Crop::turning(cropState)) {
-            char line[48]; snprintf(line, sizeof(line), "Angle: %.1f\xC2\xB0", *ang);
-            Crop::drawReadout(ImGui::GetForegroundDrawList(), io.MousePos, line);
+            const std::string line = "Angle: " + Crop::angleReadout(*ang);
+            Crop::drawReadout(ImGui::GetForegroundDrawList(), io.MousePos, line.c_str());
         } else if (const auto wh = Crop::sizing(cropState)) {
             char l1[48], l2[48];
             snprintf(l1, sizeof(l1), "W: %.0f px", (*wh)[0]);
@@ -5744,7 +5854,16 @@ static void drawCanvas() {
             Crop::drawTurnCursor(ImGui::GetForegroundDrawList(), cropTurnCursorPos, cropTurnCursorToward);
         }
     }
-    if(tool==T_CROP&&straightenLine){const ImVec2 a=toScreen(straightenStart.x,straightenStart.y),b=toScreen(straightenEnd.x,straightenEnd.y);dl->AddLine(a,b,IM_COL32(0,0,0,220),3);dl->AddLine(a,b,IM_COL32(255,255,255,245),1.2f);const float deg=std::atan2(straightenEnd.y-straightenStart.y,straightenEnd.x-straightenStart.x)*57.2957795f;char label[32];snprintf(label,sizeof(label),"%.1f°",deg);dl->AddText(ImVec2(b.x+10,b.y-18),IM_COL32(255,255,255,255),label);}
+    if (tool == T_CROP && straightenLine) {
+        const ImVec2 a = toScreen(straightenStart.x, straightenStart.y), b = toScreen(straightenEnd.x, straightenEnd.y);
+        dl->AddLine(a, b, IM_COL32(0, 0, 0, 220), 3.0f);
+        dl->AddLine(a, b, IM_COL32(255, 255, 255, 245), 1.2f);
+        const double minLen = (zoom > 0.0f) ? (Crop::STRAIGHTEN_MIN_LINE_PX / (double)zoom) : Crop::STRAIGHTEN_MIN_LINE_PX;
+        if (const auto deg = Crop::straightenFrameAngle({straightenStart.x, straightenStart.y}, {straightenEnd.x, straightenEnd.y}, minLen)) {
+            const std::string lbl = Crop::angleReadout(*deg);
+            Crop::drawReadout(ImGui::GetForegroundDrawList(), b, lbl.c_str());
+        }
+    }
     if (tool == T_PCROP && pcropPending) {
         ImVec2 q[4];
         for (int i = 0; i < 4; ++i) q[i] = toScreen(pcropQ[i * 2], pcropQ[i * 2 + 1]);
@@ -6890,6 +7009,90 @@ static bool directionButton(const char* id, TextDirection d, bool selected, cons
     return clicked;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/crop_presets.rs dropdown): shared by the options bar
+// and the contextual task bar so both stay in sync.
+static void cropPresetDropdown(const char* comboId, float width = 148.0f) {
+    cropSyncLegacyToState();
+    const Crop::SizeOptions opts = cropCurrentSizeOptions();
+    const auto saved = cropSavedPresetsVec();
+    const bool showSel = Crop::showsSelectionEntry(cropState);
+    const std::string btnLabel = Crop::presetButtonLabel(opts, saved, showSel);
+    ImGui::SetNextItemWidth(width);
+    if (ImGui::BeginCombo(comboId, btnLabel.c_str())) {
+        if (showSel) {
+            const bool isSel = (cropPreset == 0 && cropCustomRatioW <= 0.0f && cropCustomRatioH <= 0.0f);
+            if (ImGui::Selectable("Selection", isSel)) {
+                cropState.defaultFrame = false;
+                cropState.editing = true;
+            }
+            ImGui::Separator();
+        }
+        if (ImGui::Selectable("Ratio", cropPreset == 0 && cropCustomRatioW <= 0.0f && cropCustomRatioH <= 0.0f && !showSel)) {
+            Crop::SizeOptions o = opts;
+            Crop::clearRatio(o);
+            cropApplySizeOptions(o);
+        }
+        if (ImGui::Selectable("W x H x Resolution", cropPreset == 1)) {
+            cropPreset = 1;
+            fitCropAspect();
+        }
+        ImGui::Separator();
+        static const struct { int idx; const char* label; } kRatios[] = {
+            {2, "Original Ratio"}, {3, "1 : 1 (Square)"}, {4, "4 : 5 (8 : 10)"},
+            {5, "5 : 7"}, {6, "2 : 3 (4 : 6)"}, {7, "16 : 9"},
+        };
+        for (const auto& r : kRatios) {
+            if (ImGui::Selectable(r.label, cropPreset == r.idx)) {
+                cropPreset = r.idx;
+                cropWidth[0] = cropHeight[0] = cropResolution[0] = 0;
+                cropCustomRatioW = cropCustomRatioH = 0.0f;
+                fitCropAspect();
+            }
+        }
+        ImGui::Separator();
+        const auto& builtins = Crop::builtinSizePresets();
+        for (size_t i = 0; i < builtins.size(); ++i) {
+            const auto& b = builtins[i];
+            const bool active = opts.ratio == "whr" && opts.width == b.width && opts.height == b.height &&
+                                opts.resolution == b.resolution && opts.resolutionUnit == "px/in";
+            if (ImGui::Selectable(b.label, active)) {
+                cropPreset = 8 + (int)i;
+                strcpy_s(cropWidth, b.width);
+                strcpy_s(cropHeight, b.height);
+                strcpy_s(cropResolution, b.resolution);
+                cropResolutionCm = false;
+                cropCustomRatioW = cropCustomRatioH = 0.0f;
+                fitCropAspect();
+            }
+        }
+        ImGui::Separator();
+        if (ImGui::Selectable("Front Image", false)) cropFrontImage();
+        if (!cropUserPresets.empty()) {
+            ImGui::Separator();
+            for (int i = 0; i < (int)cropUserPresets.size(); ++i) {
+                const bool active = Crop::presetMatches(opts, saved[(size_t)i]);
+                if (ImGui::Selectable(cropUserPresets[(size_t)i].name.c_str(), active)) {
+                    cropSelectUserPreset(i);
+                }
+            }
+        }
+        ImGui::Separator();
+        const auto savable = Crop::savablePreset(opts);
+        ImGui::BeginDisabled(!savable.has_value());
+        if (ImGui::Selectable("New Crop Preset...", false) && savable) {
+            snprintf(cropNewName, sizeof(cropNewName), "%s", savable->second.c_str());
+            cropNewDialog = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(cropUserPresets.empty());
+        if (ImGui::Selectable("Delete Crop Preset...", false)) {
+            cropDeleteDialog = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::EndCombo();
+    }
+}
+
 static void optionsBar() {
     ImGui::AlignTextToFramePadding();
     {   // the tool: its icon and name
@@ -7001,51 +7204,233 @@ static void optionsBar() {
         ImGui::TextDisabled("Drag across the picture: foreground to background colour, in the selection");
         break;
     }
-    case T_CROP:
-        { static const char* presets[]={"Ratio","W x H x Resolution","Original Ratio","1 : 1 (Square)","4 : 5 (8 : 10)","5 : 7","2 : 3 (4 : 6)","16 : 9","4 x 5 in 300 ppi","8.5 x 11 in 300 ppi","1024 x 768 px 92 ppi","1280 x 800 px 113 ppi","1366 x 768 px 135 ppi","4 x 6 in 300 ppi","5 x 7 in 300 ppi","8 x 10 in 300 ppi","Front Image"};
-        ImGui::SetNextItemWidth(150); if(ImGui::Combo("##cropPreset",&cropPreset,presets,17)) {
-            static const char* ws[]={"4 in","8.5 in","1024 px","1280 px","1366 px","4 in","5 in","8 in"};
-            static const char* hs[]={"5 in","11 in","768 px","800 px","768 px","6 in","7 in","10 in"};
-            static const char* rs[]={"300","300","92","113","135","300","300","300"};
-            if(cropPreset>=8&&cropPreset<=15){strcpy_s(cropWidth,ws[cropPreset-8]);strcpy_s(cropHeight,hs[cropPreset-8]);strcpy_s(cropResolution,rs[cropPreset-8]);cropResolutionCm=false;}
-            if(cropPreset==16)cropFrontImage();
-            if(cropPreset==1||cropPreset>=8)fitCropAspect();
-            else {cropWidth[0]=cropHeight[0]=cropResolution[0]=0;fitCropAspect();}
+    case T_CROP: {
+        cropPresetDropdown("##cropPreset", 148.0f);
+        const bool whrMode = (cropPreset == 1 || (cropPreset >= 8 && cropPreset <= 15));
+        if (whrMode) {
+            ImGui::SameLine(0, 6);
+            ImGui::SetNextItemWidth(68);
+            const std::string prevW = cropWidth;
+            if (ImGui::InputText("##cropW", cropWidth, sizeof(cropWidth))) fitCropAspect();
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                strcpy_s(cropWidth, Crop::normalizeLength(cropWidth, prevW).c_str());
+                fitCropAspect();
+            }
+            ImGui::SameLine(0, 3);
+            if (ImGui::SmallButton("<->")) {
+                Crop::SizeOptions o = cropCurrentSizeOptions();
+                if (Crop::swapSize(o)) { cropApplySizeOptions(o); fitCropAspect(); }
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Swap Width and Height (X)");
+            ImGui::SameLine(0, 3);
+            ImGui::SetNextItemWidth(68);
+            const std::string prevH = cropHeight;
+            if (ImGui::InputText("##cropH", cropHeight, sizeof(cropHeight))) fitCropAspect();
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                strcpy_s(cropHeight, Crop::normalizeLength(cropHeight, prevH).c_str());
+                fitCropAspect();
+            }
+            ImGui::SameLine(0, 4);
+            ImGui::SetNextItemWidth(52);
+            const std::string prevR = cropResolution;
+            ImGui::InputText("##cropResolution", cropResolution, sizeof(cropResolution));
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                strcpy_s(cropResolution, Crop::normalizeResolution(cropResolution, prevR).c_str());
+            }
+            ImGui::SameLine(0, 3);
+            ImGui::SetNextItemWidth(58);
+            const char* ru[] = {"px/in", "px/cm"};
+            int rui = cropResolutionCm ? 1 : 0;
+            if (ImGui::Combo("##cropResolutionUnit", &rui, ru, 2)) {
+                Crop::SizeOptions o = cropCurrentSizeOptions();
+                Crop::convertResolutionUnit(o, rui == 1 ? "px/cm" : "px/in");
+                cropApplySizeOptions(o);
+            }
+            ImGui::SameLine(0, 4);
+            if (ImGui::SmallButton("Clear")) {
+                Crop::SizeOptions o = cropCurrentSizeOptions();
+                Crop::clearSize(o);
+                cropApplySizeOptions(o);
+            }
+        } else {
+            const Crop::SizeOptions curOpts = cropCurrentSizeOptions();
+            auto [rw, rh] = Crop::customRatioFields(curOpts, (double)doc.w, (double)doc.h);
+            ImGui::SameLine(0, 6);
+            ImGui::SetNextItemWidth(48);
+            bool ratioEdited = ImGui::DragFloat("##cropRatioW", &rw, 0.1f, 0.0f, 10000.0f, rw > 0.0f ? "%.3g" : "");
+            ImGui::SameLine(0, 3);
+            if (ImGui::SmallButton("<->")) {
+                swapCropOrientation();
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Swap Width and Height (X)");
+            ImGui::SameLine(0, 3);
+            ImGui::SetNextItemWidth(48);
+            ratioEdited |= ImGui::DragFloat("##cropRatioH", &rh, 0.1f, 0.0f, 10000.0f, rh > 0.0f ? "%.3g" : "");
+            if (ratioEdited) {
+                Crop::SizeOptions o = curOpts;
+                Crop::setCustomRatioFields(o, std::max(0.0f, rw), std::max(0.0f, rh));
+                cropApplySizeOptions(o);
+                fitCropAspect();
+            }
+            ImGui::SameLine(0, 4);
+            if (ImGui::SmallButton("Clear")) {
+                Crop::SizeOptions o = cropCurrentSizeOptions();
+                Crop::clearRatio(o);
+                cropApplySizeOptions(o);
+            }
         }
-        if(cropPreset==1||(cropPreset>=8&&cropPreset<=15)){ImGui::SameLine(0,6);ImGui::SetNextItemWidth(72);if(ImGui::InputText("##cropW",cropWidth,sizeof(cropWidth)))fitCropAspect();ImGui::SameLine(0,3);ImGui::TextUnformatted("×");ImGui::SameLine(0,3);ImGui::SetNextItemWidth(72);if(ImGui::InputText("##cropH",cropHeight,sizeof(cropHeight)))fitCropAspect();ImGui::SameLine(0,4);ImGui::SetNextItemWidth(64);ImGui::InputText("##cropResolution",cropResolution,sizeof(cropResolution));ImGui::SameLine(0,3);ImGui::SetNextItemWidth(60);const char* ru[]={"px/in","px/cm"};int rui=cropResolutionCm?1:0;if(ImGui::Combo("##cropResolutionUnit",&rui,ru,2))cropResolutionCm=rui==1;ImGui::SameLine(0,3);if(ImGui::SmallButton("Swap")){std::string w=cropWidth;strcpy_s(cropWidth,cropHeight);strcpy_s(cropHeight,w.c_str());fitCropAspect();}ImGui::SameLine(0,3);if(ImGui::SmallButton("Clear")){cropWidth[0]=cropHeight[0]=cropResolution[0]=0;cropPreset=1;}}
-        if(!cropUserPresets.empty()){ImGui::SameLine(0,5);std::vector<const char*> savedNames;for(const auto&p:cropUserPresets)savedNames.push_back(p.name.c_str());cropSavedChoice=std::clamp(cropSavedChoice,0,(int)savedNames.size()-1);ImGui::SetNextItemWidth(125);if(ImGui::Combo("##savedCropPreset",&cropSavedChoice,savedNames.data(),(int)savedNames.size()))cropSelectUserPreset(cropSavedChoice);}
-        ImGui::SameLine(0,4);if(ImGui::SmallButton("New Preset")){snprintf(cropNewName,sizeof(cropNewName),"%s x %s",cropWidth,cropHeight);ImGui::OpenPopup("New Crop Preset");}
-        ImGui::SameLine(0,3);ImGui::BeginDisabled(cropUserPresets.empty());if(ImGui::SmallButton("Delete Preset"))ImGui::OpenPopup("Delete Crop Preset");ImGui::EndDisabled();
-        if(ImGui::BeginPopupModal("New Crop Preset",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){ImGui::TextUnformatted("Name:");ImGui::InputText("##newCropPresetName",cropNewName,sizeof(cropNewName));if(ImGui::Button("Save",ImVec2(90,0))&&cropNewName[0]&&cropWidth[0]&&cropHeight[0]){CropPreset p{cropNewName,cropWidth,cropHeight,cropResolution,cropResolutionCm};auto it=std::find_if(cropUserPresets.begin(),cropUserPresets.end(),[&](const CropPreset&q){return q.name==p.name;});if(it==cropUserPresets.end())cropUserPresets.push_back(p);else *it=p;cropSavedChoice=(int)(std::find_if(cropUserPresets.begin(),cropUserPresets.end(),[&](const CropPreset&q){return q.name==p.name;})-cropUserPresets.begin());cropSaveUserPresets();ImGui::CloseCurrentPopup();}ImGui::SameLine();if(ImGui::Button("Cancel",ImVec2(90,0)))ImGui::CloseCurrentPopup();ImGui::EndPopup();}
-        if(ImGui::BeginPopupModal("Delete Crop Preset",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){ImGui::TextUnformatted("Delete the selected saved crop preset?");if(ImGui::Button("Delete",ImVec2(90,0))&&!cropUserPresets.empty()){cropUserPresets.erase(cropUserPresets.begin()+std::clamp(cropSavedChoice,0,(int)cropUserPresets.size()-1));cropSavedChoice=std::max(0,(int)cropUserPresets.size()-1);cropSaveUserPresets();ImGui::CloseCurrentPopup();}ImGui::SameLine();if(ImGui::Button("Cancel",ImVec2(90,0)))ImGui::CloseCurrentPopup();ImGui::EndPopup();}
-        ImGui::SameLine(0,5);if(ImGui::SmallButton(straightenArmed?"Straighten: On":"Straighten"))straightenArmed=!straightenArmed;
-        ImGui::SameLine(0,5);if(ImGui::Checkbox("Classic Mode",&cropClassicMode))syncCropView();ImGui::SameLine(0,5);ImGui::BeginDisabled(cropClassicMode);ImGui::Checkbox("Auto Center",&cropAutoCenter);ImGui::EndDisabled();
-        static const char* overlays[]={"Thirds","Grid","Diagonal","Triangle","Golden Ratio","Golden Spiral"};
-        ImGui::SetNextItemWidth(145); ImGui::Combo("##cropOverlay",&cropOverlay,overlays,6); ImGui::SameLine(0,8);
-        static const char* shows[]={"Auto","Always","Never"}; ImGui::SetNextItemWidth(90); ImGui::Combo("##cropOverlayShow",&cropOverlayShow,shows,3); ImGui::SameLine(0,8);
-        if(cropOverlay==3 || cropOverlay==5) { if(ImGui::SmallButton("Orientation")) cropOverlayOrientation=(cropOverlayOrientation+1)%(cropOverlay==3?2:4); ImGui::SameLine(0,8); }
-        ImGui::BeginDisabled(cropClassicMode);if(cropClassicMode){bool show=true;ImGui::Checkbox("Show Cropped Area",&show);}else ImGui::Checkbox("Show Cropped Area", &cropShowArea);ImGui::EndDisabled(); ImGui::SameLine(0,8);
-        ImGui::Checkbox("Shield", &cropShieldEnabled); ImGui::SameLine(0,8);
-        ImGui::Checkbox("Match Canvas",&cropShieldMatchCanvas); ImGui::SameLine(0,4);
-        ImGui::BeginDisabled(cropShieldMatchCanvas); ImGui::ColorEdit3("##cropShieldColor",cropShieldColor,ImGuiColorEditFlags_NoInputs|ImGuiColorEditFlags_NoLabel|ImGuiColorEditFlags_NoSidePreview); ImGui::EndDisabled(); ImGui::SameLine(0,8);
-        float shield=cropShieldOpacity; if(sliderF("Shield Opacity",&shield,0,100,"%.0f%%")) cropShieldOpacity=shield; ImGui::SameLine(0,8);
-        ImGui::Checkbox("Auto Adjust",&cropShieldAuto); ImGui::SameLine(0,12);
-        ImGui::Checkbox("Delete cropped pixels", &cropDelete); ImGui::SameLine(0, 14);
-        ImGui::Checkbox("Content-Aware Corners",&cropContentAware); ImGui::SameLine(0,8);
+
+        if (cropNewDialog) { ImGui::OpenPopup("New Crop Preset"); cropNewDialog = false; }
+        if (cropDeleteDialog) { ImGui::OpenPopup("Delete Crop Preset"); cropDeleteDialog = false; }
+        if (ImGui::BeginPopupModal("New Crop Preset", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Name:");
+            ImGui::SetNextItemWidth(240);
+            ImGui::InputText("##newCropPresetName", cropNewName, sizeof(cropNewName));
+            const auto validName = Crop::validatePresetName(cropNewName);
+            const auto savable = Crop::savablePreset(cropCurrentSizeOptions());
+            ImGui::BeginDisabled(!validName || !savable);
+            if (ImGui::Button("OK", ImVec2(90, 0)) && validName && savable) {
+                CropPreset p;
+                p.name = *validName;
+                p.ratio = savable->first.ratio;
+                p.width = savable->first.width;
+                p.height = savable->first.height;
+                p.resolution = savable->first.resolution;
+                p.cm = (savable->first.resolutionUnit == "px/cm");
+                auto it = std::find_if(cropUserPresets.begin(), cropUserPresets.end(),
+                                       [&](const CropPreset& q) { return q.name == p.name; });
+                if (it == cropUserPresets.end()) cropUserPresets.push_back(p);
+                else *it = p;
+                cropSavedChoice = (int)(std::find_if(cropUserPresets.begin(), cropUserPresets.end(),
+                                                     [&](const CropPreset& q) { return q.name == p.name; }) - cropUserPresets.begin());
+                cropSaveUserPresets();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        if (ImGui::BeginPopupModal("Delete Crop Preset", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Select a saved preset to delete:");
+            if (!cropUserPresets.empty()) {
+                cropSavedChoice = std::clamp(cropSavedChoice, 0, (int)cropUserPresets.size() - 1);
+                ImGui::SetNextItemWidth(240);
+                if (ImGui::BeginCombo("##delCropPresetList", cropUserPresets[(size_t)cropSavedChoice].name.c_str())) {
+                    for (int i = 0; i < (int)cropUserPresets.size(); ++i) {
+                        if (ImGui::Selectable(cropUserPresets[(size_t)i].name.c_str(), i == cropSavedChoice)) cropSavedChoice = i;
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+            ImGui::BeginDisabled(cropUserPresets.empty());
+            if (ImGui::Button("Delete", ImVec2(90, 0)) && !cropUserPresets.empty()) {
+                cropUserPresets.erase(cropUserPresets.begin() + std::clamp(cropSavedChoice, 0, (int)cropUserPresets.size() - 1));
+                cropSavedChoice = std::max(0, (int)cropUserPresets.size() - 1);
+                cropSaveUserPresets();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+
+        ImGui::SameLine(0, 6);
+        if (straightenArmed) ImGui::PushStyleColor(ImGuiCol_Button, col4(C_PINK));
+        if (ImGui::SmallButton("Straighten")) straightenArmed = !straightenArmed;
+        if (straightenArmed) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drag a line along a horizon or vertical edge (or hold Ctrl while dragging)");
+
+        ImGui::SameLine(0, 6);
+        if (ImGui::SmallButton("Overlay")) ImGui::OpenPopup("##cropOverlayPop");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("View Overlay Options (O cycles guides, Shift+O orientation)");
+        if (ImGui::BeginPopup("##cropOverlayPop")) {
+            static const char* overlays[] = {"Rule of Thirds", "Grid", "Diagonal", "Triangle", "Golden Ratio", "Golden Spiral"};
+            for (int i = 0; i < 6; ++i) {
+                if (ImGui::MenuItem(overlays[i], nullptr, cropOverlay == i)) {
+                    auto k = static_cast<Crop::OverlayKind>(std::clamp(cropOverlay, 0, 5));
+                    uint8_t o = (uint8_t)std::max(0, cropOverlayOrientation);
+                    Crop::setOverlay(k, o, static_cast<Crop::OverlayKind>(i));
+                    cropOverlay = (int)k; cropOverlayOrientation = (int)o;
+                }
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Cycle Overlay", "O")) {
+                auto k = static_cast<Crop::OverlayKind>(std::clamp(cropOverlay, 0, 5));
+                uint8_t o = (uint8_t)std::max(0, cropOverlayOrientation);
+                Crop::cycleOverlay(k, o);
+                cropOverlay = (int)k; cropOverlayOrientation = (int)o;
+            }
+            const bool hasOrient = (cropOverlay == 3 || cropOverlay == 5);
+            if (ImGui::MenuItem("Cycle Orientation", "Shift+O", false, hasOrient)) {
+                auto k = static_cast<Crop::OverlayKind>(std::clamp(cropOverlay, 0, 5));
+                uint8_t o = (uint8_t)std::max(0, cropOverlayOrientation);
+                Crop::cycleOverlayOrientation(k, o);
+                cropOverlayOrientation = (int)o;
+            }
+            ImGui::Separator();
+            static const char* shows[] = {"Auto Show Overlay", "Always Show Overlay", "Never Show Overlay"};
+            for (int i = 0; i < 3; ++i) {
+                if (ImGui::MenuItem(shows[i], nullptr, cropOverlayShow == i)) cropOverlayShow = i;
+            }
+            ImGui::EndPopup();
+        }
+
+        ImGui::SameLine(0, 4);
+        if (ImGui::SmallButton("Options")) ImGui::OpenPopup("##cropGearPop");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Additional Crop Options (Classic Mode, Shield, Cropped Area)");
+        if (ImGui::BeginPopup("##cropGearPop")) {
+            if (ImGui::Checkbox("Use Classic Mode (P)", &cropClassicMode)) syncCropView();
+            ImGui::BeginDisabled(cropClassicMode);
+            ImGui::Checkbox("Auto Center Preview", &cropAutoCenter);
+            if (cropClassicMode) { bool show = true; ImGui::Checkbox("Show Cropped Area (H)", &show); }
+            else ImGui::Checkbox("Show Cropped Area (H)", &cropShowArea);
+            ImGui::EndDisabled();
+            ImGui::Separator();
+            ImGui::Checkbox("Enable Crop Shield", &cropShieldEnabled);
+            ImGui::BeginDisabled(!cropShieldEnabled);
+            ImGui::Checkbox("Match Canvas", &cropShieldMatchCanvas);
+            ImGui::BeginDisabled(cropShieldMatchCanvas);
+            ImGui::SameLine(0, 6);
+            ImGui::ColorEdit3("##cropShieldColor", cropShieldColor, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_NoSidePreview);
+            ImGui::EndDisabled();
+            ImGui::SetNextItemWidth(160);
+            float shield = cropShieldOpacity;
+            if (sliderF("Opacity", &shield, 0, 100, "%.0f%%")) cropShieldOpacity = shield;
+            ImGui::Checkbox("Auto Adjust Opacity", &cropShieldAuto);
+            ImGui::EndDisabled();
+            ImGui::EndPopup();
+        }
+
+        ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Delete Cropped Pixels", &cropDelete);
+        ImGui::SameLine(0, 8);
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Fill:");
+        ImGui::SameLine(0, 4);
+        const char* defaultFillLbl = Crop::fillLabel(cropDelete);
+        const char* fillItems[2] = {defaultFillLbl, "Content-Aware Fill"};
+        int fillIdx = cropContentAware ? 1 : 0;
+        ImGui::SetNextItemWidth(155);
+        if (ImGui::Combo("##cropFill", &fillIdx, fillItems, 2)) cropContentAware = (fillIdx == 1);
+
+        ImGui::SameLine(0, 8);
         cropSyncLegacyToState();
         ImGui::BeginDisabled(!Crop::modified(cropState, true));
-        if (ImGui::Button("Reset", ImVec2(64, 0))) cropResetFrame();
+        if (ImGui::Button("Reset", ImVec2(56, 0))) cropResetFrame();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Reset the crop box, image rotation, and aspect ratio settings");
-        ImGui::EndDisabled(); ImGui::SameLine();
-        if (ImGui::Button("Crop", ImVec2(70, 0))) applyCrop(); ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(70, 0))) {
+        ImGui::EndDisabled();
+        ImGui::SameLine(0, 4);
+        if (ImGui::Button("Cancel", ImVec2(60, 0))) {
             Crop::dismiss(cropState, true, cropActiveDocId(), doc.w, doc.h);
             cropSyncStateToLegacy();
             viewRotation = 0.0f;
             cropClearHistory(); straightenArmed = false; straightenLine = false;
-        } ImGui::SameLine(0, 14);
-        ImGui::TextDisabled("Drag what to keep; O cycles guides, Shift+O changes orientation"); }
+        }
+        ImGui::SameLine(0, 4);
+        if (ImGui::Button("Crop", ImVec2(56, 0))) applyCrop();
         break;
+    }
     case T_PCROP: {
         int width = pcropOutW, height = pcropOutH;
         if (sliderI("Width", &width, 1, 16384)) { pcropOutW = width; pcropCustomSize = true; }
@@ -8265,6 +8650,8 @@ static void menus() {
         if (item("100%", "Ctrl+1")) zoomAt(1, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
         if (item("Zoom In", "Ctrl++")) zoomAt(zoom * 1.25f, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
         if (item("Zoom Out", "Ctrl+-")) zoomAt(zoom / 1.25f, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
+        ImGui::Separator();
+        if (ImGui::MenuItem("Contextual Task Bar", nullptr, showContextualTaskBar)) showContextualTaskBar = !showContextualTaskBar;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) { if (item("About Chimera")) openDlg(D_ABOUT); ImGui::EndMenu(); }
@@ -8362,6 +8749,71 @@ static void keys() {
         if (kr(ImGuiKey_UpArrow)) dy = -step; if (kr(ImGuiKey_DownArrow)) dy = step;
         if (dx || dy) { remember("Nudge"); doc.cur().x += dx; doc.cur().y += dy; changed(); }
     }
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_task_bar.rs draw / contents):
+// floating contextual task bar anchored below the crop frame, clamped inside the canvas.
+static void drawCropTaskBar() {
+    cropSyncLegacyToState();
+    if (!Crop::taskBarEligible(tool == T_CROP, showContextualTaskBar, dlg != D_NONE, !noDoc, cropState)) return;
+    const auto pts = Crop::corners(cropState.rect, Crop::angleOf(cropState));
+    float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+    for (int i = 0; i < 4; ++i) {
+        const ImVec2 s = toScreen((float)pts[i][0], (float)pts[i][1]);
+        minX = std::min(minX, s.x); minY = std::min(minY, s.y);
+        maxX = std::max(maxX, s.x); maxY = std::max(maxY, s.y);
+    }
+    const bool pend = Crop::pending(cropState, true);
+    const float barW = pend ? 390.0f : 258.0f;
+    const float barH = 34.0f;
+    const float margin = 10.0f;
+    float bx = (minX + maxX - barW) * 0.5f;
+    float by = maxY + margin;
+    if (by + barH > canvasPos.y + canvasSize.y - margin) {
+        const float above = minY - barH - margin;
+        by = (above >= canvasPos.y + margin) ? above : (canvasPos.y + canvasSize.y - barH - margin);
+    }
+    bx = std::clamp(bx, canvasPos.x + margin, std::max(canvasPos.x + margin, canvasPos.x + canvasSize.x - barW - margin));
+    by = std::clamp(by, canvasPos.y + margin, std::max(canvasPos.y + margin, canvasPos.y + canvasSize.y - barH - margin));
+    ImGui::SetNextWindowPos(ImVec2(bx, by), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, col4(IM_COL32(0x28, 0x28, 0x28, 242)));
+    ImGui::PushStyleColor(ImGuiCol_Border, col4(IM_COL32(0x4a, 0x4a, 0x4a, 255)));
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                                   ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoFocusOnAppearing;
+    if (ImGui::Begin("##cropTaskBar", nullptr, flags)) {
+        ImGui::PushID("crop-task-bar");
+        cropPresetDropdown("##tbPreset", 136.0f);
+        ImGui::SameLine(0, 6);
+        if (straightenArmed) ImGui::PushStyleColor(ImGuiCol_Button, col4(C_PINK));
+        if (ImGui::SmallButton("Straighten")) straightenArmed = !straightenArmed;
+        if (straightenArmed) ImGui::PopStyleColor();
+        ImGui::SameLine(0, 4);
+        if (ImGui::SmallButton("...")) ImGui::OpenPopup("##tbMore");
+        if (ImGui::BeginPopup("##tbMore")) {
+            if (ImGui::MenuItem("Hide bar")) showContextualTaskBar = false;
+            ImGui::EndPopup();
+        }
+        if (pend) {
+            ImGui::SameLine(0, 6);
+            if (ImGui::SmallButton("Cancel")) {
+                Crop::dismiss(cropState, true, cropActiveDocId(), doc.w, doc.h);
+                cropSyncStateToLegacy();
+                viewRotation = 0.0f;
+                cropClearHistory(); straightenArmed = false; straightenLine = false;
+            }
+            ImGui::SameLine(0, 4);
+            ImGui::PushStyleColor(ImGuiCol_Button, col4(C_PINK));
+            if (ImGui::SmallButton("Done")) applyCrop();
+            ImGui::PopStyleColor();
+        }
+        ImGui::PopID();
+    }
+    ImGui::End();
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(2);
 }
 
 // ---------- the frame ----------
@@ -8462,6 +8914,7 @@ void frame() {
     }
     ImGui::End();
     ImGui::PopStyleVar();
+    drawCropTaskBar();
 
     ImGui::SetNextWindowPos(ImVec2(0, H - statusH)); ImGui::SetNextWindowSize(ImVec2(W, statusH));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 4));
