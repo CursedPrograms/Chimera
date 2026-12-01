@@ -2,6 +2,7 @@
 #include "doc.h"
 #include "blend.h"
 #include "refine.h"
+#include "psd.h"
 #include "util.h"
 #include <cstring>
 #include <algorithm>
@@ -1546,6 +1547,9 @@ static std::string lower(std::string s) { for (auto& c : s) c = (char)tolower((u
 static bool endsWith(const std::string& s, const std::string& e) { return s.size() >= e.size() && lower(s.substr(s.size() - e.size())) == e; }
 
 bool loadImage(const std::string& path, Image& out, std::string& err) {
+    if (endsWith(path, ".psd") || endsWith(path, ".psb")) {
+        return Psd::loadPsdFlatImage(path, out, err);
+    }
     int w, h, n;
     FILE* f = openFile(path, "rb");
     if (!f) { err = "Can't open " + path; return false; }
@@ -1629,6 +1633,9 @@ static bool writeFile(const std::string& path, const std::vector<uint8_t>& data)
 }
 
 bool openDoc(const std::string& path, Doc& d, std::string& err) {
+    if (endsWith(path, ".psd") || endsWith(path, ".psb")) {
+        return Psd::loadPsdDoc(path, d, err);
+    }
     if (endsWith(path, ".chimera") || endsWith(path, ".ltk")) {
         std::vector<uint8_t> b;
         if (!readFile(path, b)) { err = "Can't open " + path; return false; }

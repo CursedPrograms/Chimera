@@ -828,7 +828,13 @@ static bool isProject(const std::string& p) {
     auto ends = [&](const char* e) { const size_t n = strlen(e); return p.size() >= n && p.compare(p.size() - n, n, e) == 0; };
     return ends(".chimera") || ends(".ltk");
 }
-static const char* OPEN_FILTER = "Pictures and projects|*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.gif;*.psd;*.chimera;*.ltk|All files|*.*|";
+static bool isPsdPath(const std::string& p) {
+    if (p.size() < 4) return false;
+    std::string ext = p.substr(p.size() - 4);
+    for (char& c : ext) c = (char)tolower((unsigned char)c);
+    return ext == ".psd" || ext == ".psb";
+}
+static const char* OPEN_FILTER = "Pictures and projects|*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.gif;*.psd;*.psb;*.chimera;*.ltk|All files|*.*|";
 
 static void setTitle() {
     std::string name = doc.path.empty() ? "Untitled" : u8path(doc.path).filename().u8string();
@@ -877,7 +883,7 @@ static void placeAsLayer(const std::string& path) {
 
 void dropFile(const std::string& path) {
     // nothing open yet: the picture opens, and the canvas takes its size; later pictures come in as layers
-    if (noDoc || doc.layers.empty() || isProject(path)) open(path);
+    if (noDoc || doc.layers.empty() || isProject(path) || isPsdPath(path)) open(path);
     else placeAsLayer(path);
 }
 
