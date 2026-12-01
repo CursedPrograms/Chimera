@@ -102,8 +102,11 @@ Rect retouchTo(Doc& d, Stroke& s, float x, float y, float size, float hardness, 
 // ---- the Gradient tool: from (x0, y0) to (x1, y1) in the foreground..background colours, into the selection (or the
 // whole layer); style: GradStyle
 void gradientFill(Doc& d, float x0, float y0, float x1, float y1, const uint8_t from[3], const uint8_t to[3], int style, bool reverse, float opacity);
-// the Crop tool: the canvas becomes r (layers keep their pixels, moved; what's outside is cut when `deleteCropped`)
-void cropCanvas(Doc& d, Rect r, bool deleteCropped);
+// the Crop tool: the canvas becomes r (may extend beyond the old canvas; layers keep their pixels, moved;
+// what's outside is cut when `deleteCropped`; extending areas get `fillBg` when `deleteCropped`, or
+// Content-Aware Fill when `contentAware`, or stay transparent).
+// after PhotoCraft (crates/engine/src/cmd/image_cmds.rs image_crop)
+void cropCanvas(Doc& d, Rect r, bool deleteCropped, const uint8_t fillBg[3] = nullptr, bool contentAware = false);
 // the Magic Eraser: what the Magic Wand would pick at (x, y), made transparent on the active layer
 void magicErase(Doc& d, int x, int y, int tolerance, bool contiguous, bool sampleAll, float opacity);
 // the Red Eye tool (PhotoCraft's algo/src/redeye.rs): the red pupil nearest the click, within pupilSize (1..100), made

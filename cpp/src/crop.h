@@ -1,0 +1,240 @@
+// Chimera - Crop tool logic, state machine, geometry and UI helpers.
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs)
+#pragma once
+
+#include <array>
+#include <optional>
+#include <string>
+#include <vector>
+
+struct ImDrawList;
+struct ImVec2;
+
+namespace Crop {
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs HANDLE_PX, MIN_FRAME, CLICK_PX)
+constexpr double HANDLE_PX = 8.0;
+constexpr double MIN_FRAME = 1.0;
+constexpr double CLICK_PX = 3.0;
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs Modifiers)
+struct Modifiers {
+    bool shift = false;
+    bool alt = false;
+    bool command = false; // Ctrl on Windows/Linux, Cmd on macOS
+};
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs Hit)
+enum class HitKind { Handle, Inside, Outside };
+struct Hit {
+    HitKind kind = HitKind::Outside;
+    int hx = 0; // -1 left, 0 middle, +1 right
+    int hy = 0; // -1 top,  0 middle, +1 bottom
+    bool operator==(const Hit& o) const { return kind == o.kind && hx == o.hx && hy == o.hy; }
+    bool operator!=(const Hit& o) const { return !(*this == o); }
+};
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs cursor)
+enum class CursorKind {
+    None,
+    Crosshair,
+    Move,
+    ResizeHorizontal,
+    ResizeVertical,
+    ResizeNwSe,
+    ResizeNeSw,
+    Turn, // custom drawn curved two-headed arrow
+};
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_mode.rs PressView)
+struct PressView {
+    double zoom = 1.0;
+    std::array<double, 2> center = {0.0, 0.0};
+    double rotation = 0.0; // degrees
+    bool flip = false;
+    double aspect = 1.0;
+};
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs CropDrag)
+enum class DragKind { None, Draw, Move, Resize, Rotate, MoveImage, TurnImage };
+struct Drag {
+    DragKind kind = DragKind::None;
+    std::array<double, 2> anchor = {0.0, 0.0};
+    std::array<double, 2> cur = {0.0, 0.0};
+    std::array<double, 2> last = {0.0, 0.0};
+    bool hasPrev = false;
+    std::array<double, 4> prev = {0.0, 0.0, 0.0, 0.0};
+
+    std::array<double, 2> start = {0.0, 0.0};
+    std::array<double, 4> rect = {0.0, 0.0, 0.0, 0.0};
+    int hx = 0;
+    int hy = 0;
+
+    std::array<double, 2> center = {0.0, 0.0};
+    double grab = 0.0; // radians
+    double from = 0.0; // degrees
+
+    bool hasView = false;
+    PressView view{};
+};
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs CropStep)
+struct Step {
+    bool hasRect = false;
+    std::array<double, 4> rect = {0.0, 0.0, 0.0, 0.0};
+    double angle = 0.0; // degrees
+    bool defaultFrame = false;
+    bool frameFromSelection = false;
+    bool editing = false;
+    bool operator==(const Step& o) const {
+        return hasRect == o.hasRect && (!hasRect || rect == o.rect) && angle == o.angle &&
+               defaultFrame == o.defaultFrame && frameFromSelection == o.frameFromSelection &&
+               editing == o.editing;
+    }
+    bool operator!=(const Step& o) const { return !(*this == o); }
+};
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs Kept)
+struct Kept {
+    Step step;
+    std::vector<Step> undo;
+    std::vector<Step> redo;
+    bool hasView = false;
+    double viewRotation = 0.0;
+    std::array<double, 2> viewCenter = {0.0, 0.0};
+};
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs CropState + UiState crop fields)
+struct State {
+    bool hasRect = false;
+    std::array<double, 4> rect = {0.0, 0.0, 0.0, 0.0};
+    double angle = 0.0; // degrees clockwise on screen
+
+    Drag drag;
+    bool space = false;
+    bool defaultFrame = false;
+    bool frameFromSelection = false;
+
+    bool hasFrameFor = false;
+    int frameForTab = -1;
+    int frameForW = 0;
+    int frameForH = 0;
+
+    bool hasDismissed = false;
+    int dismissedDocId = -1;
+    int dismissedW = 0;
+    int dismissedH = 0;
+
+    bool hasResetTo = false;
+    std::array<double, 4> resetTo = {0.0, 0.0, 0.0, 0.0};
+
+    bool editing = false;
+    bool dragMoved = false;
+
+    bool hasDoc = false;
+    int docId = -1;
+
+    std::vector<Step> undo;
+    std::vector<Step> redo;
+    bool hasPressStep = false;
+    Step pressStep;
+};
+
+// Pure geometry & formatting helpers (after PhotoCraft crop_ui.rs & chrome_ui.rs)
+Hit hit(const std::array<double, 4>& r, const std::array<double, 2>& p, double tol);
+std::array<double, 2> center(const std::array<double, 4>& r);
+std::array<double, 2> turn(const std::array<double, 2>& p, const std::array<double, 2>& c, double deg);
+std::array<std::array<double, 2>, 4> corners(const std::array<double, 4>& r, double deg);
+std::array<double, 4> turnedBounds(const std::array<double, 4>& r, double deg);
+Hit hitTurned(const std::array<double, 4>& r, double deg, const std::array<double, 2>& p, double tol);
+double normalizedAngle(double deg);
+double turnedAngle(const std::array<double, 2>& c, double grab, double from, const std::array<double, 2>& p, bool snap);
+std::array<double, 4> normalizedRect(const std::array<double, 2>& a, const std::array<double, 2>& b);
+bool sizeOk(const std::array<double, 4>& r);
+bool rectFinite(const std::array<double, 4>& r);
+std::array<double, 4> resized(const std::array<double, 4>& r, int hx, int hy, const std::array<double, 2>& d,
+                              std::optional<double> ratio, bool alt);
+std::array<double, 4> resizedTurned(const std::array<double, 4>& r, double deg, int hx, int hy,
+                                    const std::array<double, 2>& d, std::optional<double> ratio, bool alt);
+std::array<double, 2> alongDiagonal(const std::array<double, 4>& r, double deg, int hx, int hy,
+                                    const std::array<double, 2>& d);
+std::array<double, 2> resizePoint(const std::array<double, 4>& rect, double deg, int hx, int hy,
+                                  const std::array<double, 2>& start, const std::array<double, 2>& q,
+                                  Modifiers mods, bool hasPresetRatio);
+std::optional<std::array<double, 4>> fittedRatio(const std::array<double, 4>& r, double ratio);
+std::array<double, 2> marqueeEnd(const std::string& style, double w, double h, bool shift,
+                                 const std::array<double, 2>& start, const std::array<double, 2>& end);
+std::array<double, 4> drawn(const std::array<double, 2>& anchor, const std::array<double, 2>& cur,
+                            std::optional<double> ratio, Modifiers mods);
+std::optional<std::pair<double, double>> cropRatioParse(const std::string& key, double docW, double docH);
+std::string fmtRatio(double v);
+std::optional<std::string> swappedRatio(const std::string& key, double docW, double docH);
+std::array<double, 4> swapped(const std::array<double, 4>& r);
+std::optional<std::array<double, 2>> frameSize(const std::array<double, 4>& r);
+std::optional<std::array<double, 2>> sizing(const State& st);
+std::optional<std::array<double, 2>> infoSize(const State& st, bool isCropTool);
+std::optional<double> turning(const State& st);
+double angleOf(const State& st);
+double tolerance(double zoom);
+bool isClick(const std::array<double, 2>& a, const std::array<double, 2>& b, double zoom);
+bool showsBeyondCanvas(const State& st, bool isCropTool);
+bool press(State& st, bool isCropTool);
+bool active(const State& st, bool isCropTool);
+bool autoscrolls(const State& st, bool isCropTool, double zoom);
+bool turnsAt(const State& st, bool isCropTool, const std::array<double, 2>& p, double zoom);
+bool commitsAt(const State& st, bool isCropTool, const std::array<double, 2>& p, double zoom);
+bool takesKeys(const State& st, bool isCropTool, bool transformActive = false);
+bool modified(const State& st, bool isCropTool);
+bool pending(const State& st, bool isCropTool, std::optional<int> activeDocId = std::nullopt);
+bool availableWhilePending(const std::string& cmdId);
+bool blocks(const State& st, bool isCropTool, std::optional<int> activeDocId, const std::string& cmdId);
+bool holdsHistory(const State& st, bool isCropTool, std::optional<int> activeDocId, const std::string& cmdId);
+const char* fillLabel(bool deleteCroppedPixels);
+
+// Cursor & turn-cursor helpers (after PhotoCraft crop_ui.rs cursor, resize_icon, turn_cursor_dir, draw_turn_cursor)
+CursorKind resizeIcon(int hx, int hy, double deg, bool flipHorizontal = false);
+CursorKind cursorAt(const State& st, bool isCropTool, bool straightenMode, const std::array<double, 2>& p,
+                    double zoom, double viewRotationDeg, bool flipHorizontal = false);
+std::optional<std::array<double, 2>> turnCursorDir(const State& st, bool isCropTool, bool straightenMode,
+                                                   const std::array<double, 2>& p, double zoom);
+void drawTurnCursor(ImDrawList* dl, const ImVec2& pos, const ImVec2& toward);
+void drawReadout(ImDrawList* dl, const ImVec2& pos, const char* line1, const char* line2 = nullptr);
+
+// Frame lifecycle, history & drag state machine helpers (after PhotoCraft crop_ui.rs)
+Step stepOf(const State& st);
+void applyStep(State& st, const Step& s);
+void clearHistory(State& st);
+bool pushPressStep(State& st);
+std::optional<bool> historyEnabled(const State& st, bool isCropTool, const std::string& cmdId);
+bool stepHistory(State& st, bool redo, std::array<double, 2>* outCenterDelta = nullptr);
+void cancel(State& st);
+void hideFrame(State& st, bool isCropTool, int docId, int docW, int docH);
+void dismiss(State& st, bool isCropTool, int docId, int docW, int docH);
+bool defaultRect(int docW, int docH, bool hasSelection, const std::array<int, 4>& selBounds,
+                 std::array<double, 4>& outRect, bool& outFromSelection);
+void setKeyed(State& st, const std::array<double, 4>& r);
+void fitFrame(State& st, std::optional<double> ratio, bool sized);
+bool resetFrame(State& st, bool isCropTool, int tabIdx, int docId, int docW, int docH,
+                bool hasSelection, const std::array<int, 4>& selBounds,
+                std::optional<double> ratio, bool sized);
+bool ensureDefaultFrame(State& st, bool isCropTool, int tabIdx, int docId, int docW, int docH,
+                        bool hasSelection, const std::array<int, 4>& selBounds,
+                        std::optional<double> ratio, bool sized);
+bool showFrame(State& st, bool isCropTool, int tabIdx, int docId, int docW, int docH,
+               bool hasSelection, const std::array<int, 4>& selBounds,
+               std::optional<double> ratio, bool sized);
+bool cancelStale(State& st, std::optional<int> activeDocId);
+bool nudgeClassic(State& st, bool isCropTool, double dx, double dy);
+bool swapOrientationState(State& st, bool isCropTool, std::string& ratioKey, double docW, double docH,
+                          std::optional<double> activeRatio, bool sized);
+bool turnFrame(State& st, bool isCropTool, std::optional<double> activeRatio);
+
+// Classic-mode pointer gesture state machine (down/move/up); default-mode hooks plug in cleanly in part (b).
+std::optional<double> resizeRatio(const std::array<double, 4>& rect, std::optional<double> presetRatio, Modifiers mods);
+bool dragChanged(const State& st);
+void beginDragClassic(State& st, int docId, const std::array<double, 2>& p, double zoom);
+void updateDragClassic(State& st, const std::array<double, 2>& p, Modifiers mods, std::optional<double> presetRatio);
+void releaseDragClassic(State& st);
+void endDragClassic(State& st);
+
+} // namespace Crop

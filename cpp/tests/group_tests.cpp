@@ -2466,12 +2466,15 @@ int runSelfTests() {
         {"layer style inside Stroke Emboss blends with the layer", LayerFxTests::strokeEmbossCountsInside},
         {"layer style stack composites: shadow, Fill 0 % stroke, overlay, switch, round trip", LayerFxTests::compositesOverBackdrop},
     };
+    int total = (int)(sizeof(tests) / sizeof(tests[0]));
     int failed = 0;
     for (const Test& test : tests) {
         const bool passed = test.run();
         fprintf(stderr, "selftest: %s: %s\n", passed ? "PASS" : "FAIL", test.name);
         if (!passed) ++failed;
     }
-    fprintf(stderr, "selftest: %d/%zu passed\n", (int)(sizeof(tests) / sizeof(tests[0])) - failed, sizeof(tests) / sizeof(tests[0]));
+    extern int runCropSelfTests(int& totalOut);
+    failed += runCropSelfTests(total);
+    fprintf(stderr, "selftest: %d/%d passed\n", total - failed, total);
     return failed ? 1 : 0;
 }

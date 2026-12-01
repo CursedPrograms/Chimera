@@ -1011,14 +1011,22 @@ void gradientFill(Doc& d, float x0, float y0, float x1, float y1, const uint8_t 
 }
 
 // ---------- the Crop tool ----------
-void cropCanvas(Doc& d, Rect r, bool deleteCropped) {
-    r = r.clip(d.w, d.h);
-    if (r.empty()) return;
+// after PhotoCraft (crates/engine/src/cmd/image_cmds.rs image_crop / crop_doc)
+void cropCanvas(Doc& d, Rect r, bool deleteCropped, const uint8_t fillBg[3], bool contentAware) {
+    if (r.x1 <= r.x0 || r.y1 <= r.y0) return;
+    const int oldW = d.w, oldH = d.h;
+    const int newW = r.x1 - r.x0, newH = r.y1 - r.y0;
+    const bool extended = r.x0 < 0 || r.y0 < 0 || r.x1 > oldW || r.y1 > oldH;
     for (Layer& l : d.layers) {
         l.x -= r.x0; l.y -= r.y0;
-        if (deleteCropped && !l.isAdjust() && !l.isFill()) {   // cut what's now outside the canvas
+        if (l.isText()) {
+            l.text.x -= (float)r.x0; l.text.y -= (float)r.y0;
+            l.text.box[0] -= (float)r.x0; l.text.box[1] -= (float)r.y0;
+            l.text.box[2] -= (float)r.x0; l.text.box[3] -= (float)r.y0;
+        }
+        if (deleteCropped && !l.isAdjust() && !l.isFill() && !l.isShape() && !l.isText()) {   // cut what's now outside the canvas
             const int nx0 = std::max(0, -l.x), ny0 = std::max(0, -l.y);
-            const int nx1 = std::min(l.img.w, r.x1 - r.x0 - l.x), ny1 = std::min(l.img.h, r.y1 - r.y0 - l.y);
+            const int nx1 = std::min(l.img.w, newW - l.x), ny1 = std::min(l.img.h, newH - l.y);
             if (nx1 <= nx0 || ny1 <= ny0) { l.img = Image(1, 1); l.mask.assign(l.hasMask ? 1 : 0, 0); l.x = l.y = 0; continue; }
             Image n(nx1 - nx0, ny1 - ny0);
             std::vector<uint8_t> m(l.hasMask ? (size_t)n.w * n.h : 0);
@@ -1030,9 +1038,91 @@ void cropCanvas(Doc& d, Rect r, bool deleteCropped) {
             l.x += nx0; l.y += ny0;
         }
     }
-    d.w = r.x1 - r.x0; d.h = r.y1 - r.y0;
+    d.w = newW; d.h = newH;
     d.sel.clear();
     for (Layer& l : d.layers) if (l.isFill()) renderFill(d, l);
+    if (extended && !d.layers.empty()) {
+        // Uncovered region is everything outside the old document bounds [0..oldW, 0..oldH] shifted by (-r.x0, -r.y0).
+        const int ox0 = -r.x0, oy0 = -r.y0, ox1 = oldW - r.x0, oy1 = oldH - r.y0;
+        if (contentAware) {
+            Image comp(newW, newH);
+            composite(d, comp, {0, 0, newW, newH}, false);
+            std::vector<uint8_t> hole((size_t)newW * newH, 0);
+            bool anyHole = false;
+            for (int y = 0; y < newH; ++y) {
+                for (int x = 0; x < newW; ++x) {
+                    if (x < ox0 || x >= ox1 || y < oy0 || y >= oy1) {
+                        hole[(size_t)y * newW + x] = 255;
+                        anyHole = true;
+                    }
+                }
+            }
+            if (anyHole) {
+                std::vector<float> rgb((size_t)newW * newH * 3, 0.0f);
+                for (size_t i = 0; i < (size_t)newW * newH; ++i) {
+                    rgb[i * 3 + 0] = comp.px[i * 4 + 0] / 255.0f;
+                    rgb[i * 3 + 1] = comp.px[i * 4 + 1] / 255.0f;
+                    rgb[i * 3 + 2] = comp.px[i * 4 + 2] / 255.0f;
+                }
+                Inpaint::complete(newW, newH, rgb, hole);
+                for (size_t i = 0; i < (size_t)newW * newH; ++i) {
+                    if (hole[i]) {
+                        comp.px[i * 4 + 0] = (uint8_t)std::lround(clamp01(rgb[i * 3 + 0]) * 255.0f);
+                        comp.px[i * 4 + 1] = (uint8_t)std::lround(clamp01(rgb[i * 3 + 1]) * 255.0f);
+                        comp.px[i * 4 + 2] = (uint8_t)std::lround(clamp01(rgb[i * 3 + 2]) * 255.0f);
+                        comp.px[i * 4 + 3] = 255;
+                    }
+                }
+                Layer& base = d.layers[0];
+                if (!base.isAdjust() && !base.isFill() && !base.isShape() && !base.isText() && !base.hasMask) {
+                    Image expanded(newW, newH);
+                    for (int y = 0; y < base.img.h; ++y) {
+                        const int dy = y + base.y;
+                        if (dy < 0 || dy >= newH) continue;
+                        for (int x = 0; x < base.img.w; ++x) {
+                            const int dx = x + base.x;
+                            if (dx < 0 || dx >= newW) continue;
+                            memcpy(expanded.at(dx, dy), base.img.at(x, y), 4);
+                        }
+                    }
+                    for (int y = 0; y < newH; ++y)
+                        for (int x = 0; x < newW; ++x)
+                            if (hole[(size_t)y * newW + x]) memcpy(expanded.at(x, y), comp.at(x, y), 4);
+                    base.img = std::move(expanded);
+                    base.x = 0; base.y = 0;
+                } else {
+                    Layer fill = emptyLayer(d, "Content-Aware Crop Fill");
+                    for (int y = 0; y < newH; ++y)
+                        for (int x = 0; x < newW; ++x)
+                            if (hole[(size_t)y * newW + x]) memcpy(fill.img.at(x, y), comp.at(x, y), 4);
+                    d.layers.insert(d.layers.begin(), std::move(fill));
+                    d.active = std::min(d.active + 1, (int)d.layers.size() - 1);
+                }
+            }
+        } else if (deleteCropped && fillBg) {
+            Layer& base = d.layers[0];
+            if (!base.isAdjust() && !base.isFill() && !base.isShape() && !base.isText() && !base.hasMask) {
+                Image expanded(newW, newH);
+                for (int y = 0; y < newH; ++y) {
+                    for (int x = 0; x < newW; ++x) {
+                        uint8_t* p = expanded.at(x, y);
+                        p[0] = fillBg[0]; p[1] = fillBg[1]; p[2] = fillBg[2]; p[3] = 255;
+                    }
+                }
+                for (int y = 0; y < base.img.h; ++y) {
+                    const int dy = y + base.y;
+                    if (dy < 0 || dy >= newH) continue;
+                    for (int x = 0; x < base.img.w; ++x) {
+                        const int dx = x + base.x;
+                        if (dx < 0 || dx >= newW) continue;
+                        memcpy(expanded.at(dx, dy), base.img.at(x, y), 4);
+                    }
+                }
+                base.img = std::move(expanded);
+                base.x = 0; base.y = 0;
+            }
+        }
+    }
     d.dirty = true;
 }
 

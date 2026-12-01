@@ -19,6 +19,7 @@
 #include "magnetic.h"
 #include "util.h"
 #include "inpaint.h"
+#include "crop.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -148,6 +149,14 @@ static int rtRange = 1; static bool spongeDesat = false, cloneSet = false, clone
 static float cloneSrcX = 0, cloneSrcY = 0, cloneDX = 0, cloneDY = 0;
 static int gradToolStyle = 0; static bool gradToolReverse = false; static float gradToolOpacity = 1.0f;
 static bool cropPending = false, cropDelete = true; static float cropR[4] = {0, 0, 0, 0};
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs CropState)
+static Crop::State cropState;
+static ImVec2 cropDrawAnchor, cropDrawCur, cropDrawLast;
+static float cropDrawPrev[4] = {0, 0, 0, 0};
+static bool cropDrawHasPrev = false;
+static GLuint cropBeyondTex = 0;
+static int cropBeyondVer = -1, cropBeyondW = 0, cropBeyondH = 0;
+static Rect cropBeyondRect = {0, 0, 0, 0};
 // after PhotoCraft (crates/ui-egui/src/tools/crop_shield.rs CropShield)
 static bool cropShowArea = true, cropShieldEnabled = true, cropShieldAuto = true;
 static bool cropContentAware=false;
@@ -267,9 +276,93 @@ bool cropHistoryStep(std::vector<CropSnapshot>& undo,std::vector<CropSnapshot>& 
 static CropSnapshot cropSnapshot(){return {cropR[0],cropR[1],cropR[2],cropR[3],cropAngle,cropPending?1.0f:0.0f};}
 static ImVec2 toScreen(float x,float y);
 static void centerCropAtScreen(ImVec2 screen);
+static float cropAspect();
+static void cropSizeTarget(int& w,int& h,float& ppi);
+static bool cropSelectionBounds(std::array<int,4>& out){
+    if(!doc.hasSel())return false;
+    int x0=doc.w,y0=doc.h,x1=0,y1=0;
+    for(int y=0;y<doc.h;++y)for(int x=0;x<doc.w;++x)
+        if(doc.sel[(size_t)y*doc.w+x]){x0=std::min(x0,x);y0=std::min(y0,y);x1=std::max(x1,x+1);y1=std::max(y1,y+1);}
+    if(x1<=x0||y1<=y0)return false;
+    out={x0,y0,x1,y1};
+    return true;
+}
+static int cropActiveDocId();
+static int cropActiveTabIdx();
+static void cropSyncStateToLegacy(){
+    cropPending=cropState.hasRect;
+    for(int i=0;i<4;++i)cropR[i]=(float)cropState.rect[i];
+    cropAngle=(float)(cropState.angle*0.017453292519943295);
+    cropFrameDismissed=cropState.hasDismissed&&cropState.dismissedDocId==cropActiveDocId()&&cropState.dismissedW==doc.w&&cropState.dismissedH==doc.h;
+}
+static void cropSyncLegacyToState(){
+    const bool rectChanged=!cropState.hasRect||
+        std::fabs((float)cropState.rect[0]-cropR[0])>1e-4f||std::fabs((float)cropState.rect[1]-cropR[1])>1e-4f||
+        std::fabs((float)cropState.rect[2]-cropR[2])>1e-4f||std::fabs((float)cropState.rect[3]-cropR[3])>1e-4f;
+    if(cropPending&&rectChanged&&cropState.defaultFrame)cropState.defaultFrame=false;
+    cropState.hasRect=cropPending;
+    for(int i=0;i<4;++i)cropState.rect[i]=cropR[i];
+    cropState.angle=Crop::normalizedAngle((double)cropAngle*57.29577951308232);
+    if(cropFrameDismissed&&!cropPending){
+        cropState.hasDismissed=true;cropState.dismissedDocId=cropActiveDocId();cropState.dismissedW=doc.w;cropState.dismissedH=doc.h;
+    }else if(!cropFrameDismissed){
+        cropState.hasDismissed=false;
+    }
+}
+static std::optional<double> cropPresetRatioOpt(){
+    const float a=cropAspect();
+    if(a>0.0f&&std::isfinite(a))return (double)a;
+    return std::nullopt;
+}
+static bool cropHasOutputSize(){
+    int w=0,h=0;float ppi=0;cropSizeTarget(w,h,ppi);
+    return w>0&&h>0;
+}
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs frame / default_rect)
+static void cropEnsureDefaultFrame(){
+    std::array<int,4> sb={0,0,0,0};
+    const bool hasSel=cropSelectionBounds(sb);
+    cropSyncLegacyToState();
+    if(Crop::ensureDefaultFrame(cropState,tool==T_CROP,cropActiveTabIdx(),cropActiveDocId(),doc.w,doc.h,hasSel,sb,cropPresetRatioOpt(),cropHasOutputSize())){
+        cropSyncStateToLegacy();
+        syncCropView();
+    }
+}
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs reset)
+static void cropResetFrame(){
+    cropSyncLegacyToState();
+    std::array<int,4> sb={0,0,0,0};
+    const bool hasSel=cropSelectionBounds(sb);
+    const CropSnapshot before=cropSnapshot();
+    if(Crop::resetFrame(cropState,tool==T_CROP,cropActiveTabIdx(),cropActiveDocId(),doc.w,doc.h,hasSel,sb,cropPresetRatioOpt(),cropHasOutputSize())){
+        cropSyncStateToLegacy();
+        straightenArmed=false;straightenLine=false;cropMoveImage=false;cropDragPart=-1;
+        cropHistoryRecord(cropUndo,cropRedo,before,cropSnapshot());
+        syncCropView();
+        if(!cropClassicMode&&cropAutoCenter)centerCropAtScreen(ImVec2(canvasPos.x+canvasSize.x*.5f,canvasPos.y+canvasSize.y*.5f));
+    }
+}
+static void cropClearHistory();
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs cancel_stale)
+static void cropCancelStale(){
+    cropSyncLegacyToState();
+    const std::optional<int> activeId=noDoc?std::nullopt:std::optional<int>(cropActiveDocId());
+    if(Crop::cancelStale(cropState,activeId)){
+        if(!cropClassicMode)viewRotation=0.0f;
+        cropSyncStateToLegacy();
+        cropClearHistory();
+        cropDragPart=-1;cropMoveImage=false;straightenArmed=false;straightenLine=false;
+    }
+}
 static void cropApplyHistorySnapshot(const CropSnapshot& s){
     const ImVec2 boxScreen=toScreen((cropR[0]+cropR[2])*.5f,(cropR[1]+cropR[3])*.5f);
     std::copy(s.begin(),s.begin()+4,cropR);cropAngle=s[4];cropPending=s[5]!=0;straightenLine=false;cropMoveImage=false;cropDragPart=-1;syncCropView();
+    cropState.hasRect=cropPending;
+    for(int i=0;i<4;++i)cropState.rect[i]=cropR[i];
+    cropState.angle=Crop::normalizedAngle((double)cropAngle*57.29577951308232);
+    const bool wholeCanvas=cropPending&&std::fabs(cropR[0])<1e-3f&&std::fabs(cropR[1])<1e-3f&&std::fabs(cropR[2]-(float)doc.w)<1e-3f&&std::fabs(cropR[3]-(float)doc.h)<1e-3f&&std::fabs(cropAngle)<1e-4f;
+    cropState.defaultFrame=wholeCanvas;
+    cropState.editing=cropPending&&!wholeCanvas;
     if(!cropClassicMode&&s[5]!=0)centerCropAtScreen(boxScreen);fitNext=true;
 }
 static bool cropHistoryActive(){return tool==T_CROP&&cropPending&&(!cropUndo.empty()||!cropRedo.empty());}
@@ -277,10 +370,19 @@ static bool cropHistoryMove(bool redo){
     CropSnapshot current=cropSnapshot();if(!cropHistoryStep(cropUndo,cropRedo,redo,current))return false;
     cropApplyHistorySnapshot(current);return true;
 }
-static void cropClearHistory(){cropUndo.clear();cropRedo.clear();cropPressSnapshotValid=false;}
-static bool cropRestoreFrame(){std::array<float,4> rect={cropR[0],cropR[1],cropR[2],cropR[3]};
-    if(!cropRestoreFrameState(cropPending,cropFrameDismissed,rect,(float)doc.w,(float)doc.h))return false;
-    std::copy(rect.begin(),rect.end(),cropR);cropAngle=0;syncCropView();return true;
+static void cropClearHistory(){cropUndo.clear();cropRedo.clear();cropPressSnapshotValid=false;Crop::clearHistory(cropState);}
+static bool cropRestoreFrame(){
+    std::array<int,4> sb={0,0,0,0};
+    const bool hasSel=cropSelectionBounds(sb);
+    std::array<double,4> rect{};bool fromSel=false;
+    if(cropPending||!Crop::defaultRect(doc.w,doc.h,hasSel,sb,rect,fromSel))return false;
+    for(int i=0;i<4;++i)cropR[i]=(float)rect[i];
+    cropPending=true;cropFrameDismissed=false;cropAngle=0;
+    cropState.hasRect=true;cropState.rect=rect;cropState.angle=0;cropState.defaultFrame=true;
+    cropState.frameFromSelection=fromSel;cropState.hasDismissed=false;cropState.editing=false;
+    cropState.hasDoc=true;cropState.docId=cropActiveDocId();
+    syncCropView();
+    return true;
 }
 static void centerCropAtScreen(ImVec2 screen){
     const float cx=(cropR[0]+cropR[2])*.5f,cy=(cropR[1]+cropR[3])*.5f;
@@ -334,6 +436,8 @@ struct Tab {
 static int tabIds = 1;
 static std::vector<Tab> tabs(1, Tab{1});                 // tabs[curTab] is empty while it's the active one
 static int curTab = 0, tabPick = -1, tabClose = -1;   // tabPick: ImGui has to be told which tab shows; tabClose: asked first
+static int cropActiveDocId(){return (curTab>=0&&curTab<(int)tabs.size())?tabs[curTab].id:0;}
+static int cropActiveTabIdx(){return curTab;}
 static bool jobRunning();
 static void setTitle();
 
@@ -355,6 +459,8 @@ static void loadTab(int i) {
     docVersion++; selVersion++; thumbVersion = -1; antsVersion = -1;
     lasso.clear(); poly.clear(); stroke = Stroke(); dragging = panning = false;
     tabPick = i;
+    cropCancelStale();
+    if (!noDoc && tool == T_CROP) cropEnsureDefaultFrame();
     setTitle();
 }
 
@@ -379,6 +485,7 @@ static void closeTab(int i) {
     if (i != curTab && !switchTab(i)) return;
     if (tabs.size() == 1) {                      // the last one: back to the empty start
         doc = newDoc(1600, 1000, true); hist = History(); noDoc = true;
+        cropCancelStale();
         dirty = {0, 0, doc.w, doc.h}; texW = -1; docVersion++; selVersion++; thumbVersion = -1; fitNext = true;
         setTitle();
         return;
@@ -433,6 +540,58 @@ static void uploadView() {
     glTexSubImage2D(GL_TEXTURE_2D, 0, dirty.x0, dirty.y0, dirty.x1 - dirty.x0, dirty.y1 - dirty.y0, GL_RGBA, GL_UNSIGNED_BYTE, view.at(dirty.x0, dirty.y0));
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     dirty = {0, 0, 0, 0};
+}
+
+// after PhotoCraft (crates/ui-egui/src/canvas/paint.rs draw_beyond_canvas): composite all layers' pixels
+// extending outside the canvas (e.g. from a non-destructive crop or moved layer) into a cached texture.
+static Rect cropRevealBounds() {
+    Rect b = {0, 0, doc.w, doc.h};
+    for (const Layer& l : doc.layers) {
+        if (!l.visible || l.opacity <= 0.0f || l.isAdjust() || l.isFill()) continue;
+        if (l.img.w > 0 && l.img.h > 0) {
+            b.x0 = std::min(b.x0, l.x);
+            b.y0 = std::min(b.y0, l.y);
+            b.x1 = std::max(b.x1, l.x + l.img.w);
+            b.y1 = std::max(b.y1, l.y + l.img.h);
+        }
+    }
+    return b;
+}
+static bool uploadCropBeyond() {
+    const Rect ext = cropRevealBounds();
+    if (ext.x0 >= 0 && ext.y0 >= 0 && ext.x1 <= doc.w && ext.y1 <= doc.h) {
+        cropBeyondRect = {0, 0, doc.w, doc.h};
+        return false;
+    }
+    if (cropBeyondTex && cropBeyondVer == docVersion && cropBeyondRect.x0 == ext.x0 && cropBeyondRect.y0 == ext.y0 &&
+        cropBeyondRect.x1 == ext.x1 && cropBeyondRect.y1 == ext.y1) {
+        return true;
+    }
+    const int ew = ext.x1 - ext.x0, eh = ext.y1 - ext.y0;
+    const int k = std::max(1, (std::max(ew, eh) + 2047) / 2048);
+    const int tw = std::max(1, (ew + k - 1) / k), th = std::max(1, (eh + k - 1) / k);
+    Doc shifted;
+    shifted.w = ew; shifted.h = eh; shifted.active = doc.active;
+    shifted.groups = doc.groups;
+    shifted.layers = doc.layers;
+    for (Layer& l : shifted.layers) { l.x -= ext.x0; l.y -= ext.y0; }
+    Image full(ew, eh);
+    composite(shifted, full, {0, 0, ew, eh}, false);
+    Image out = (k == 1) ? std::move(full) : Image(tw, th);
+    if (k > 1) {
+        for (int y = 0; y < th; ++y) {
+            const int sy = std::min(eh - 1, y * k + k / 2);
+            for (int x = 0; x < tw; ++x) {
+                const int sx = std::min(ew - 1, x * k + k / 2);
+                memcpy(out.at(x, y), full.at(sx, sy), 4);
+            }
+        }
+    }
+    if (cropBeyondTex) glDeleteTextures(1, &cropBeyondTex);
+    cropBeyondTex = makeTex(out.w, out.h, out.px.data(), false, false);
+    cropBeyondW = out.w; cropBeyondH = out.h;
+    cropBeyondRect = ext; cropBeyondVer = docVersion;
+    return true;
 }
 
 // a small picture of a layer (or its mask), on the checkerboard
@@ -538,8 +697,11 @@ static void setTitle() {
 
 static void fresh() {
     noDoc = false;
+    Crop::cancel(cropState);
+    cropState.hasDismissed=false;
     cropFrameDismissed=false;cropClearHistory();cropAngle=0;viewRotation=0;
-    cropPending=tool==T_CROP;if(cropPending){cropR[0]=cropR[1]=0;cropR[2]=(float)doc.w;cropR[3]=(float)doc.h;}
+    cropPending=false;
+    if(tool==T_CROP)cropEnsureDefaultFrame();
     layerSelection.clear(); layerRangeAnchor = -1; activeGroupId = 0;
     hist = History();
     showMask = false; dirty = {0, 0, doc.w, doc.h}; texW = -1;
@@ -1828,32 +1990,41 @@ static void cropImageMoveTo(ImVec2 screen){
     cropR[0]=cropBase[0]+dx;cropR[2]=cropBase[2]+dx;cropR[1]=cropBase[1]+dy;cropR[3]=cropBase[3]+dy;
     origin=ImVec2(cropMoveOrigin.x-dx*zoom,cropMoveOrigin.y-dy*zoom);
 }
-// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs): arrow keys nudge the frame in
-// screen space, while the default mode keeps the frame fixed and moves the image beneath it.
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs nudge): arrow keys nudge the frame 1 px
+// (Shift 10 px); in default mode the image moves under the screen-fixed box instead.
 static void nudgeCrop(float screenX,float screenY,bool large){
     const float step=large?10.0f:1.0f;
+    cropSyncLegacyToState();
+    cropState.defaultFrame=false;
+    cropState.editing=true;
     if(!cropClassicMode){
         const ImVec2 center=toScreen((cropR[0]+cropR[2])*.5f,(cropR[1]+cropR[3])*.5f);
         std::copy(cropR,cropR+4,cropBase);
         beginCropImageMove(center);
         cropImageMoveTo(ImVec2(center.x+screenX*step,center.y+screenY*step));
         cropMoveImage=false;
+        for(int i=0;i<4;++i)cropState.rect[i]=cropR[i];
     }else{
         const float a=viewRotation*.017453292519943295f,cs=std::cos(a),sn=std::sin(a);
         const float dx=(cs*screenX+sn*screenY)*step/std::max(.01f,zoom);
         const float dy=(-sn*screenX+cs*screenY)*step/std::max(.01f,zoom);
-        const float w=cropR[2]-cropR[0],h=cropR[3]-cropR[1];
-        const float minX=std::min(cropR[0],cropR[2]),maxX=std::max(cropR[0],cropR[2]);
-        const float minY=std::min(cropR[1],cropR[3]),maxY=std::max(cropR[1],cropR[3]);
-        const float sx=std::clamp(dx,-minX,(float)doc.w-maxX),sy=std::clamp(dy,-minY,(float)doc.h-maxY);
-        cropR[0]+=sx;cropR[2]+=sx;cropR[1]+=sy;cropR[3]+=sy;
+        if(std::isfinite(dx)&&std::isfinite(dy)){
+            cropR[0]+=dx;cropR[2]+=dx;cropR[1]+=dy;cropR[3]+=dy;
+            for(int i=0;i<4;++i)cropState.rect[i]=cropR[i];
+        }
     }
 }
-// after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs): X swaps the frame and output axes.
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs swap_orientation): X swaps the frame
+// orientation about its centre, keeping its angle, and swaps W/H or ratio with it.
 static void swapCropOrientation(){
-    const float cx=(cropR[0]+cropR[2])*.5f,cy=(cropR[1]+cropR[3])*.5f;
-    const float hw=(cropR[2]-cropR[0])*.5f,hh=(cropR[3]-cropR[1])*.5f;
-    cropR[0]=cx-hh;cropR[2]=cx+hh;cropR[1]=cy-hw;cropR[3]=cy+hw;
+    cropSyncLegacyToState();
+    const std::array<double,4> cur={cropR[0],cropR[1],cropR[2],cropR[3]};
+    const auto sw=Crop::swapped(cur);
+    if(sw!=cur&&Crop::rectFinite(sw)){
+        for(int i=0;i<4;++i){cropR[i]=(float)sw[i];cropState.rect[i]=sw[i];}
+        cropState.defaultFrame=false;
+        cropState.editing=true;
+    }
     const std::string value=cropWidth;strcpy_s(cropWidth,cropHeight);strcpy_s(cropHeight,value.c_str());
     syncCropView();
     if(!cropClassicMode&&cropAutoCenter)centerCropAtScreen(ImVec2(canvasPos.x+canvasSize.x*.5f,canvasPos.y+canvasSize.y*.5f));
@@ -2014,109 +2185,213 @@ static void objectSelect(float ax, float ay, float bx, float by) {
     for (int y = 0; y < crop.h; ++y) memcpy(&region[(size_t)(y + y0) * doc.w + x0], &m[(size_t)y * crop.w], crop.w);
     finishShape(region, modeFromKeys(), "Object Selection");
 }
+// after PhotoCraft (crates/ui-egui/src/canvas/gesture.rs commit_crop)
 static void applyCrop() {
+    cropSyncLegacyToState();
     if (!cropPending) return;
-    cropFrameDismissed=true;
+    const bool wasDefault = cropState.defaultFrame;
+    const bool hasOutSize = cropHasOutputSize();
+    const bool wholeCanvas = std::fabs(cropR[0]) < 1e-3f && std::fabs(cropR[1]) < 1e-3f &&
+                             std::fabs(cropR[2] - (float)doc.w) < 1e-3f && std::fabs(cropR[3] - (float)doc.h) < 1e-3f;
+    cropDragPart = -1;
+    cropMoveImage = false;
+    cropSpacePanning = false;
+    cropState.drag = Crop::Drag{};
+    cropState.editing = false;
+    cropState.defaultFrame = false;
+    cropState.frameFromSelection = false;
     cropClearHistory();
-    if(std::fabs(cropAngle)>0.001f) {
-        const float cx=(cropR[0]+cropR[2])*.5f,cy=(cropR[1]+cropR[3])*.5f,cs=std::cos(cropAngle),sn=std::sin(cropAngle);
-        const float x0=std::min(cropR[0],cropR[2]),x1=std::max(cropR[0],cropR[2]),y0=std::min(cropR[1],cropR[3]),y1=std::max(cropR[1],cropR[3]);
-        auto turn=[&](float x,float y){const float dx=x-cx,dy=y-cy;return ImVec2(cx+cs*dx-sn*dy,cy+sn*dx+cs*dy);};
-        const ImVec2 q[4]={turn(x0,y0),turn(x1,y0),turn(x1,y1),turn(x0,y1)};
-        const float quad[8]={q[0].x,q[0].y,q[1].x,q[1].y,q[2].x,q[2].y,q[3].x,q[3].y};
-        cropPending=false; cropAngle=0; viewRotation=0; pcropSet(quad); applyPerspectiveCrop(); return;
+    // Untouched default frame covering the whole canvas with no rotation or output size does nothing (#1789).
+    if (wasDefault && wholeCanvas && std::fabs(cropAngle) <= 0.001f && !hasOutSize) {
+        cropPending = false;
+        cropState.hasRect = false;
+        viewRotation = 0.0f;
+        Crop::hideFrame(cropState, tool == T_CROP, cropActiveDocId(), doc.w, doc.h);
+        cropFrameDismissed = cropState.hasDismissed;
+        return;
     }
-    Rect r{(int)std::lround(std::min(cropR[0], cropR[2])), (int)std::lround(std::min(cropR[1], cropR[3])), (int)std::lround(std::max(cropR[0], cropR[2])), (int)std::lround(std::max(cropR[1], cropR[3]))};
-    cropPending = false; viewRotation=0;
-    r = r.clip(doc.w, doc.h);
-    if (r.empty()) return;
-    int outW=0,outH=0;float outPpi=doc.dpi;cropSizeTarget(outW,outH,outPpi);
-    remember("Crop"); cropCanvas(doc, r, cropDelete);
+    if (std::fabs(cropAngle) > 0.001f) {
+        const double deg = Crop::normalizedAngle((double)cropAngle * 57.29577951308232);
+        const auto q = Crop::corners({(double)std::min(cropR[0], cropR[2]), (double)std::min(cropR[1], cropR[3]),
+                                      (double)std::max(cropR[0], cropR[2]), (double)std::max(cropR[1], cropR[3])}, deg);
+        const float quad[8] = {(float)q[0][0], (float)q[0][1], (float)q[1][0], (float)q[1][1],
+                               (float)q[2][0], (float)q[2][1], (float)q[3][0], (float)q[3][1]};
+        cropPending = false; cropAngle = 0; viewRotation = 0;
+        cropState.hasRect = false; cropState.angle = 0.0;
+        pcropSet(quad); applyPerspectiveCrop();
+        Crop::hideFrame(cropState, tool == T_CROP, cropActiveDocId(), doc.w, doc.h);
+        cropFrameDismissed = cropState.hasDismissed;
+        return;
+    }
+    const double x0 = std::min((double)cropR[0], (double)cropR[2]);
+    const double y0 = std::min((double)cropR[1], (double)cropR[3]);
+    const double x1 = std::max((double)cropR[0], (double)cropR[2]);
+    const double y1 = std::max((double)cropR[1], (double)cropR[3]);
+    const int rx = (int)std::lround(x0), ry = (int)std::lround(y0);
+    const int rw = std::max(1, (int)std::lround(x1 - x0)), rh = std::max(1, (int)std::lround(y1 - y0));
+    Rect r{rx, ry, rx + rw, ry + rh};
+    cropPending = false; viewRotation = 0;
+    cropState.hasRect = false; cropState.angle = 0.0;
+    int outW = 0, outH = 0; float outPpi = doc.dpi; cropSizeTarget(outW, outH, outPpi);
+    remember("Crop");
+    cropCanvas(doc, r, cropDelete, bgc, cropContentAware);
     for (Slice& s : doc.slices) {
         s.rect = {std::max(s.rect.x0, r.x0) - r.x0, std::max(s.rect.y0, r.y0) - r.y0,
                   std::min(s.rect.x1, r.x1) - r.x0, std::min(s.rect.y1, r.y1) - r.y0};
     }
     doc.slices.erase(std::remove_if(doc.slices.begin(), doc.slices.end(), [](const Slice& s) { return s.rect.empty(); }), doc.slices.end());
-    if(outW>0&&outH>0){resizeImage(doc,outW,outH);doc.dpi=outPpi;}
-    else if(std::strtof(cropResolution,nullptr)>0)doc.dpi=outPpi;
+    if (outW > 0 && outH > 0) { resizeImage(doc, outW, outH); doc.dpi = outPpi; }
+    else if (std::strtof(cropResolution, nullptr) > 0) doc.dpi = outPpi;
+    Crop::hideFrame(cropState, tool == T_CROP, cropActiveDocId(), doc.w, doc.h);
+    cropFrameDismissed = cropState.hasDismissed;
     sliceActive = -1;
     changed(); selChanged(); fitNext = true;
 }
 
-// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs pointer hit and resize): handles stay
-// a fixed screen size, the interior moves the frame, and a press outside starts a new frame.
-static void cropBegin(ImVec2 p) {
-    cropSpacePanning=false;
-    if(!cropPending)cropRestoreFrame();
-    cropPressSnapshot=cropSnapshot();cropPressSnapshotValid=true;
-    const float x0=std::min(cropR[0],cropR[2]), x1=std::max(cropR[0],cropR[2]);
-    const float y0=std::min(cropR[1],cropR[3]), y1=std::max(cropR[1],cropR[3]);
-    const float cx=(x0+x1)*.5f, cy=(y0+y1)*.5f, cs=std::cos(cropAngle), sn=std::sin(cropAngle);
-    auto turn=[&](ImVec2 v){const float dx=v.x-cx,dy=v.y-cy;return ImVec2(cx+cs*dx-sn*dy,cy+sn*dx+cs*dy);};
-    const ImVec2 h[8]={turn({x0,y0}),turn({(x0+x1)*.5f,y0}),turn({x1,y0}),turn({x1,(y0+y1)*.5f}),turn({x1,y1}),turn({(x0+x1)*.5f,y1}),turn({x0,y1}),turn({x0,(y0+y1)*.5f})};
-    cropDragPart=-1; const float radius=10.0f/std::max(.01f,zoom);
-    for(int i=0;i<8;++i) if(std::hypot(p.x-h[i].x,p.y-h[i].y)<=radius) { cropDragPart=i; break; }
-    const float lx=cx+cs*(p.x-cx)+sn*(p.y-cy), ly=cy-sn*(p.x-cx)+cs*(p.y-cy);
-    if(cropDragPart<0 && lx>=x0 && lx<=x1 && ly>=y0 && ly<=y1) cropDragPart=8;
-    std::copy(cropR,cropR+4,cropBase); cropDragStart=p;
-    if(cropDragPart<0 && cropPending) {
-        const float edgeDist=std::min({std::fabs(lx-x0),std::fabs(lx-x1),std::fabs(ly-y0),std::fabs(ly-y1)});
-        if(edgeDist>4/std::max(.01f,zoom) && edgeDist<28/std::max(.01f,zoom)) {
-            cropDragPart=10; cropRotateStart=std::atan2(p.y-cy,p.x-cx);
-        }
+static int cropHitToPart(Crop::Hit h) {
+    if (h.kind != Crop::HitKind::Handle) return -1;
+    if (h.hx == -1 && h.hy == -1) return 0;
+    if (h.hx ==  0 && h.hy == -1) return 1;
+    if (h.hx ==  1 && h.hy == -1) return 2;
+    if (h.hx ==  1 && h.hy ==  0) return 3;
+    if (h.hx ==  1 && h.hy ==  1) return 4;
+    if (h.hx ==  0 && h.hy ==  1) return 5;
+    if (h.hx == -1 && h.hy ==  1) return 6;
+    if (h.hx == -1 && h.hy ==  0) return 7;
+    return -1;
+}
+static std::pair<int, int> cropPartToHandle(int part) {
+    switch (part) {
+    case 0: return {-1, -1}; case 1: return { 0, -1}; case 2: return { 1, -1}; case 3: return { 1,  0};
+    case 4: return { 1,  1}; case 5: return { 0,  1}; case 6: return {-1,  1}; case 7: return {-1,  0};
+    default: return {0, 0};
     }
-    if(cropDragPart<0) { cropDragPart=9; cropR[0]=cropR[2]=p.x; cropR[1]=cropR[3]=p.y; }
-    cropResizeCenterScreen=toScreen(cx,cy);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs begin_drag): handles use 8 screen px reach
+// along full edges (shrunk inside for tiny frames); inside the untouched default frame draws a new
+// frame, inside an edited frame moves it (or the image in default mode), and outside rotates.
+static void cropBegin(ImVec2 p) {
+    cropSpacePanning = false;
+    if (cropState.dragMoved) cropState.defaultFrame = false;
+    cropSyncLegacyToState();
+    if (!cropPending) cropRestoreFrame();
+    cropState.editing = true;
+    cropState.dragMoved = false;
+    cropState.hasDoc = true;
+    cropState.docId = cropActiveDocId();
+    cropPressSnapshot = cropSnapshot();
+    cropPressSnapshotValid = true;
+    const float x0 = std::min(cropR[0], cropR[2]), x1 = std::max(cropR[0], cropR[2]);
+    const float y0 = std::min(cropR[1], cropR[3]), y1 = std::max(cropR[1], cropR[3]);
+    const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+    const double deg = Crop::normalizedAngle((double)cropAngle * 57.29577951308232);
+    const Crop::Hit h = cropPending
+        ? Crop::hitTurned({(double)x0, (double)y0, (double)x1, (double)y1}, deg, {(double)p.x, (double)p.y}, Crop::tolerance(zoom))
+        : Crop::Hit{Crop::HitKind::Outside, 0, 0};
+    std::copy(cropR, cropR + 4, cropBase);
+    cropDragStart = p;
+    cropDragPart = -1;
+    if (cropPending && h.kind == Crop::HitKind::Handle) {
+        cropDragPart = cropHitToPart(h);
+        cropState.drag.kind = Crop::DragKind::Resize;
+        cropState.drag.hx = h.hx; cropState.drag.hy = h.hy;
+        cropState.drag.start = {p.x, p.y};
+        cropState.drag.rect = {x0, y0, x1, y1};
+    } else if (cropPending && h.kind == Crop::HitKind::Inside && !cropState.defaultFrame) {
+        cropDragPart = 8;
+        cropState.drag.kind = cropClassicMode ? Crop::DragKind::Move : Crop::DragKind::MoveImage;
+        cropState.drag.start = {p.x, p.y};
+        cropState.drag.rect = {x0, y0, x1, y1};
+    } else if (cropPending && h.kind == Crop::HitKind::Outside) {
+        cropDragPart = 10;
+        cropRotateStart = std::atan2(p.y - cy, p.x - cx);
+        cropState.drag.kind = cropClassicMode ? Crop::DragKind::Rotate : Crop::DragKind::TurnImage;
+        cropState.drag.center = {cx, cy};
+        cropState.drag.grab = cropRotateStart;
+        cropState.drag.from = deg;
+        cropState.drag.rect = {x0, y0, x1, y1};
+    } else {
+        cropDragPart = 9;
+        cropDrawHasPrev = cropPending;
+        std::copy(cropR, cropR + 4, cropDrawPrev);
+        cropDrawAnchor = cropDrawCur = cropDrawLast = p;
+        cropAngle = 0.0f;
+        cropState.angle = 0.0;
+        cropState.drag.kind = Crop::DragKind::Draw;
+        cropState.drag.anchor = {p.x, p.y};
+        cropState.drag.cur = {p.x, p.y};
+        cropState.drag.last = {p.x, p.y};
+        cropState.drag.hasPrev = cropPending;
+        cropState.drag.prev = {cropR[0], cropR[1], cropR[2], cropR[3]};
+    }
+    cropResizeCenterScreen = toScreen(cx, cy);
 }
 static float cropAspect();
-static void cropDragTo(ImVec2 p, bool snapAngle=false, bool centerResize=false) {
-    if(cropDragPart==10) {
-        const float cx=(cropBase[0]+cropBase[2])*.5f,cy=(cropBase[1]+cropBase[3])*.5f;
-        cropAngle=std::atan2(p.y-cy,p.x-cx)-cropRotateStart;
-        while(cropAngle>3.14159265f)cropAngle-=6.2831853f; while(cropAngle< -3.14159265f)cropAngle+=6.2831853f;
-        if(snapAngle) cropAngle=std::round(cropAngle/(15.0f*0.01745329252f))*(15.0f*0.01745329252f);
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs update / dragged_frame)
+static void cropDragTo(ImVec2 p, bool snapAngle = false, bool centerResize = false) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) return;
+    if (cropDragPart == 10) {
+        const std::array<double, 2> c = {(cropBase[0] + cropBase[2]) * 0.5, (cropBase[1] + cropBase[3]) * 0.5};
+        const double deg = Crop::turnedAngle(c, cropState.drag.grab, cropState.drag.from, {(double)p.x, (double)p.y}, snapAngle);
+        cropState.angle = deg;
+        cropAngle = (float)(deg * 0.017453292519943295);
+        if (deg != cropState.drag.from) cropState.dragMoved = true;
         syncCropView();
         return;
     }
-    const float dx=p.x-cropDragStart.x, dy=p.y-cropDragStart.y;
-    float x0=cropBase[0],y0=cropBase[1],x1=cropBase[2],y1=cropBase[3];
-    if(x0>x1)std::swap(x0,x1); if(y0>y1)std::swap(y0,y1);
-    const float bx0=x0,by0=y0,bx1=x1,by1=y1;
-    const bool centered=centerResize||(!cropClassicMode&&cropAutoCenter);
-    if(cropDragPart==9) { cropR[2]=p.x; cropR[3]=p.y; return; }
-    if(cropDragPart==8) { const float w=x1-x0,h=y1-y0; x0=std::clamp(x0+dx,0.0f,std::max(0.0f,(float)doc.w-w)); y0=std::clamp(y0+dy,0.0f,std::max(0.0f,(float)doc.h-h)); x1=x0+w;y1=y0+h; }
-    else {
-        if(cropDragPart==0||cropDragPart==6||cropDragPart==7)x0=std::clamp(x0+dx,0.0f,x1-1);
-        if(cropDragPart==1||cropDragPart==2||cropDragPart==3){}
-        if(cropDragPart==2||cropDragPart==3||cropDragPart==4)x1=std::clamp(x1+dx,x0+1,(float)doc.w);
-        if(cropDragPart==0||cropDragPart==1||cropDragPart==2)y0=std::clamp(y0+dy,0.0f,y1-1);
-        if(cropDragPart==4||cropDragPart==5||cropDragPart==6)y1=std::clamp(y1+dy,y0+1,(float)doc.h);
-        if(centered){
-            if(cropDragPart==0||cropDragPart==6||cropDragPart==7)x1=std::clamp(bx1-(x0-bx0),x0+1.0f,(float)doc.w);
-            else if(cropDragPart==2||cropDragPart==3||cropDragPart==4)x0=std::clamp(bx0-(x1-bx1),0.0f,x1-1.0f);
-            if(cropDragPart==0||cropDragPart==1||cropDragPart==2)y1=std::clamp(by1-(y0-by0),y0+1.0f,(float)doc.h);
-            else if(cropDragPart==4||cropDragPart==5||cropDragPart==6)y0=std::clamp(by0-(y1-by1),0.0f,y1-1.0f);
+    const std::optional<double> presetR = cropPresetRatioOpt();
+    const Crop::Modifiers mods{snapAngle, centerResize, false};
+    if (cropDragPart == 9) {
+        if (cropState.space) {
+            const float ddx = p.x - cropDrawLast.x, ddy = p.y - cropDrawLast.y;
+            cropDrawAnchor.x += ddx; cropDrawAnchor.y += ddy;
+            cropDrawCur.x += ddx; cropDrawCur.y += ddy;
+        } else {
+            cropDrawCur = p;
         }
-    }
-    float ratio=cropAspect();
-    if(ratio<=0&&snapAngle&&bx1>bx0&&by1>by0)ratio=(bx1-bx0)/(by1-by0);
-    if(cropDragPart>=0&&cropDragPart<8&&ratio>0&&std::isfinite(ratio)){
-        float w=x1-x0,h=y1-y0;
-        const bool horizontal=cropDragPart==3||cropDragPart==7;
-        const bool vertical=cropDragPart==1||cropDragPart==5;
-        const bool widthDrives=horizontal||(!vertical&&std::fabs((w-(bx1-bx0))/std::max(1.0f,bx1-bx0))>=std::fabs((h-(by1-by0))/std::max(1.0f,by1-by0)));
-        if(widthDrives)h=w/ratio;else w=h*ratio;
-        const float scale=std::min(1.0f,std::min((float)doc.w/std::max(1.0f,w),(float)doc.h/std::max(1.0f,h)));w*=scale;h*=scale;
-        if(centered){const float cx=(bx0+bx1)*.5f,cy=(by0+by1)*.5f;x0=cx-w*.5f;x1=cx+w*.5f;y0=cy-h*.5f;y1=cy+h*.5f;}
-        else {
-            if(cropDragPart==0||cropDragPart==6||cropDragPart==7){x1=bx1;x0=x1-w;}else if(cropDragPart==2||cropDragPart==3||cropDragPart==4){x0=bx0;x1=x0+w;}else{x0=(bx0+bx1-w)*.5f;x1=x0+w;}
-            if(cropDragPart==0||cropDragPart==1||cropDragPart==2){y1=by1;y0=y1-h;}else if(cropDragPart==4||cropDragPart==5||cropDragPart==6){y0=by0;y1=y0+h;}else{y0=(by0+by1-h)*.5f;y1=y0+h;}
+        cropDrawLast = p;
+        cropState.drag.anchor = {cropDrawAnchor.x, cropDrawAnchor.y};
+        cropState.drag.cur = {cropDrawCur.x, cropDrawCur.y};
+        cropState.drag.last = {cropDrawLast.x, cropDrawLast.y};
+        if (cropDrawAnchor.x != cropDrawCur.x || cropDrawAnchor.y != cropDrawCur.y) {
+            const auto r = Crop::drawn({cropDrawAnchor.x, cropDrawAnchor.y}, {cropDrawCur.x, cropDrawCur.y}, presetR, mods);
+            if (Crop::rectFinite(r)) {
+                for (int i = 0; i < 4; ++i) { cropR[i] = (float)r[i]; cropState.rect[i] = r[i]; }
+                cropPending = cropState.hasRect = true;
+                cropState.dragMoved = true;
+            }
         }
-        if(x0<0){x1-=x0;x0=0;}if(x1>doc.w){x0-=x1-doc.w;x1=(float)doc.w;}
-        if(y0<0){y1-=y0;y0=0;}if(y1>doc.h){y0-=y1-doc.h;y1=(float)doc.h;}
+        return;
     }
-    cropR[0]=x0;cropR[1]=y0;cropR[2]=x1;cropR[3]=y1;
-    if(cropDragPart>=0&&cropDragPart<8&&!cropClassicMode&&cropAutoCenter)centerCropAtScreen(cropResizeCenterScreen);
+    const double bx0 = std::min((double)cropBase[0], (double)cropBase[2]);
+    const double by0 = std::min((double)cropBase[1], (double)cropBase[3]);
+    const double bx1 = std::max((double)cropBase[0], (double)cropBase[2]);
+    const double by1 = std::max((double)cropBase[1], (double)cropBase[3]);
+    const std::array<double, 4> baseRect = {bx0, by0, bx1, by1};
+    if (cropDragPart == 8) {
+        const double dx = p.x - cropDragStart.x, dy = p.y - cropDragStart.y;
+        const std::array<double, 4> moved = {bx0 + dx, by0 + dy, bx1 + dx, by1 + dy};
+        if (Crop::rectFinite(moved)) {
+            for (int i = 0; i < 4; ++i) { cropR[i] = (float)moved[i]; cropState.rect[i] = moved[i]; }
+            if (moved != baseRect) cropState.dragMoved = true;
+        }
+        return;
+    }
+    if (cropDragPart >= 0 && cropDragPart < 8) {
+        const auto [hx, hy] = cropPartToHandle(cropDragPart);
+        const double deg = Crop::normalizedAngle((double)cropAngle * 57.29577951308232);
+        const bool centered = centerResize || (!cropClassicMode && cropAutoCenter);
+        const Crop::Modifiers rmods{snapAngle, centered, false};
+        const auto at = Crop::resizePoint(baseRect, deg, hx, hy, {cropDragStart.x, cropDragStart.y}, {p.x, p.y}, rmods, presetR.has_value());
+        const auto ratio = Crop::resizeRatio(baseRect, presetR, mods);
+        const auto nr = Crop::resizedTurned(baseRect, deg, hx, hy, {at[0] - cropDragStart.x, at[1] - cropDragStart.y}, ratio, centered);
+        if (Crop::rectFinite(nr)) {
+            for (int i = 0; i < 4; ++i) { cropR[i] = (float)nr[i]; cropState.rect[i] = nr[i]; }
+            if (nr != baseRect) cropState.dragMoved = true;
+        }
+        if (!cropClassicMode && cropAutoCenter) centerCropAtScreen(cropResizeCenterScreen);
+    }
 }
 static float cropLengthPx(const char* text, float dpi) {
     char* end=nullptr; const float v=std::strtof(text,&end); if(end==text||!std::isfinite(v)||v<=0)return 0;
@@ -2133,14 +2408,19 @@ static float cropAspect() {
     if(cropPreset>=3&&cropPreset<8)return ratios[cropPreset];
     return 0;
 }
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs apply_ratio / fit_frame)
 static void fitCropAspect() {
-    if(!cropPending)cropRestoreFrame();
-    const float a=cropAspect(); if(a<=0||!cropPending)return;
-    const float cx=(cropR[0]+cropR[2])*.5f,cy=(cropR[1]+cropR[3])*.5f;
-    float w=std::fabs(cropR[2]-cropR[0]),h=std::fabs(cropR[3]-cropR[1]);
-    if(w/std::max(1.0f,h)>a)w=h*a;else h=w/a;
-    if(w>doc.w){w=(float)doc.w;h=w/a;}if(h>doc.h){h=(float)doc.h;w=h*a;}
-    cropR[0]=std::clamp(cx-w*.5f,0.0f,std::max(0.0f,(float)doc.w-w));cropR[1]=std::clamp(cy-h*.5f,0.0f,std::max(0.0f,(float)doc.h-h));cropR[2]=cropR[0]+w;cropR[3]=cropR[1]+h;
+    if (!cropPending) cropRestoreFrame();
+    cropSyncLegacyToState();
+    const auto ratio = cropPresetRatioOpt();
+    if (!ratio || !cropPending) return;
+    if (cropState.defaultFrame && cropState.frameFromSelection && doc.w > 0 && doc.h > 0) {
+        cropState.rect = {0.0, 0.0, (double)doc.w, (double)doc.h};
+        cropState.frameFromSelection = false;
+    }
+    Crop::fitFrame(cropState, ratio, cropHasOutputSize());
+    cropSyncStateToLegacy();
+    syncCropView();
 }
 // after PhotoCraft (crates/ui-egui/src/tools/crop_size.rs front_image): use the active
 // document's pixel dimensions and express resolution in the unit the user already chose.
@@ -4251,15 +4531,42 @@ static void contentAwareFillSelection() {
 static bool insideSel(ImVec2 c) {
     return doc.hasSel() && c.x >= 0 && c.y >= 0 && c.x < doc.w && c.y < doc.h && doc.sel[(size_t)(int)c.y * doc.w + (int)c.x] > 127;
 }
+static bool cropTurnCursorActive = false;
+static ImVec2 cropTurnCursorPos(0, 0), cropTurnCursorToward(0, 0);
 static void canvasInput() {
     ImGuiIO& io = ImGui::GetIO();
     cropConsumedShortcutKey=0;
+    cropTurnCursorActive = false;
     const bool hovered = ImGui::IsItemHovered();
     const ImVec2 m = io.MousePos;
     const ImVec2 c = toCanvas(m);
     const bool space = ImGui::IsKeyDown(ImGuiKey_Space) && !io.WantTextInput;
-    const int t = space ? T_HAND : tool;
+    const bool cropDrawing = tool == T_CROP && dragging && cropDragPart == 9;
+    cropState.space = space;
+    const int t = (space && !cropDrawing) ? T_HAND : tool;
     typeHoverCursorKind = TypePathClick::None;
+    if (hovered && t == T_CROP && cropPending) {
+        cropSyncLegacyToState();
+        const Crop::CursorKind ck = Crop::cursorAt(cropState, true, straightenArmed || straightenLine || io.KeyCtrl,
+                                                   {c.x, c.y}, zoom, viewRotation, false);
+        switch (ck) {
+        case Crop::CursorKind::ResizeHorizontal: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW); break;
+        case Crop::CursorKind::ResizeVertical: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS); break;
+        case Crop::CursorKind::ResizeNwSe: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE); break;
+        case Crop::CursorKind::ResizeNeSw: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNESW); break;
+        case Crop::CursorKind::Move: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll); break;
+        case Crop::CursorKind::Turn:
+            if (const auto dir = Crop::turnCursorDir(cropState, true, straightenArmed || straightenLine || io.KeyCtrl, {c.x, c.y}, zoom)) {
+                const float rad = viewRotation * 0.017453292519943295f, cs = std::cos(rad), sn = std::sin(rad);
+                cropTurnCursorActive = true;
+                cropTurnCursorPos = m;
+                cropTurnCursorToward = ImVec2((float)(cs * (*dir)[0] - sn * (*dir)[1]), (float)(sn * (*dir)[0] + cs * (*dir)[1]));
+                ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+            }
+            break;
+        default: break;
+        }
+    }
     if (typePathDragPart >= 0 && (typePathDragTab != curTab || doc.active != typePathDragLayer || t != T_PEN || (penMode() != PN_PATHSEL && penMode() != PN_DIRECT))) typePathDragCancel();
     if (hovered && t == T_TYPE) {
         if (typeLayer >= 0 && typeLayer < (int)doc.layers.size() && doc.layers[typeLayer].isText() && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
@@ -4365,8 +4672,16 @@ static void canvasInput() {
         }
         case T_CROP:
             if(straightenArmed||io.KeyCtrl){straightenLine=true;straightenFit=straightenArmed;straightenStart=straightenEnd=c;}
-            else if (cropPending && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { applyCrop(); dragging = false; }
-            else {cropBegin(c);if(cropDragPart==8&&!cropClassicMode)beginCropImageMove(m);}
+            else {
+                cropSyncLegacyToState();
+                if (cropPending && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                    Crop::commitsAt(cropState, true, {c.x, c.y}, zoom)) {
+                    applyCrop(); dragging = false;
+                } else {
+                    cropBegin(c);
+                    if (cropDragPart == 8 && !cropClassicMode) beginCropImageMove(m);
+                }
+            }
             break;
         case T_PCROP:
             pcropDragPart = -1;
@@ -4723,9 +5038,36 @@ static void canvasInput() {
         case T_BRUSH: case T_ERASER: case T_PENCIL: case T_RETOUCH: strokeEnd(stroke); break;
         case T_CROP:
             if(straightenLine){straightenCrop(straightenStart,c,straightenFit);straightenLine=false;if(straightenFit)straightenArmed=false;}
-            else if (std::fabs(cropR[2] - cropR[0]) < 2 || std::fabs(cropR[3] - cropR[1]) < 2) cropPending = false;
-            else if(cropDragPart==9&&!cropClassicMode&&cropAutoCenter)centerCropAtScreen(ImVec2(canvasPos.x+canvasSize.x*.5f,canvasPos.y+canvasSize.y*.5f));
-            if(cropPressSnapshotValid){if(cropPending)cropHistoryRecord(cropUndo,cropRedo,cropPressSnapshot,cropSnapshot());cropPressSnapshotValid=false;}
+            else {
+                const std::array<double,4> curRect={std::min((double)cropR[0],(double)cropR[2]),std::min((double)cropR[1],(double)cropR[3]),
+                                                    std::max((double)cropR[0],(double)cropR[2]),std::max((double)cropR[1],(double)cropR[3])};
+                const bool ok = cropPending && Crop::sizeOk(curRect);
+                const bool dragDidChange = (cropDragPart == 10)
+                    ? (cropState.drag.from != Crop::angleOf(cropState))
+                    : cropState.dragMoved;
+                if (ok && dragDidChange) {
+                    cropState.defaultFrame = false;
+                }
+                if (!ok) {
+                    if (cropDragPart == 9) {
+                        cropPending = cropState.hasRect = cropDrawHasPrev;
+                        if (cropDrawHasPrev) {
+                            std::copy(cropDrawPrev, cropDrawPrev + 4, cropR);
+                            for (int i = 0; i < 4; ++i) cropState.rect[i] = cropR[i];
+                        }
+                    } else if (cropDragPart >= 0 && cropDragPart <= 8) {
+                        std::copy(cropBase, cropBase + 4, cropR);
+                        for (int i = 0; i < 4; ++i) cropState.rect[i] = cropR[i];
+                    }
+                } else if (cropDragPart == 9 && !cropClassicMode && cropAutoCenter) {
+                    centerCropAtScreen(ImVec2(canvasPos.x + canvasSize.x * 0.5f, canvasPos.y + canvasSize.y * 0.5f));
+                }
+                if (cropPressSnapshotValid) {
+                    if (cropPending) cropHistoryRecord(cropUndo, cropRedo, cropPressSnapshot, cropSnapshot());
+                    cropPressSnapshotValid = false;
+                }
+            }
+            cropState.drag = Crop::Drag{};
             cropMoveImage=false;cropDragPart=-1;cropSpacePanning=false; break;
         case T_PCROP:
             if (pcropDragPart == -1) {
@@ -4836,9 +5178,15 @@ static void canvasInput() {
     }
     if (t == T_CROP && cropPending && !dragging && dlg == D_NONE) {   // Enter crops, Escape lets it go
         if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) applyCrop();
-        else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) { cropPending = false;cropFrameDismissed=true;cropClearHistory();straightenArmed=false;straightenLine=false; }
+        else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            Crop::dismiss(cropState, true, cropActiveDocId(), doc.w, doc.h);
+            cropSyncStateToLegacy();
+            viewRotation = 0.0f;
+            cropClearHistory(); straightenArmed = false; straightenLine = false;
+        }
         else {
-            const bool defaultFrame=cropR[0]==0&&cropR[1]==0&&cropR[2]==doc.w&&cropR[3]==doc.h&&std::fabs(cropAngle)<.001f;
+            cropSyncLegacyToState();
+            const bool defaultFrame = cropState.defaultFrame;
             const int key=ImGui::IsKeyPressed(ImGuiKey_H)?(int)ImGuiKey_H:ImGui::IsKeyPressed(ImGuiKey_P)?(int)ImGuiKey_P:0;
             const int cropOption=cropOptionKeyAction(cropPending,defaultFrame,dragging,io.KeyShift,io.KeyAlt,io.KeyCtrl,io.KeySuper,key,cropClassicMode,cropShowArea);
             if(cropOption)cropConsumedShortcutKey=key;
@@ -4872,8 +5220,48 @@ static void drawCanvas() {
     dl->AddRectFilled(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y), C_BG);
     const ImVec2 a = toScreen(0, 0), b = toScreen((float)doc.w, 0), c = toScreen((float)doc.w, (float)doc.h), d = toScreen(0, (float)doc.h);
     dl->PushClipRect(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y), true);
+    // after PhotoCraft (crates/ui-egui/src/canvas/paint.rs draw_beyond_canvas): while editing a crop,
+    // show layers' pixels beyond the canvas and checkerboard out to the union of layer bounds and frame.
+    bool cropHasBeyond = false;
+    Rect cropShowBounds = {0, 0, doc.w, doc.h};
+    if (tool == T_CROP && cropPending) {
+        cropSyncLegacyToState();
+        if (Crop::showsBeyondCanvas(cropState, true)) {
+            const double deg = Crop::angleOf(cropState);
+            const auto tb = Crop::turnedBounds({std::min((double)cropR[0], (double)cropR[2]), std::min((double)cropR[1], (double)cropR[3]),
+                                                std::max((double)cropR[0], (double)cropR[2]), std::max((double)cropR[1], (double)cropR[3])}, deg);
+            const bool hasExtraPixels = uploadCropBeyond();
+            cropShowBounds = cropRevealBounds();
+            cropShowBounds.x0 = std::min(cropShowBounds.x0, (int)std::floor(tb[0]));
+            cropShowBounds.y0 = std::min(cropShowBounds.y0, (int)std::floor(tb[1]));
+            cropShowBounds.x1 = std::max(cropShowBounds.x1, (int)std::ceil(tb[2]));
+            cropShowBounds.y1 = std::max(cropShowBounds.y1, (int)std::ceil(tb[3]));
+            cropHasBeyond = cropShowBounds.x0 < 0 || cropShowBounds.y0 < 0 || cropShowBounds.x1 > doc.w || cropShowBounds.y1 > doc.h;
+            if (cropHasBeyond) {
+                const ImVec2 ea = toScreen((float)cropShowBounds.x0, (float)cropShowBounds.y0);
+                const ImVec2 eb = toScreen((float)cropShowBounds.x1, (float)cropShowBounds.y0);
+                const ImVec2 ec = toScreen((float)cropShowBounds.x1, (float)cropShowBounds.y1);
+                const ImVec2 ed = toScreen((float)cropShowBounds.x0, (float)cropShowBounds.y1);
+                dl->AddImageQuad((ImTextureID)(intptr_t)checkerTex, ea, eb, ec, ed,
+                                 ImVec2((float)cropShowBounds.x0 / 16.0f, (float)cropShowBounds.y0 / 16.0f),
+                                 ImVec2((float)cropShowBounds.x1 / 16.0f, (float)cropShowBounds.y0 / 16.0f),
+                                 ImVec2((float)cropShowBounds.x1 / 16.0f, (float)cropShowBounds.y1 / 16.0f),
+                                 ImVec2((float)cropShowBounds.x0 / 16.0f, (float)cropShowBounds.y1 / 16.0f));
+                if (hasExtraPixels && cropBeyondTex) {
+                    const ImVec2 ba = toScreen((float)cropBeyondRect.x0, (float)cropBeyondRect.y0);
+                    const ImVec2 bb = toScreen((float)cropBeyondRect.x1, (float)cropBeyondRect.y0);
+                    const ImVec2 bc = toScreen((float)cropBeyondRect.x1, (float)cropBeyondRect.y1);
+                    const ImVec2 bd = toScreen((float)cropBeyondRect.x0, (float)cropBeyondRect.y1);
+                    glBindTexture(GL_TEXTURE_2D, cropBeyondTex);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, zoom >= 2 ? GL_NEAREST : GL_LINEAR);
+                    dl->AddImageQuad((ImTextureID)(intptr_t)cropBeyondTex, ba, bb, bc, bd,
+                                     ImVec2(0, 0), ImVec2(1, 0), ImVec2(1, 1), ImVec2(0, 1));
+                }
+            }
+        }
+    }
     const ImVec2 uv0(0, 0), uv1((float)doc.w / 16, 0), uv2((float)doc.w / 16, (float)doc.h / 16), uv3(0, (float)doc.h / 16);
-    dl->AddImageQuad((ImTextureID)(intptr_t)checkerTex, a, b, c, d, uv0, uv1, uv2, uv3);
+    if (!cropHasBeyond) dl->AddImageQuad((ImTextureID)(intptr_t)checkerTex, a, b, c, d, uv0, uv1, uv2, uv3);
     glBindTexture(GL_TEXTURE_2D, viewTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, zoom >= 2 ? GL_NEAREST : GL_LINEAR);
     dl->AddImageQuad((ImTextureID)(intptr_t)viewTex, a, b, c, d, uv0, ImVec2(1, 0), ImVec2(1, 1), ImVec2(0, 1));
@@ -5182,11 +5570,13 @@ static void drawCanvas() {
             dl->AddCircle(io.MousePos, r, IM_COL32(255, 255, 255, 200), 48, 1.0f); dl->AddCircle(io.MousePos, r + 1, IM_COL32(0, 0, 0, 160), 48, 1.0f);
         }
     }
-    // the brush outline
-    if (tool == T_CROP && cropPending) {   // what's kept, the rest dimmed, thirds as a guide
-        const float x0 = std::clamp(std::min(cropR[0], cropR[2]), 0.0f, (float)doc.w), x1 = std::clamp(std::max(cropR[0], cropR[2]), 0.0f, (float)doc.w);
-        const float y0 = std::clamp(std::min(cropR[1], cropR[3]), 0.0f, (float)doc.h), y1 = std::clamp(std::max(cropR[1], cropR[3]), 0.0f, (float)doc.h);
-        const ImVec2 d0 = toScreen(0, 0), d1 = toScreen((float)doc.w, 0), d2 = toScreen((float)doc.w, (float)doc.h), d3 = toScreen(0, (float)doc.h);
+    // the crop frame, shield, guides, handles, readouts and curved turn cursor
+    if (tool == T_CROP && cropPending) {
+        const float x0 = std::min(cropR[0], cropR[2]), x1 = std::max(cropR[0], cropR[2]);
+        const float y0 = std::min(cropR[1], cropR[3]), y1 = std::max(cropR[1], cropR[3]);
+        const Rect sr = cropHasBeyond ? cropShowBounds : Rect{0, 0, doc.w, doc.h};
+        const ImVec2 d0 = toScreen((float)sr.x0, (float)sr.y0), d1 = toScreen((float)sr.x1, (float)sr.y0);
+        const ImVec2 d2 = toScreen((float)sr.x1, (float)sr.y1), d3 = toScreen((float)sr.x0, (float)sr.y1);
         const float cx=(x0+x1)*.5f,cy=(y0+y1)*.5f,cs=std::cos(cropAngle),sn=std::sin(cropAngle);
         auto turnCrop=[&](float x,float y){const float dx=x-cx,dy=y-cy;return toScreen(cx+cs*dx-sn*dy,cy+sn*dx+cs*dy);};
         const ImVec2 q0 = turnCrop(x0,y0), q1 = turnCrop(x1,y0), q2 = turnCrop(x1,y1), q3 = turnCrop(x0,y1);
@@ -5197,30 +5587,44 @@ static void drawCanvas() {
             const ImVec2 canvasQuad[4]={d0,d1,d2,d3};
             dl->AddConvexPolyFilled(canvasQuad,4,dim);
             struct CropShieldVertex{ImVec2 pos;float x,y;};
-            std::vector<CropShieldVertex> visible={{q0,cx+cs*(x0-cx)-sn*(y0-cy),cy+sn*(x0-cx)+cs*(y0-cy)},
-                {q1,cx+cs*(x1-cx)-sn*(y0-cy),cy+sn*(x1-cx)+cs*(y0-cy)},
-                {q2,cx+cs*(x1-cx)-sn*(y1-cy),cy+sn*(x1-cx)+cs*(y1-cy)},
-                {q3,cx+cs*(x0-cx)-sn*(y1-cy),cy+sn*(x0-cx)+cs*(y1-cy)}};
-            auto cross=[](ImVec2 a,ImVec2 b,ImVec2 p){return (b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x);};
-            float area=0;for(int i=0;i<4;++i)area+=canvasQuad[i].x*canvasQuad[(i+1)%4].y-canvasQuad[(i+1)%4].x*canvasQuad[i].y;
-            const float sign=area>=0?1.0f:-1.0f;
-            for(int edge=0;edge<4&&!visible.empty();++edge){
-                const ImVec2 a=canvasQuad[edge],b=canvasQuad[(edge+1)%4];std::vector<CropShieldVertex> clipped;
-                CropShieldVertex prev=visible.back();float pv=sign*cross(a,b,prev.pos);bool pin=pv>=-1e-4f;
-                for(const CropShieldVertex& cur:visible){const float cv=sign*cross(a,b,cur.pos);const bool cin=cv>=-1e-4f;
-                    if(cin!=pin){const float t=pv/(pv-cv);clipped.push_back({ImVec2(prev.pos.x+(cur.pos.x-prev.pos.x)*t,prev.pos.y+(cur.pos.y-prev.pos.y)*t),prev.x+(cur.x-prev.x)*t,prev.y+(cur.y-prev.y)*t});}
-                    if(cin)clipped.push_back(cur);prev=cur;pv=cv;pin=cin;
-                }visible.swap(clipped);
-            }
-            auto restoreTexture=[&](ImTextureID tex,bool checker){
-                if(visible.size()<3)return;
-                for(size_t i=1;i+1<visible.size();++i){const CropShieldVertex v[3]={visible[0],visible[i],visible[i+1]};ImVec2 pos[4]={v[0].pos,v[1].pos,v[2].pos,v[0].pos},uv[4];
-                    for(int j=0;j<3;++j)uv[j]=checker?ImVec2(v[j].x/16.0f,v[j].y/16.0f):ImVec2(v[j].x/std::max(1,doc.w),v[j].y/std::max(1,doc.h));uv[3]=uv[0];
+            auto clipToRect=[&](const Rect& targetRect,std::vector<CropShieldVertex>& out){
+                const ImVec2 rQuad[4]={toScreen((float)targetRect.x0,(float)targetRect.y0),toScreen((float)targetRect.x1,(float)targetRect.y0),
+                                       toScreen((float)targetRect.x1,(float)targetRect.y1),toScreen((float)targetRect.x0,(float)targetRect.y1)};
+                out={{q0,cx+cs*(x0-cx)-sn*(y0-cy),cy+sn*(x0-cx)+cs*(y0-cy)},
+                     {q1,cx+cs*(x1-cx)-sn*(y0-cy),cy+sn*(x1-cx)+cs*(y0-cy)},
+                     {q2,cx+cs*(x1-cx)-sn*(y1-cy),cy+sn*(x1-cx)+cs*(y1-cy)},
+                     {q3,cx+cs*(x0-cx)-sn*(y1-cy),cy+sn*(x0-cx)+cs*(y1-cy)}};
+                auto cross=[](ImVec2 p0,ImVec2 p1,ImVec2 p){return (p1.x-p0.x)*(p.y-p0.y)-(p1.y-p0.y)*(p.x-p0.x);};
+                float area=0;for(int i=0;i<4;++i)area+=rQuad[i].x*rQuad[(i+1)%4].y-rQuad[(i+1)%4].x*rQuad[i].y;
+                const float sign=area>=0?1.0f:-1.0f;
+                for(int edge=0;edge<4&&!out.empty();++edge){
+                    const ImVec2 ea=rQuad[edge],eb=rQuad[(edge+1)%4];std::vector<CropShieldVertex> clipped;
+                    CropShieldVertex prev=out.back();float pv=sign*cross(ea,eb,prev.pos);bool pin=pv>=-1e-4f;
+                    for(const CropShieldVertex& cur:out){const float cv=sign*cross(ea,eb,cur.pos);const bool cin=cv>=-1e-4f;
+                        if(cin!=pin){const float t=pv/(pv-cv);clipped.push_back({ImVec2(prev.pos.x+(cur.pos.x-prev.pos.x)*t,prev.pos.y+(cur.pos.y-prev.pos.y)*t),prev.x+(cur.x-prev.x)*t,prev.y+(cur.y-prev.y)*t});}
+                        if(cin)clipped.push_back(cur);prev=cur;pv=cv;pin=cin;
+                    }out.swap(clipped);
+                }
+            };
+            auto restoreQuad=[&](const std::vector<CropShieldVertex>& poly,ImTextureID tex,float ox,float oy,float sx,float sy){
+                if(poly.size()<3)return;
+                for(size_t i=1;i+1<poly.size();++i){const CropShieldVertex v[3]={poly[0],poly[i],poly[i+1]};ImVec2 pos[4]={v[0].pos,v[1].pos,v[2].pos,v[0].pos},uv[4];
+                    for(int j=0;j<3;++j)uv[j]=ImVec2((v[j].x-ox)/sx,(v[j].y-oy)/sy);uv[3]=uv[0];
                     dl->AddImageQuad(tex,pos[0],pos[1],pos[2],pos[3],uv[0],uv[1],uv[2],uv[3]);
                 }
             };
-            restoreTexture((ImTextureID)(intptr_t)checkerTex,true);
-            restoreTexture((ImTextureID)(intptr_t)viewTex,false);
+            std::vector<CropShieldVertex> visShow;
+            clipToRect(sr,visShow);
+            restoreQuad(visShow,(ImTextureID)(intptr_t)checkerTex,0.0f,0.0f,16.0f,16.0f);
+            if(cropHasBeyond&&cropBeyondTex&&(cropBeyondRect.x0<0||cropBeyondRect.y0<0||cropBeyondRect.x1>doc.w||cropBeyondRect.y1>doc.h)){
+                std::vector<CropShieldVertex> visBeyond;
+                clipToRect(cropBeyondRect,visBeyond);
+                restoreQuad(visBeyond,(ImTextureID)(intptr_t)cropBeyondTex,(float)cropBeyondRect.x0,(float)cropBeyondRect.y0,
+                            (float)std::max(1,cropBeyondRect.x1-cropBeyondRect.x0),(float)std::max(1,cropBeyondRect.y1-cropBeyondRect.y0));
+            }
+            std::vector<CropShieldVertex> visCanvas;
+            clipToRect({0,0,doc.w,doc.h},visCanvas);
+            restoreQuad(visCanvas,(ImTextureID)(intptr_t)viewTex,0.0f,0.0f,(float)std::max(1,doc.w),(float)std::max(1,doc.h));
         }
         const ImVec2 outline[4] = {q0,q1,q2,q3}; dl->AddPolyline(outline, 4, IM_COL32(255, 255, 255, 230), ImDrawFlags_Closed, 1.5f);
         if (cropOverlayShow == 1 || (cropOverlayShow == 0 && dragging)) {
@@ -5249,6 +5653,19 @@ static void drawCanvas() {
         }
         const ImVec2 handles[8]={q0,ImVec2((q0.x+q1.x)*.5f,(q0.y+q1.y)*.5f),q1,ImVec2((q1.x+q2.x)*.5f,(q1.y+q2.y)*.5f),q2,ImVec2((q2.x+q3.x)*.5f,(q2.y+q3.y)*.5f),q3,ImVec2((q3.x+q0.x)*.5f,(q3.y+q0.y)*.5f)};
         for(const ImVec2 h:handles) { dl->AddRectFilled(ImVec2(h.x-3,h.y-3),ImVec2(h.x+3,h.y+3),IM_COL32(255,255,255,240)); dl->AddRect(ImVec2(h.x-3,h.y-3),ImVec2(h.x+3,h.y+3),IM_COL32(30,30,30,255)); }
+        // after PhotoCraft (crates/ui-egui/src/canvas/paint.rs draw_tool_state): Angle / W x H readouts beside pointer.
+        if (const auto ang = Crop::turning(cropState)) {
+            char line[48]; snprintf(line, sizeof(line), "Angle: %.1f\xC2\xB0", *ang);
+            Crop::drawReadout(ImGui::GetForegroundDrawList(), io.MousePos, line);
+        } else if (const auto wh = Crop::sizing(cropState)) {
+            char l1[48], l2[48];
+            snprintf(l1, sizeof(l1), "W: %.0f px", (*wh)[0]);
+            snprintf(l2, sizeof(l2), "H: %.0f px", (*wh)[1]);
+            Crop::drawReadout(ImGui::GetForegroundDrawList(), io.MousePos, l1, l2);
+        }
+        if (cropTurnCursorActive) {
+            Crop::drawTurnCursor(ImGui::GetForegroundDrawList(), cropTurnCursorPos, cropTurnCursorToward);
+        }
     }
     if(tool==T_CROP&&straightenLine){const ImVec2 a=toScreen(straightenStart.x,straightenStart.y),b=toScreen(straightenEnd.x,straightenEnd.y);dl->AddLine(a,b,IM_COL32(0,0,0,220),3);dl->AddLine(a,b,IM_COL32(255,255,255,245),1.2f);const float deg=std::atan2(straightenEnd.y-straightenStart.y,straightenEnd.x-straightenStart.x)*57.2957795f;char label[32];snprintf(label,sizeof(label),"%.1f°",deg);dl->AddText(ImVec2(b.x+10,b.y-18),IM_COL32(255,255,255,255),label);}
     if (tool == T_PCROP && pcropPending) {
@@ -5412,10 +5829,29 @@ static void syncTool() {
         if (tool == T_TYPE) typeCommit();
         if (tool == T_MAGNETIC) magneticClear();
         if (t != T_ARTBOARD) { artboardAdding = false; artboardDrag = AB_NONE; }   // another tool: the placing mode ends
+        // after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs frame / commit_on_leave):
+        // leaving Crop drops an untouched default frame and commits a drawn/edited one (#3368).
+        if (tool == T_CROP && t != T_CROP) {
+            cropSyncLegacyToState();
+            straightenArmed = false; straightenLine = false;
+            cropState.editing = false;
+            if (cropState.defaultFrame) {
+                Crop::cancel(cropState);
+                cropSyncStateToLegacy();
+                viewRotation = 0.0f;
+                cropClearHistory();
+            } else if (cropPending) {
+                applyCrop();
+                // Committed by leaving the tool: returning to Crop shows the default frame at once.
+                cropState.hasDismissed = false;
+                cropFrameDismissed = false;
+            } else {
+                cropClearHistory();
+            }
+        }
         tool = t; poly.clear();
         // after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs): an undismissed Crop starts with a frame.
-        if (tool == T_CROP && !cropFrameDismissed) { cropPending=true; cropR[0]=cropR[1]=0; cropR[2]=(float)doc.w; cropR[3]=(float)doc.h; }
-        else if (tool != T_CROP) {cropPending=false;cropClearHistory();}
+        if (tool == T_CROP) cropEnsureDefaultFrame();
     }
 }
 static bool toolbarToolWorks(int id) { return ltTool(id) != T_NONE; }
@@ -6519,8 +6955,18 @@ static void optionsBar() {
         ImGui::Checkbox("Auto Adjust",&cropShieldAuto); ImGui::SameLine(0,12);
         ImGui::Checkbox("Delete cropped pixels", &cropDelete); ImGui::SameLine(0, 14);
         ImGui::Checkbox("Content-Aware Corners",&cropContentAware); ImGui::SameLine(0,8);
+        cropSyncLegacyToState();
+        ImGui::BeginDisabled(!Crop::modified(cropState, true));
+        if (ImGui::Button("Reset", ImVec2(64, 0))) cropResetFrame();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Reset the crop box, image rotation, and aspect ratio settings");
+        ImGui::EndDisabled(); ImGui::SameLine();
         if (ImGui::Button("Crop", ImVec2(70, 0))) applyCrop(); ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(70, 0))) {cropPending = false;cropFrameDismissed=true;cropClearHistory();} ImGui::SameLine(0, 14);
+        if (ImGui::Button("Cancel", ImVec2(70, 0))) {
+            Crop::dismiss(cropState, true, cropActiveDocId(), doc.w, doc.h);
+            cropSyncStateToLegacy();
+            viewRotation = 0.0f;
+            cropClearHistory(); straightenArmed = false; straightenLine = false;
+        } ImGui::SameLine(0, 14);
         ImGui::TextDisabled("Drag what to keep; O cycles guides, Shift+O changes orientation"); }
         break;
     case T_PCROP: {
