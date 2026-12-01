@@ -45,6 +45,9 @@ bool typeWordNavigationShortcut(bool ctrl, bool alt, bool shift, bool mac, bool 
 bool typeDocumentNavigationShortcut(bool ctrl, bool alt, bool mac, bool super);
 bool pathSelectionCombine(Doc& target, const BezierPath& path, float feather, bool antiAliased, int mode);
 bool pathFillApply(Doc& target, const BezierPath& path, const uint8_t rgba[4], float opacity, int blend, float feather, bool antiAliased);
+bool pathStrokeApply(Doc& target, const BezierPath& path, int tool, float size, float hardness, float opacity,
+                     const uint8_t rgb[3], float strength, bool simulatePressure);
+float pathStrokePressureAt(double progress);
 bool typePrepareModifiedDelete(ImGuiInputTextState* state, const std::string& text, bool backspace, bool ctrl, bool alt, bool mac, bool super);
 bool typeApplyClickSelection(ImGuiInputTextState* state, const std::string& text, unsigned count);
 unsigned typeNextClickCount(unsigned previous, unsigned imguiCount);
@@ -246,6 +249,28 @@ static bool pathFillHonoursDialogContentsAndSelection() {
     if (inside[0] != 255 || inside[1] != 0 || inside[3] < 127 || inside[3] > 128 ||
         outsideSelection[3] != 0 || d.cur().img.at(0, 0)[3] != 0) return false;
     return !App::pathFillApply(d, rectangularPath(2, 2, 18, 18), red, 1, BM_Normal, 251, true);
+}
+
+// after PhotoCraft (crates/engine/src/cmd/vector_cmds/paths.rs stroke_path_simulate_pressure_tapers_both_ends)
+static bool pathStrokeDialogPressureTapersBothEnds() {
+    Knot a; a.ax = a.ix = a.ox = 3; a.ay = a.iy = a.oy = 8;
+    Knot b; b.ax = b.ix = b.ox = 20; b.ay = b.iy = b.oy = 8;
+    const BezierPath path = {Subpath{{a, b}, false, PATH_COMBINE}};
+    const uint8_t white[3] = {255, 255, 255};
+    Doc steady = newDoc(24, 16, false), tapered = newDoc(24, 16, false);
+    if (!App::pathStrokeApply(steady, path, 0, 6, 1, 1, white, 0.5f, false) ||
+        !App::pathStrokeApply(tapered, path, 0, 6, 1, 1, white, 0.5f, true)) return false;
+    auto alpha = [](const Doc& doc, int x0, int x1) {
+        int sum = 0;
+        const Layer& layer = doc.layers[0];
+        for (int y = 0; y < doc.h; ++y) for (int x = x0; x < x1; ++x) sum += layer.img.at(x, y)[3];
+        return sum;
+    };
+    return App::pathStrokePressureAt(0) == 0 && App::pathStrokePressureAt(0.5) == 1 &&
+           std::fabs(App::pathStrokePressureAt(0.25) - 0.7071067f) < 1e-5f &&
+           alpha(tapered, 0, 7) < alpha(steady, 0, 7) &&
+           alpha(tapered, 16, 24) < alpha(steady, 16, 24) &&
+           alpha(tapered, 8, 15) > 0;
 }
 
 static double traceMaxDeviation(const Subpath& path, const std::vector<VectorTrace::Point>& samples) {
@@ -2844,6 +2869,7 @@ int runSelfTests() {
         {"named path save, duplicate, rename, delete and clipping", namedPathCommandsFollowPhotoshopRules},
         {"Make Selection dialog rendering and operations", pathSelectionDialogRenderingAndOperations},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},
+        {"Stroke Path pressure tapers both ends", pathStrokeDialogPressureTapersBothEnds},
         {"vector trace contour orientation and bounds", traceContourOrientationAndCount},
         {"selection tracing preserves rectangle corners", tracedRectangleHasCorners},
         {"freehand path fitting follows curve fixtures", freehandTraceFitsFixtures},

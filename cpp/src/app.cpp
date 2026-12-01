@@ -249,6 +249,12 @@ static std::string selectedPath = "work";
 static float pathPanelStrokeWidth = 4.0f;
 static float pathTraceTolerance = 2.0f;
 static float pathFillColor[3] = {0, 0.482f, 0.718f};
+enum PathStrokeTool { PST_BRUSH, PST_PENCIL, PST_ERASER, PST_BG_ERASER, PST_CLONE, PST_PATTERN, PST_HISTORY,
+                      PST_BLUR, PST_SHARPEN, PST_SMUDGE, PST_DODGE, PST_BURN, PST_SPONGE, PST_REPLACE, PST_MIXER, PST_COUNT };
+static int pathStrokeTool = PST_BRUSH;
+static float pathStrokeSize = 40, pathStrokeHardness = 0.8f, pathStrokeOpacity = 100, pathStrokeStrength = 50;
+static float pathStrokeColor[3] = {0, 0.482f, 0.718f};
+static bool pathStrokePressure = false;
 static bool selectPathsPanel = false;
 static std::string pathDialogName = "work";
 static int tolerance = 32; static bool contiguous = true, sampleAll = false; static float bucketOpacity = 1.0f;
@@ -854,7 +860,7 @@ static void clearSelection() {
 enum Dlg { D_NONE, D_NEW, D_IMGSIZE, D_CANVAS, D_BC, D_HS, D_BW, D_CURVES, D_LEVELS, D_GAUSS, D_BOX, D_NOISE, D_FEATHER, D_GROW, D_THRESH, D_RENAME, D_ABOUT, D_TRANSFORM, D_REFINE,
           D_UNSHARP, D_HIGHPASS, D_TWIRL, D_PINCH, D_SPHERIZE, D_WAVE, D_RIPPLE, D_POLAR, D_MOSAIC, D_EMBOSS,   // previewed filters
           D_MOTION, D_RADIAL, D_MEDIAN, D_CRYSTAL, D_POINTIL,
-          D_EXPAND, D_CONTRACT, D_SMOOTH, D_BORDER, D_PATHSEL, D_PATHFILL };
+          D_EXPAND, D_CONTRACT, D_SMOOTH, D_BORDER, D_PATHSEL, D_PATHFILL, D_PATHSTROKE };
 static int dlg = D_NONE; static bool dlgOpen = false;
 static Doc dlgBackup; static Work dlgOrig; static bool dlgPreview = true, dlgDirty = false;
 static float p[8]; static bool pb[3]; static int pi[4];
@@ -872,6 +878,8 @@ static bool lsBlend(const char* label, int* mode);
 static const BezierPath* pathDocumentTarget(const Doc& source, const std::string& name);
 bool pathSelectionCombine(Doc& target, const BezierPath& path, float feather, bool antiAliased, int mode);
 bool pathFillApply(Doc& target, const BezierPath& path, const uint8_t rgba[4], float opacity, int blend, float feather, bool antiAliased);
+bool pathStrokeApply(Doc& target, const BezierPath& path, int tool, float size, float hardness, float opacity,
+                     const uint8_t rgb[3], float strength, bool simulatePressure);
 
 static void openDlg(int d) {
     if (needsTarget(d) && !doc.cur().visible) { say("The layer is hidden"); }
@@ -909,6 +917,11 @@ static void openDlg(int d) {
     case D_PATHFILL:
         p[0] = 100; p[1] = 0; pb[0] = true; pi[0] = 0; pi[1] = BM_Normal;
         for (int c = 0; c < 3; ++c) pathFillColor[c] = fg[c] / 255.0f;
+        break;
+    case D_PATHSTROKE:
+        pi[0] = pathStrokeTool; p[0] = pathStrokeSize; p[1] = pathStrokeHardness * 100.0f;
+        p[2] = pathStrokeOpacity; p[3] = pathStrokeStrength; pb[0] = pathStrokePressure;
+        for (int c = 0; c < 3; ++c) pathStrokeColor[c] = fg[c] / 255.0f;
         break;
     case D_LEVELS: p[0] = 0; p[1] = 255; p[2] = 1; p[3] = 0; p[4] = 255; break;
     case D_CURVES: for (int c = 0; c < 4; ++c) { cx[c] = {0, 1}; cy[c] = {0, 1}; } curveCh = 0; break;
@@ -954,6 +967,14 @@ static void openPathFillDialog(const std::string& name) {
     if (!pixelLayer()) { say("Fill Path needs a paintable pixel layer"); return; }
     pathDialogName = name;
     openDlg(D_PATHFILL);
+}
+
+static void openPathStrokeDialog(const std::string& name) {
+    const BezierPath* path = pathDocumentTarget(doc, name);
+    if (!path || path->empty()) { say("Select a path first"); return; }
+    if (!pixelLayer()) { say("Stroke Path needs a paintable pixel layer"); return; }
+    pathDialogName = name;
+    openDlg(D_PATHSTROKE);
 }
 
 static RefineParams refineParams() { RefineParams r; r.radius = p[0]; r.smart = pb[0]; r.smooth = p[1]; r.feather = p[2]; r.contrast = p[3]; r.shift = p[4]; return r; }
@@ -1134,7 +1155,7 @@ static void drawDialog() {
                             "Levels", "Gaussian Blur", "Box Blur", "Add Noise", "Feather Selection", "Grow / Shrink Selection", "Threshold", "Rename Layer", "About Chimera", "Free Transform", "Select and Mask",
                             "Unsharp Mask", "High Pass", "Twirl", "Pinch", "Spherize", "Wave", "Ripple", "Polar Coordinates", "Mosaic", "Emboss",
                             "Motion Blur", "Radial Blur", "Median", "Crystallize", "Pointillize",
-                            "Expand Selection", "Contract Selection", "Smooth Selection", "Border Selection", "Make Selection", "Fill Path"};
+                            "Expand Selection", "Contract Selection", "Smooth Selection", "Border Selection", "Make Selection", "Fill Path", "Stroke Path"};
     if (dlg == D_REFINE) {   // beside the canvas, so the edge stays in view
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - 340, vp->Pos.y + 90), ImGuiCond_Appearing, ImVec2(1, 0));
@@ -1298,6 +1319,21 @@ static void drawDialog() {
         ch |= ImGui::Checkbox("Anti-aliased", &pb[0]);
         break;
     }
+    case D_PATHSTROKE: {
+        const char* tools[] = {"Brush", "Pencil", "Eraser", "Background Eraser", "Clone Stamp", "Pattern Stamp", "History Brush",
+                               "Blur", "Sharpen", "Smudge", "Dodge", "Burn", "Sponge", "Color Replacement", "Mixer Brush"};
+        ch |= ImGui::Combo("Tool", &pi[0], tools, PST_COUNT);
+        ch |= ImGui::SliderFloat("Size", &p[0], 0.5f, 1000, "%.1f px", ImGuiSliderFlags_Logarithmic);
+        if (pi[0] <= PST_ERASER) {
+            ch |= ImGui::SliderFloat("Opacity", &p[2], 0, 100, "%.0f%%");
+            if (pi[0] == PST_BRUSH) ch |= ImGui::SliderFloat("Hardness", &p[1], 0, 100, "%.0f%%");
+            if (pi[0] != PST_ERASER && pi[0] != PST_BG_ERASER) ch |= ImGui::ColorEdit3("Color", pathStrokeColor);
+        } else {
+            ch |= ImGui::SliderFloat("Strength", &p[3], 0, 100, "%.0f%%");
+        }
+        ch |= ImGui::Checkbox("Simulate Pressure", &pb[0]);
+        break;
+    }
     case D_REFINE: {
         const char* views[] = {"Overlay", "On Black", "On White", "Black & White", "On Layers"};
         ch |= ImGui::Combo("View", &pi[0], views, 5);
@@ -1387,6 +1423,24 @@ static void drawDialog() {
                 say("Could not fill this path");
                 closeDlg(false); ImGui::PopItemWidth(); ImGui::EndPopup(); return;
             }
+            changed(); selChanged();
+            break;
+        }
+        case D_PATHSTROKE: {
+            const BezierPath* target = pathDocumentTarget(doc, pathDialogName);
+            if (!target || !pixelLayer()) {
+                say(target ? "Stroke Path needs a paintable pixel layer" : "The path no longer exists");
+                closeDlg(false); ImGui::PopItemWidth(); ImGui::EndPopup(); return;
+            }
+            uint8_t rgb[3] = {to8(pathStrokeColor[0]), to8(pathStrokeColor[1]), to8(pathStrokeColor[2])};
+            remember("Stroke Path");
+            if (!pathStrokeApply(doc, *target, pi[0], p[0], p[1] / 100.0f, p[2] / 100.0f, rgb,
+                                 p[3] / 100.0f, pb[0])) {
+                say("Could not stroke this path");
+                closeDlg(false); ImGui::PopItemWidth(); ImGui::EndPopup(); return;
+            }
+            pathStrokeTool = pi[0]; pathStrokeSize = p[0]; pathStrokeHardness = p[1] / 100.0f;
+            pathStrokeOpacity = p[2]; pathStrokeStrength = p[3]; pathStrokePressure = pb[0];
             changed(); selChanged();
             break;
         }
@@ -2189,8 +2243,8 @@ static int retouchMode() {
     default: return RT_BLUR;
     }
 }
-static RetouchOpts retouchOpts() {
-    RetouchOpts o; o.mode = retouchMode();
+static RetouchOpts retouchOpts(int mode) {
+    RetouchOpts o; o.mode = mode;
     const int slot = o.mode == RT_SPONGE_DESAT ? RT_SPONGE_SAT : o.mode;
     o.strength = rtStrength[slot]; o.range = rtRange; o.srcDX = cloneDX; o.srcDY = cloneDY; o.tolerance = rtStrength[RT_BG_ERASE];
     if (o.mode == RT_REPLACE) o.tolerance = replaceTol;
@@ -2208,6 +2262,7 @@ static RetouchOpts retouchOpts() {
     }
     return o;
 }
+static RetouchOpts retouchOpts() { return retouchOpts(retouchMode()); }
 // what Quick Selection and Object Selection look at: the layer, or everything (Sample All Layers)
 static Image sampleImage() {
     Image comp;
@@ -3432,6 +3487,94 @@ bool pathFillApply(Doc& target, const BezierPath& path, const uint8_t rgba[4], f
     fillSelection(target, rgba, opacity, blend);
     target.sel = oldSelection;
     return true;
+}
+float pathStrokePressureAt(double progress) {
+    return (float)std::clamp(std::sin(std::clamp(progress, 0.0, 1.0) * 3.14159265358979323846), 0.0, 1.0);
+}
+// after PhotoCraft (crates/engine/src/cmd/vector_cmds/paths.rs path_stroke, stroke_points)
+bool pathStrokeApply(Doc& target, const BezierPath& path, int tool, float size, float hardness, float opacity,
+                     const uint8_t rgb[3], float strength, bool simulatePressure) {
+    if (path.empty() || !rgb || tool < PST_BRUSH || tool >= PST_COUNT ||
+        !std::isfinite(size) || size < 0.5f || size > 1000 ||
+        !std::isfinite(hardness) || hardness < 0 || hardness > 1 ||
+        !std::isfinite(opacity) || opacity < 0 || opacity > 1 ||
+        !std::isfinite(strength) || strength < 0 || strength > 1 ||
+        target.w <= 0 || target.h <= 0 || target.active < 0 || target.active >= (int)target.layers.size()) return false;
+    const Layer& layer = target.cur();
+    if (layer.isAdjust() || layer.isFill() || target.editMask || groupLocked(target, layer.groupId)) return false;
+    int retouch = RT_BLUR;
+    switch (tool) {
+    case PST_BG_ERASER: retouch = RT_BG_ERASE; break;
+    case PST_CLONE: retouch = RT_CLONE; break;
+    case PST_PATTERN: retouch = RT_PATTERN; break;
+    case PST_HISTORY: retouch = RT_HISTORY; break;
+    case PST_BLUR: retouch = RT_BLUR; break;
+    case PST_SHARPEN: retouch = RT_SHARPEN; break;
+    case PST_SMUDGE: retouch = RT_SMUDGE; break;
+    case PST_DODGE: retouch = RT_DODGE; break;
+    case PST_BURN: retouch = RT_BURN; break;
+    case PST_SPONGE: retouch = RT_SPONGE_SAT; break;
+    case PST_REPLACE: retouch = RT_REPLACE; break;
+    case PST_MIXER: retouch = RT_MIXER; break;
+    default: break;
+    }
+    bool changedPath = false;
+    for (const Subpath& subpath : path) {
+        std::vector<std::vector<float>> flattened = flattenPath(BezierPath{subpath});
+        if (flattened.empty() || flattened[0].size() < 4) continue;
+        const std::vector<float>& flat = flattened[0];
+        std::vector<std::array<float, 2>> points;
+        points.reserve(flat.size() / 2 + 1);
+        for (size_t i = 0; i + 1 < flat.size(); i += 2) {
+            if (!std::isfinite(flat[i]) || !std::isfinite(flat[i + 1]) ||
+                std::fabs(flat[i]) > 1e8f || std::fabs(flat[i + 1]) > 1e8f) return false;
+            points.push_back({flat[i], flat[i + 1]});
+        }
+        if (subpath.closed && !points.empty()) points.push_back(points.front());
+        double total = 0;
+        for (size_t i = 0; i + 1 < points.size(); ++i)
+            total += std::hypot(points[i + 1][0] - points[i][0], points[i + 1][1] - points[i][1]);
+        if (!std::isfinite(total) || total <= 0) continue;
+        const double step = simulatePressure ? std::max(total / 200000.0, 1.0) : std::max(size * 0.15, 0.5);
+        Stroke stroke;
+        strokeBegin(target, stroke);
+        double walked = 0;
+        bool first = true;
+        RetouchOpts options = retouchOpts(retouch);
+        for (size_t i = 0; i + 1 < points.size(); ++i) {
+            const auto& a = points[i]; const auto& b = points[i + 1];
+            const double segmentLength = std::hypot(b[0] - a[0], b[1] - a[1]);
+            if (segmentLength <= 0) continue;
+            const size_t count = (size_t)std::clamp(std::ceil(segmentLength / step), 1.0, 200000.0);
+            for (size_t k = 0; k < count; ++k) {
+                const double t = (double)k / count;
+                const float pressure = simulatePressure ? pathStrokePressureAt((walked + segmentLength * t) / total) : 1.0f;
+                const float x = a[0] + (b[0] - a[0]) * (float)t;
+                const float y = a[1] + (b[1] - a[1]) * (float)t;
+                if (tool <= PST_ERASER) {
+                    if (tool == PST_PENCIL) pencilTo(target, stroke, x, y, size * pressure, opacity * pressure, rgb, false, first);
+                    else strokeTo(target, stroke, x, y, size * pressure, hardness, opacity * pressure, rgb, tool == PST_ERASER, first);
+                } else {
+                    options.strength = strength * pressure;
+                    retouchTo(target, stroke, x, y, size * pressure, hardness, options, first);
+                }
+                first = false;
+            }
+            walked += segmentLength;
+        }
+        const auto& end = points.back();
+        const float pressure = simulatePressure ? 0.0f : 1.0f;
+        if (tool <= PST_ERASER) {
+            if (tool == PST_PENCIL) pencilTo(target, stroke, end[0], end[1], size * pressure, opacity * pressure, rgb, false, first);
+            else strokeTo(target, stroke, end[0], end[1], size * pressure, hardness, opacity * pressure, rgb, tool == PST_ERASER, first);
+        } else {
+            options.strength = strength * pressure;
+            retouchTo(target, stroke, end[0], end[1], size * pressure, hardness, options, first);
+        }
+        strokeEnd(stroke);
+        changedPath = true;
+    }
+    return changedPath;
 }
 static std::vector<uint8_t> pathSelection() { return pathSelection(doc.workPath); }
 static void penFinishSubpath() { penSub = -1; }
@@ -8013,7 +8156,8 @@ static void optionsBar() {
             else { remember("Fill Path"); const auto saved = doc.sel; combineSel(doc, pathSelection(), SEL_NEW); fillSelection(doc, fg, 1.0f, BM_Normal); doc.sel = saved; changed(); selChanged(); }
         }
         ImGui::SameLine(); if (ImGui::Button("Stroke Path")) {
-            if (!pixelLayer()) say("Stroke Path paints a layer's pixels");
+            if (ImGui::GetIO().KeyAlt) openPathStrokeDialog("work");
+            else if (!pixelLayer()) say("Stroke Path paints a layer's pixels");
             else {   // a line along the path in the foreground colour, Width wide, through the selection if there is one
                 remember("Stroke Path");
                 std::vector<bool> closed; for (const auto& sp : doc.workPath) closed.push_back(sp.closed);
@@ -8846,10 +8990,12 @@ static void pathsPanel(float height) {
                 if (isWork) {
                     if (ImGui::MenuItem("Save Path")) { action = "save"; actionName = name; }
                     if (ImGui::MenuItem("Fill Path...")) openPathFillDialog(pathKey);
+                    if (ImGui::MenuItem("Stroke Path...")) openPathStrokeDialog(pathKey);
                     if (ImGui::MenuItem("Delete Path")) { action = "delete"; actionName = "work"; }
                 } else {
                     if (ImGui::MenuItem("Duplicate Path")) { action = "duplicate"; actionName = name; }
                     if (ImGui::MenuItem("Fill Path...")) openPathFillDialog(pathKey);
+                    if (ImGui::MenuItem("Stroke Path...")) openPathStrokeDialog(pathKey);
                     if (ImGui::MenuItem("Rename Path...")) {
                         renameSource = name; snprintf(renameText, sizeof renameText, "%s", name.c_str()); renameOpen = true;
                     }
@@ -8890,7 +9036,10 @@ static void pathsPanel(float height) {
     ImGui::Separator();
     const bool hasPath = pathFor(selectedPath) != nullptr;
     if (ImGui::Button("Fill path", ImVec2(-1, 0)) && hasPath) action = "fill";
-    if (ImGui::Button("Stroke path", ImVec2(-1, 0)) && hasPath) action = "stroke";
+    if (ImGui::Button("Stroke path", ImVec2(-1, 0)) && hasPath) {
+        if (ImGui::GetIO().KeyAlt) openPathStrokeDialog(selectedPath);
+        else action = "stroke";
+    }
     if (ImGui::Button("Load path as a selection", ImVec2(-1, 0)) && hasPath) action = "selection";
     sliderF("Tolerance", &pathTraceTolerance, 0.1f, 100.0f, "%.1f px");
     ImGui::BeginDisabled(!doc.hasSel());
