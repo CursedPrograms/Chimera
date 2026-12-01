@@ -2361,6 +2361,9 @@ static bool textCoverageFlat(const Text& t, int w, int h, std::vector<float>& co
     if (!t.vertical) {
         // each line's width, for centring / right
         for (size_t li = 0; li < lines.size(); ++li) {
+            // after PhotoCraft (crates/text/src/layout/lines.rs frame_line): clip lines whose baseline
+            // falls below a paragraph box's bottom edge (+0.5 px tolerance, letting descenders hang).
+            if (t.boxWidth > 0.0f && t.boxHeight > 0.0f && !pathOn && baselines[li] > t.y + t.boxHeight + 0.5f) break;
             const auto& L = lines[li];
             auto advances=glyphAdvances(L,styles,fallback,t.font,36.0f*(std::isfinite(dpi)&&dpi>0?dpi:72.0f)/72.0f);
             float wsum=std::accumulate(advances.begin(),advances.end(),0.0f);
@@ -2521,6 +2524,10 @@ void TextLayoutInfo::caret(size_t offset, float& outX, float& outTop, float& out
         if (c.line == li && c.endByte == offset) { x = c.rtl ? c.x : c.x + c.advance; break; }
     }
     outX = x; outTop = l.baseline - l.ascent; outBottom = l.baseline + l.descent;
+}
+// after PhotoCraft (crates/text/src/layout.rs TextLayout::overflows)
+bool TextLayoutInfo::overflows(const std::string& text) const {
+    return !text.empty() && (lines.empty() || lines.back().endByte < text.size());
 }
 
 bool textLayout(const Text& t, TextLayoutInfo& out, float dpi) {
@@ -2869,4 +2876,232 @@ bool typeImeDeleteBytes(Text& text, TypeImeState& ed, size_t beforeBytes, size_t
     const size_t from = start > beforeChars ? start - beforeChars : 0;
     const size_t to = std::min(n, end + std::min(afterChars, n - end));
     return typeImeDeleteAround(text, ed, from, start, end, to);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/layout.rs offset_at, crates/text/src/warp.rs):
+// map a document point onto a path-text curve's arc length (handling closed seams and open endpoint clamping)
+// and resolve the nearest caret byte offset in the laid-out line.
+size_t typePathOffsetAt(const Text& t, float docX, float docY, float dpi) {
+    if (!t.pathText || t.path.empty()) return 0;
+    TextLayoutInfo layout;
+    if (!textLayout(t, layout, dpi) || layout.lines.empty()) return 0;
+    const TextPathMetric metric = pathMetric(t);
+    if (metric.points.size() < 4 || metric.length <= 0.0f) return 0;
+    // Map document point into local text space (undo layer transform around (t.x, t.y)).
+    const float sx = std::clamp(std::isfinite(t.scaleX) ? t.scaleX : 1.0f, 0.01f, 100.0f);
+    const float sy = std::clamp(std::isfinite(t.scaleY) ? t.scaleY : 1.0f, 0.01f, 100.0f);
+    const float ang = (std::isfinite(t.rotation) ? t.rotation : 0.0f) * 0.017453292519943295f;
+    const float cs = std::cos(ang), sn = std::sin(ang);
+    const float dx = docX - t.x, dy = docY - t.y;
+    const float lx = t.x + (cs * dx + sn * dy) / sx;
+    const float ly = t.y + (-sn * dx + cs * dy) / sy;
+    // Find nearest point on flattened path polyline and its arc length.
+    const size_t n = metric.points.size() / 2;
+    const size_t segCount = metric.closed ? n : (n - 1);
+    float bestD2 = std::numeric_limits<float>::max();
+    float bestS = 0.0f;
+    for (size_t i = 0; i < segCount; ++i) {
+        const size_t next = metric.closed ? (i + 1) % n : (i + 1);
+        const float ax = metric.points[i * 2], ay = metric.points[i * 2 + 1];
+        const float bx = metric.points[next * 2], by = metric.points[next * 2 + 1];
+        const float vx = bx - ax, vy = by - ay;
+        const float l2 = vx * vx + vy * vy;
+        const float u = l2 > 1e-12f ? std::clamp(((lx - ax) * vx + (ly - ay) * vy) / l2, 0.0f, 1.0f) : 0.0f;
+        const float px = ax + vx * u, py = ay + vy * u;
+        const float d2 = (lx - px) * (lx - px) + (ly - py) * (ly - py);
+        if (d2 < bestD2) {
+            bestD2 = d2;
+            const float s0 = metric.cumulative[i];
+            const float s1 = (i + 1 < metric.cumulative.size()) ? metric.cumulative[i + 1] : metric.length;
+            bestS = s0 + (s1 - s0) * u;
+        }
+    }
+    const auto& ln = layout.lines[0];
+    const float relX0 = ln.x0 - t.x, relX1 = ln.x1 - t.x;
+    float delta = bestS - t.pathStart;
+    if (metric.closed) {
+        const float L = metric.length;
+        // Choose the periodic representative of (bestS - pathStart) closest to the text interval [relX0, relX1].
+        const float mid = (relX0 + relX1) * 0.5f;
+        delta = std::fmod(delta - mid, L);
+        if (delta > L * 0.5f) delta -= L;
+        if (delta < -L * 0.5f) delta += L;
+        delta += mid;
+    }
+    const float queryX = t.x + delta;
+    if (queryX <= ln.x0) return ln.startByte;
+    if (queryX >= ln.x1) return ln.endByte;
+    return layout.hitTestLine(queryX, ln.baseline);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_path_placement.rs effective_range):
+// validate path placement start/end safeguards against NaN/Inf, negative open-path start, and inverted ranges.
+bool typePathEffectiveRange(const Text& t, float pathLength, bool closed, float& outStart, float& outEnd) {
+    if (!std::isfinite(pathLength) || pathLength <= 0.0f) return false;
+    if (!std::isfinite(t.pathStart)) return false;
+    const bool hasExplicitEnd = t.pathEnd >= 0.0f || !std::isfinite(t.pathEnd);
+    if (hasExplicitEnd && !std::isfinite(t.pathEnd)) return false;
+    if (!closed && t.pathStart < 0.0f) return false;
+    if (hasExplicitEnd && t.pathEnd < t.pathStart) return false;
+    float s = t.pathStart;
+    if (closed) {
+        s = std::fmod(s, pathLength);
+        if (s < 0.0f) s += pathLength;
+    } else {
+        s = std::clamp(s, 0.0f, pathLength);
+    }
+    float e = hasExplicitEnd ? (s + (t.pathEnd - t.pathStart)) : (closed ? (s + pathLength) : pathLength);
+    if (closed) e = std::min(e, s + pathLength);
+    else e = std::clamp(e, s, pathLength);
+    outStart = s;
+    outEnd = e;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_path_placement.rs): crossing the path flips travel
+// direction and remaps [start, end] symmetrically onto the opposite side of the curve.
+bool typePathFlipRemap(float start, float end, float pathLength, bool closed, float& outStart, float& outEnd) {
+    if (!std::isfinite(start) || !std::isfinite(end) || !std::isfinite(pathLength) || pathLength <= 0.0f || end < start) return false;
+    const float span = std::min(end - start, pathLength);
+    float ns = pathLength - (start + span);
+    if (closed) {
+        ns = std::fmod(ns, pathLength);
+        if (ns < 0.0f) ns += pathLength;
+        outStart = ns;
+        outEnd = ns + span;
+    } else {
+        outStart = std::clamp(ns, 0.0f, pathLength);
+        outEnd = std::clamp(outStart + span, outStart, pathLength);
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_transform.rs frame, border_points, MOVE_REACH_PT):
+// logical text-space bounds (box, area path bounds, or point layout with >=1px guard) mapped by layer transform.
+bool typeTransformFrameQuad(const Text& t, float outQuad[8], float dpi) {
+    const float sx = std::clamp(std::isfinite(t.scaleX) ? t.scaleX : 1.0f, 0.01f, 100.0f);
+    const float sy = std::clamp(std::isfinite(t.scaleY) ? t.scaleY : 1.0f, 0.01f, 100.0f);
+    const float ang = (std::isfinite(t.rotation) ? t.rotation : 0.0f) * 0.017453292519943295f;
+    const float cs = std::cos(ang), sn = std::sin(ang);
+    float r[4] = {};
+    if (t.boxWidth > 0.0f && t.boxHeight > 0.0f) {
+        r[0] = t.x; r[1] = t.y; r[2] = t.x + t.boxWidth; r[3] = t.y + t.boxHeight;
+    } else if (t.areaText && AreaShape::pathBounds(t.path, r)) {
+        r[0] += t.x; r[1] += t.y; r[2] += t.x; r[3] += t.y;
+    } else {
+        TextLayoutInfo layout;
+        if (textLayout(t, layout, dpi) && !layout.lines.empty()) {
+            r[0] = r[1] = 1e9f; r[2] = r[3] = -1e9f;
+            for (const auto& ln : layout.lines) {
+                r[0] = std::min(r[0], ln.x0); r[2] = std::max(r[2], ln.x1);
+                r[1] = std::min(r[1], ln.baseline - ln.ascent); r[3] = std::max(r[3], ln.baseline + ln.descent);
+            }
+        } else {
+            r[0] = t.x; r[1] = t.y; r[2] = t.x + 1.0f; r[3] = t.y + std::max(1.0f, t.size);
+        }
+        r[2] = std::max(r[2], r[0] + 1.0f);
+        r[3] = std::max(r[3], r[1] + 1.0f);
+    }
+    for (int i = 0; i < 4; ++i) if (!std::isfinite(r[i])) return false;
+    const float pts[4][2] = {{r[0], r[1]}, {r[2], r[1]}, {r[2], r[3]}, {r[0], r[3]}};
+    for (int i = 0; i < 4; ++i) {
+        const float dx = (pts[i][0] - t.x) * sx, dy = (pts[i][1] - t.y) * sy;
+        outQuad[i * 2] = t.x + cs * dx - sn * dy;
+        outQuad[i * 2 + 1] = t.y + sn * dx + cs * dy;
+    }
+    return true;
+}
+bool typeMoveWithinReach(const Text& t, float docX, float docY, float zoom, float dpi) {
+    constexpr float MOVE_REACH_PT = 38.0f;
+    float q[8] = {};
+    if (!typeTransformFrameQuad(t, q, dpi)) return false;
+    const float z = std::max(0.01f, std::isfinite(zoom) ? zoom : 1.0f);
+    float minDist = std::numeric_limits<float>::max();
+    for (int i = 0; i < 4; ++i) {
+        const int j = (i + 1) % 4;
+        const float ax = q[i * 2], ay = q[i * 2 + 1], bx = q[j * 2], by = q[j * 2 + 1];
+        const float vx = bx - ax, vy = by - ay, l2 = vx * vx + vy * vy;
+        const float u = l2 > 1e-12f ? std::clamp(((docX - ax) * vx + (docY - ay) * vy) / l2, 0.0f, 1.0f) : 0.0f;
+        const float d = std::hypot(docX - (ax + vx * u), docY - (ay + vy * u)) * z;
+        minDist = std::min(minDist, d);
+    }
+    return minDist <= MOVE_REACH_PT;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ctrl_period_cancel_tests.rs):
+// Esc or Cmd/Ctrl+. (without Shift/Alt) cancels a Type session unless an IME composition is active.
+bool typeCancelShortcut(bool isEscape, bool isPeriod, bool command, bool shift, bool alt, bool imeComposing) {
+    if (imeComposing) return false;
+    if (isEscape) return true;
+    return isPeriod && command && !shift && !alt;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_path_placement.rs moved_open_range):
+// keep the aligned anchor inside [0, length] when body-dragging an open path text interval.
+float typePathMovedOpenRange(float start, float end, float delta, float align, float length, float& outEnd) {
+    const float span = end - start;
+    const float anchor = std::clamp(start + span * align + delta, 0.0f, length);
+    if (align <= 0.0f) { outEnd = std::min(anchor + span, length); return anchor; }
+    if (align >= 1.0f) { outEnd = anchor; return std::max(anchor - span, 0.0f); }
+    const float half = std::min({span * 0.5f, anchor, length - anchor});
+    outEnd = anchor + half;
+    return anchor - half;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/pointer.rs resize_box, handle_sides, MIN_BOX = 4.0):
+// recompute the paragraph box from its press-time snapshot; Alt mirrors the opposite edge about the press centre
+// and clamps at MIN_BOX / 2 from that centre so dragging past the centre never inverts or expands the box.
+void typeResizeBox(float bx, float by, float w, float h, int handle, float px, float py, bool alt, float outRect[4]) {
+    constexpr float MIN_BOX = 4.0f;
+    const bool l = handle == 0 || handle == 3 || handle == 7;
+    const bool r = handle == 1 || handle == 2 || handle == 5;
+    const bool t = handle == 0 || handle == 1 || handle == 4;
+    const bool b = handle == 2 || handle == 3 || handle == 6;
+    float x0 = bx, y0 = by, x1 = bx + w, y1 = by + h;
+    const float cx = bx + w * 0.5f, cy = by + h * 0.5f;
+    if (l) x0 = std::min(px, x1 - MIN_BOX);
+    if (r) x1 = std::max(px, x0 + MIN_BOX);
+    if (t) y0 = std::min(py, y1 - MIN_BOX);
+    if (b) y1 = std::max(py, y0 + MIN_BOX);
+    if (alt) {
+        if (l) { x0 = std::min(px, cx - MIN_BOX * 0.5f); x1 = 2.0f * cx - x0; }
+        if (r) { x1 = std::max(px, cx + MIN_BOX * 0.5f); x0 = 2.0f * cx - x1; }
+        if (t) { y0 = std::min(py, cy - MIN_BOX * 0.5f); y1 = 2.0f * cy - y0; }
+        if (b) { y1 = std::max(py, cy + MIN_BOX * 0.5f); y0 = 2.0f * cy - y1; }
+    }
+    outRect[0] = x0; outRect[1] = y0; outRect[2] = x1 - x0; outRect[3] = y1 - y0;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/pointer.rs box_handle_at, overlay.rs OVERFLOW_HANDLE = 11.0):
+// ordinary 6-px reach on all 8 handles first so middle handles on short boxes keep priority;
+// only then the enlarged overflow handle at corner 2 (half-diagonal reach for rotated views).
+int typeBoxHandleHit(const Text& t, float cx, float cy, float zoom, bool overflows) {
+    if (t.boxWidth <= 0.0f || t.boxHeight <= 0.0f) return -1;
+    const float mx = t.x + t.boxWidth * 0.5f, my = t.y + t.boxHeight * 0.5f;
+    const float p[16] = {t.x, t.y, t.x + t.boxWidth, t.y, t.x + t.boxWidth, t.y + t.boxHeight, t.x, t.y + t.boxHeight,
+                         mx, t.y, t.x + t.boxWidth, my, mx, t.y + t.boxHeight, t.x, my};
+    const float z = std::max(zoom, 0.01f);
+    const float reach = 6.0f / z;
+    const float angle = t.rotation * 0.017453292519943295f, cs = std::cos(angle), sn = std::sin(angle);
+    auto at = [&](int i, float tol) {
+        const float dx = (p[i * 2] - t.x) * t.scaleX, dy = (p[i * 2 + 1] - t.y) * t.scaleY;
+        const float x = t.x + cs * dx - sn * dy, y = t.y + sn * dx + cs * dy;
+        return std::fabs(cx - x) <= tol && std::fabs(cy - y) <= tol;
+    };
+    for (int i = 0; i < 8; ++i) if (at(i, reach)) return i;
+    if (overflows) {
+        constexpr float OVERFLOW_HANDLE = 11.0f;
+        const float big = OVERFLOW_HANDLE * 0.5f * 1.41421356237f / z;
+        if (at(2, big)) return 2;
+    }
+    return -1;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/mask_escape_tests.rs):
+// Escape commits a non-empty Type Mask regardless of useEscToCommit; empty mask or active IME cancels.
+// Returns 0 = ignore, 1 = commit, 2 = cancel.
+int typeEscapeAction(bool isMask, bool maskEmpty, bool useEscToCommit, bool imeComposing) {
+    if (isMask) return (imeComposing || maskEmpty) ? 2 : 1;
+    if (imeComposing) return 0;
+    return useEscToCommit ? 1 : 2;
 }

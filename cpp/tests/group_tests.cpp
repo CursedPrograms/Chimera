@@ -1771,6 +1771,366 @@ static bool typeKerningAndAntiAliasModesAndPersistence() {
     return true;
 }
 
+// Independent perimeter oracle for the 200x100 rectangle at (20,20) used by PhotoCraft's closed-path hit tests.
+static std::pair<float, float> closedRectOracle(float s) {
+    s = std::fmod(s, 600.0f);
+    if (s < 0.0f) s += 600.0f;
+    if (s < 200.0f) return {20.0f + s, 20.0f};
+    if (s < 300.0f) return {220.0f, 20.0f + (s - 200.0f)};
+    if (s < 500.0f) return {220.0f - (s - 300.0f), 120.0f};
+    return {20.0f, 120.0f - (s - 500.0f)};
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/tests.rs closed_path_forward_hit_after_last_caret,
+// closed_path_backward_hit_before_first_caret): forward/backward hits just outside text endpoints clamp to 0 / end.
+static bool closedPathForwardAndBackwardHitNearEndpoints() {
+    const BezierPath rect = areaPolyPath({{20, 20}, {220, 20}, {220, 120}, {20, 120}});
+    for (int align : {0, 1, 2}) {
+        Text t; t.size = 24; t.align = align; t.pathText = true; t.path = rect; t.pathStart = 575.0f;
+        t.str = "ssssssssssss";
+        TextLayoutInfo l;
+        if (!textLayout(t, l, 72.0f) || l.lines.empty()) return false;
+        float x0 = 0, xEnd = 0, top = 0, bot = 0;
+        l.caret(0, x0, top, bot);
+        l.caret(t.str.size(), xEnd, top, bot);
+        const auto fwd = closedRectOracle(575.0f + (xEnd - t.x) + 2.0f);
+        if (typePathOffsetAt(t, fwd.first, fwd.second, 72.0f) != t.str.size()) return false;
+        const auto bwd = closedRectOracle(575.0f + (x0 - t.x) - 2.0f);
+        if (typePathOffsetAt(t, bwd.first, bwd.second, 72.0f) != 0) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/tests.rs open_path_hits_keep_endpoint_clamping)
+static bool openPathHitsKeepEndpointClamping() {
+    Subpath sp; sp.closed = false;
+    sp.knots.push_back({20, 100, 20, 100, 20, 100});
+    sp.knots.push_back({380, 100, 380, 100, 380, 100});
+    Text t; t.size = 24; t.pathText = true; t.path = {sp}; t.pathStart = 180.0f; t.str = "ssss";
+    if (typePathOffsetAt(t, 198.0f, 100.0f, 72.0f) != 0) return false;
+    if (typePathOffsetAt(t, 20.0f, 100.0f, 72.0f) != 0) return false;
+    if (typePathOffsetAt(t, 380.0f, 100.0f, 72.0f) != 4) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/tests.rs closed_path_upstream_caret_rectangle_left_edge_roundtrip):
+// caret coordinates across the closed rectangle seam (start=575, perimeter=600) round-trip to exact byte indices.
+static bool closedPathUpstreamCaretSeamRoundtrip() {
+    Text t; t.size = 24; t.pathText = true; t.path = areaPolyPath({{20, 20}, {220, 20}, {220, 120}, {20, 120}});
+    t.pathStart = 575.0f; t.str = "ssssssssssss";
+    TextLayoutInfo l;
+    if (!textLayout(t, l, 72.0f)) return false;
+    bool crossedSeam = false;
+    for (size_t idx : {size_t(1), size_t(4), size_t(7), size_t(10)}) {
+        float cx = 0, top = 0, bot = 0;
+        l.caret(idx, cx, top, bot);
+        const float dist = t.pathStart + (cx - t.x);
+        if (dist > 600.0f) crossedSeam = true;
+        const auto pt = closedRectOracle(dist);
+        if (typePathOffsetAt(t, pt.first, pt.second, 72.0f) != idx) return false;
+    }
+    return crossedSeam;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/tests.rs caret_hits_type_on_a_path_along_the_curve):
+// vertical path text places caret hits along the curve rather than a straight horizontal line.
+static bool caretHitsTypeOnPathAlongCurve() {
+    Subpath sp; sp.closed = false;
+    sp.knots.push_back({300, 10, 300, 10, 300, 10});
+    sp.knots.push_back({300, 195, 300, 195, 300, 195});
+    Text t; t.size = 24; t.pathText = true; t.path = {sp}; t.pathStart = 10.0f; t.str = "ABCDEFGH";
+    if (typePathOffsetAt(t, 300.0f, 18.0f, 72.0f) != 0) return false;
+    const size_t mid = typePathOffsetAt(t, 296.0f, 60.0f, 72.0f);
+    const size_t farPt = typePathOffsetAt(t, 296.0f, 190.0f, 72.0f);
+    return mid > 0 && mid < farPt;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_path_placement.rs effective_range_safeguards_reject_malformed_and_inverted_ranges)
+static bool typePathEffectiveRangeRejectsMalformedAndInverted() {
+    float s = 0, e = 0;
+    auto mk = [](float start, float end) { Text t; t.pathText = true; t.pathStart = start; t.pathEnd = end; return t; };
+    if (typePathEffectiveRange(mk(50.0f, 20.0f), 100.0f, false, s, e)) return false;
+    if (typePathEffectiveRange(mk(-5.0f, 50.0f), 100.0f, false, s, e)) return false;
+    if (typePathEffectiveRange(mk(-5.0f, -1.0f), 100.0f, false, s, e)) return false;
+    const float nanV = std::numeric_limits<float>::quiet_NaN();
+    const float infV = std::numeric_limits<float>::infinity();
+    if (typePathEffectiveRange(mk(nanV, 50.0f), 100.0f, false, s, e)) return false;
+    if (typePathEffectiveRange(mk(10.0f, nanV), 100.0f, false, s, e)) return false;
+    if (typePathEffectiveRange(mk(10.0f, infV), 100.0f, false, s, e)) return false;
+    if (!typePathEffectiveRange(mk(20.0f, 80.0f), 100.0f, false, s, e) || s != 20.0f || e != 80.0f) return false;
+    if (!typePathEffectiveRange(mk(80.0f, 140.0f), 100.0f, true, s, e) || std::fabs(s - 80.0f) > 1e-4f || std::fabs(e - 140.0f) > 1e-4f) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_path_placement.rs crossing_the_path_flips_and_remaps_the_interval,
+// shortened_path_stale_explicit_end_*, shortened_path_start_beyond_new_length_*):
+// flipping remaps symmetrically across the path length and shortened paths clamp stale ranges safely.
+static bool typePathFlipRemapsIntervalAndClampsShortenedPath() {
+    float ns = 0, ne = 0;
+    if (!typePathFlipRemap(10.0f, 40.0f, 100.0f, false, ns, ne)) return false;
+    if (std::fabs(ns - 60.0f) > 1e-4f || std::fabs(ne - 90.0f) > 1e-4f) return false;
+    // Flipping back recovers the original [10, 40].
+    float rs = 0, re = 0;
+    if (!typePathFlipRemap(ns, ne, 100.0f, false, rs, re)) return false;
+    if (std::fabs(rs - 10.0f) > 1e-4f || std::fabs(re - 40.0f) > 1e-4f) return false;
+    // Shortened path: stale explicit end (80 on new length 50) and start beyond length (70 on 50) clamp safely.
+    Text staleEnd; staleEnd.pathText = true; staleEnd.pathStart = 10.0f; staleEnd.pathEnd = 80.0f;
+    if (!typePathEffectiveRange(staleEnd, 50.0f, false, ns, ne) || ns != 10.0f || ne != 50.0f) return false;
+    Text staleStart; staleStart.pathText = true; staleStart.pathStart = 70.0f; staleStart.pathEnd = 90.0f;
+    if (!typePathEffectiveRange(staleStart, 50.0f, false, ns, ne) || ns != 50.0f || ne != 50.0f) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_transform.rs frame, MOVE_REACH_PT = 38.0):
+// 35 pt outside the text frame stays in move reach; 40 pt outside does not; rotated/empty frames stay finite >= 1 px.
+static bool typeTransformFrameAndMoveReachMatchPhotoCraft() {
+    Text box; box.x = 100; box.y = 100; box.boxWidth = 200; box.boxHeight = 80; box.str = "Hello";
+    float q[8] = {};
+    if (!typeTransformFrameQuad(box, q, 72.0f)) return false;
+    if (std::fabs(q[0] - 100.0f) > 1e-3f || std::fabs(q[4] - 300.0f) > 1e-3f || std::fabs(q[5] - 180.0f) > 1e-3f) return false;
+    if (!typeMoveWithinReach(box, 335.0f, 140.0f, 1.0f, 72.0f)) return false;
+    if (typeMoveWithinReach(box, 340.0f, 140.0f, 1.0f, 72.0f)) return false;
+    // Zoom scales screen-point distance: 20 doc px at 200% zoom = 40 screen pt -> outside reach!
+    if (typeMoveWithinReach(box, 320.0f, 140.0f, 2.0f, 72.0f)) return false;
+    // Empty point text still produces a valid >= 1x1 frame.
+    Text empty; empty.x = 50; empty.y = 60; empty.size = 24; empty.str = "";
+    if (!typeTransformFrameQuad(empty, q, 72.0f) || !(q[2] - q[0] >= 1.0f && q[5] - q[1] >= 1.0f)) return false;
+    // Area type frame uses the closed path's bounds mapped by layer rotation.
+    Text area; area.x = 50; area.y = 50; area.rotation = 90.0f; area.areaText = true;
+    area.path = areaPolyPath({{0, 0}, {100, 0}, {100, 40}, {0, 40}});
+    if (!typeTransformFrameQuad(area, q, 72.0f)) return false;
+    // (100, 0) rotated 90 deg around (50, 50) maps to (50, 150).
+    return std::fabs(q[2] - 50.0f) < 1e-2f && std::fabs(q[3] - 150.0f) < 1e-2f;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ctrl_period_cancel_tests.rs):
+// Esc and Cmd/Ctrl+. cancel editing unless Shift/Alt is held or an IME composition is active.
+static bool typeCancelShortcutFollowsCtrlPeriodAndImeRules() {
+    if (!typeCancelShortcut(true, false, false, false, false, false)) return false;
+    if (!typeCancelShortcut(false, true, true, false, false, false)) return false;
+    if (typeCancelShortcut(false, true, true, true, false, false)) return false;   // Shift+Cmd+. grows font size
+    if (typeCancelShortcut(false, true, false, false, false, false)) return false; // plain '.' types a period
+    if (typeCancelShortcut(false, true, true, false, false, true)) return false;   // IME composing keeps session
+    if (typeCancelShortcut(true, false, false, false, false, true)) return false;  // Esc while IME composing keeps session
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/tests.rs dragging_a_box_handle_resizes_the_paragraph_box,
+// type_box_preview.rs a_width_drag_rewraps_the_preview_and_ends_as_the_sync_drag):
+// resizing a paragraph box rewraps lines cleanly and matches synchronous layout.
+static bool typeParagraphBoxResizeRewrapsLines() {
+    Text t; t.x = 20; t.y = 20; t.size = 24; t.boxWidth = 320; t.boxHeight = 160;
+    t.str = "The quick brown fox jumps over the lazy dog";
+    TextLayoutInfo wide, narrow;
+    if (!textLayout(t, wide, 72.0f)) return false;
+    t.boxWidth = 110.0f;
+    if (!textLayout(t, narrow, 72.0f)) return false;
+    if (!(narrow.lines.size() > wide.lines.size())) return false;
+    for (const auto& ln : narrow.lines) if (ln.x1 - ln.x0 > 130.0f) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/locked_layer_alert_tests.rs):
+// locked group locks its descendant text layer while unlocked layers remain editable.
+static bool typeLockedLayerAndGroupPreventEditing() {
+    Doc d = newDoc(300, 200, false);
+    Text t; t.x = 40; t.y = 40; t.size = 28; t.str = "Locked";
+    Fill f; f.kind = FILL_SOLID;
+    addTextLayer(d, t, f);
+    const int textIdx = d.active;
+    if (groupLocked(d, d.layers[textIdx].groupId)) return false;
+    if (!groupLayers(d, {textIdx})) return false;
+    d.groups.back().locked = true;
+    if (!groupLocked(d, d.layers[textIdx].groupId)) return false;
+    if (groupLocked(d, 0)) return false; // unlocked canvas / root layer still editable
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/size_presets_tests.rs
+// the_list_follows_the_type_units_in_pixels, the_list_follows_the_type_units_in_millimetres):
+// presets convert cleanly to px at 144 ppi and to resolution-independent mm.
+static bool typeSizePresetsFollowPixelAndMillimetreUnits() {
+    const TextUnit px144 = textUnit(1, 144.0f);
+    const TextUnit mm72 = textUnit(2, 72.0f);
+    const TextUnit mm300 = textUnit(2, 300.0f);
+    if (typePresetLabel(12.0f * px144.scale, px144.label) != "24 px") return false;
+    if (typePresetLabel(12.0f * mm72.scale, mm72.label) != "4.23 mm") return false;
+    if (typePresetLabel(12.0f * mm300.scale, mm300.label) != "4.23 mm") return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/tests.rs closed_path_aligned_selection_highlights_every_visible_cluster):
+// centered and right-aligned text on a closed path produces negative text-space coordinates yet keeps every cluster visible.
+static bool closedPathAlignedClustersStayVisible() {
+    const BezierPath rect = areaPolyPath({{20, 20}, {220, 20}, {220, 120}, {20, 120}});
+    for (int align : {1, 2}) {
+        Text t; t.x = 0; t.y = 0; t.size = 24; t.align = align; t.pathText = true; t.path = rect;
+        t.pathStart = 575.0f; t.str = "ssssssssssss";
+        TextLayoutInfo l;
+        if (!textLayout(t, l, 72.0f) || l.lines.empty()) return false;
+        if (!(l.lines[0].x0 < 0.0f)) return false;
+        if (l.clusters.size() != 12) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/canvas_tests.rs alt_dragging_a_box_edge_mirrors_the_opposite_edge,
+// alt_pressed_mid_drag_mirrors_about_the_press_centre, alt_mirrors_side_and_corner_drags_and_clamps_at_the_minimum):
+// Alt-dragging a paragraph box mirrors symmetrically about the press-time centre and clamps at MIN_BOX = 4 px.
+static bool typeAltBoxResizeMirrorsAndClampsAtMinimum() {
+    float r[4] = {};
+    // Right edge (handle 5) of [100, 50, 200, 100] (centre = 200, 100): drag to x=340 (+40) with Alt -> [60, 50, 280, 100].
+    typeResizeBox(100, 50, 200, 100, 5, 340, 100, true, r);
+    if (std::fabs(r[0] - 60.0f) > 1e-4f || std::fabs(r[2] - 280.0f) > 1e-4f || std::fabs(r[3] - 100.0f) > 1e-4f) return false;
+    // Releasing Alt mid-drag recomputes from press-time snapshot -> left edge returns to 100, width becomes 240.
+    typeResizeBox(100, 50, 200, 100, 5, 340, 100, false, r);
+    if (std::fabs(r[0] - 100.0f) > 1e-4f || std::fabs(r[2] - 240.0f) > 1e-4f) return false;
+    // Corner drag (handle 0 = top-left) dragged PAST press centre (200, 100) to (250, 150) with Alt clamps to MIN_BOX = 4 around centre!
+    typeResizeBox(100, 50, 200, 100, 0, 250, 150, true, r);
+    if (std::fabs(r[0] - 198.0f) > 1e-4f || std::fabs(r[1] - 98.0f) > 1e-4f ||
+        std::fabs(r[2] - 4.0f) > 1e-4f || std::fabs(r[3] - 4.0f) > 1e-4f) return false;
+    // Bottom-right corner (handle 2) dragged outward to (330, 170) with Alt mirrors both axes symmetrically.
+    typeResizeBox(100, 50, 200, 100, 2, 330, 170, true, r);
+    return std::fabs(r[0] - 70.0f) < 1e-4f && std::fabs(r[1] - 30.0f) < 1e-4f &&
+           std::fabs(r[2] - 260.0f) < 1e-4f && std::fabs(r[3] - 140.0f) < 1e-4f;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/canvas_tests.rs the_overflow_handle_flags_a_box_that_cannot_hold_its_text,
+// the_whole_enlarged_overflow_handle_grabs_in_a_rotated_view, a_short_overflowing_box_keeps_its_middle_handles):
+// paragraph box height clips overflowing lines, sets overflows(), enlarges handle 2 reach, yet keeps middle-handle priority.
+static bool typeParagraphBoxOverflowClipsAndEnlargesHandle() {
+    Text t; t.x = 20; t.y = 20; t.size = 24; t.boxWidth = 100; t.boxHeight = 35;
+    t.str = "One two three four five six seven eight nine ten";
+    TextLayoutInfo tight, roomy;
+    if (!textLayout(t, tight, 72.0f) || !tight.overflows(t.str)) return false;
+    t.boxHeight = 400;
+    if (!textLayout(t, roomy, 72.0f) || roomy.overflows(t.str)) return false;
+    // Enlarged overflow handle (corner 2 at (120, 55)) grabs 7 px away when overflowing (within 11/2*sqrt(2)=7.78),
+    // but NOT when non-overflowing (ordinary reach = 6 px).
+    Text shortBox = t; shortBox.boxHeight = 35;
+    if (typeBoxHandleHit(shortBox, 127.0f, 62.0f, 1.0f, false) != -1) return false;
+    if (typeBoxHandleHit(shortBox, 127.0f, 62.0f, 1.0f, true) != 2) return false;
+    // Short overflowing box (height 14 px): middle-right handle 5 at (120, 27) is 7 px from corner 2
+    // (inside corner 2's 7.78 px enlarged reach, outside 6 px ordinary reach), yet handle 5 still wins!
+    shortBox.boxHeight = 14;
+    if (typeBoxHandleHit(shortBox, 120.0f, 27.0f, 1.0f, true) != 5) return false;
+    // Point text never overflows.
+    Text pt; pt.x = 20; pt.y = 20; pt.size = 24; pt.str = "Hello";
+    TextLayoutInfo ptLayout;
+    if (!textLayout(pt, ptLayout, 72.0f) || ptLayout.overflows(pt.str)) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/canvas_tests.rs a_one_anchor_work_path_is_not_a_path_target,
+// paths_with_too_many_anchors_are_not_hover_targets, hidden_target_path_is_not_a_click_target, click_outside_paths_still_makes_point_text):
+// path target rejects 1-anchor work paths, over-cap (>4096 knot) paths, hidden shape layers, and outside points.
+static bool typePathTargetRejectsOneAnchorOverCapHiddenAndOutside() {
+    // 1. One-anchor work path is not a path target.
+    {
+        Doc d = newDoc(200, 200, false);
+        Subpath sp; sp.closed = false; sp.knots.push_back({80, 80, 80, 80, 80, 80});
+        d.workPath = {sp};
+        if (App::typePathTargetKind(d, 80, 80, false, 1.0f) != 0) return false;
+    }
+    // 2. Path exceeding AreaShape::MAX_KNOTS (4096) is not a hover/click target.
+    {
+        Doc d = newDoc(300, 300, false);
+        Subpath sp; sp.closed = true;
+        for (int i = 0; i < 4097; ++i) {
+            const float a = (float)i * 6.2831853f / 4097.0f;
+            const float x = 150.0f + 80.0f * std::cos(a), y = 150.0f + 80.0f * std::sin(a);
+            sp.knots.push_back({x, y, x, y, x, y});
+        }
+        d.workPath = {sp};
+        if (App::typePathTargetKind(d, 150, 150, false, 1.0f) != 0) return false;
+        if (App::typePathTargetKind(d, 230, 150, false, 1.0f) != 0) return false;
+    }
+    // 3. Hidden shape layer is not a click target; visible shape layer hits area inside and none outside.
+    {
+        Doc d = newDoc(300, 300, false);
+        Shape sh; sh.kind = SHAPE_RECT; sh.x0 = 50; sh.y0 = 50; sh.x1 = 150; sh.y1 = 150;
+        Fill f; f.kind = FILL_SOLID;
+        addShapeLayer(d, sh, f);
+        int shIdx = -1;
+        if (App::typePathTargetKind(d, 100, 100, false, 1.0f, &shIdx) != 1 || shIdx != d.active) return false;
+        if (App::typePathTargetKind(d, 50, 100, false, 1.0f) != 2) return false;
+        if (App::typePathTargetKind(d, 50, 100, true, 1.0f) != 1) return false; // vertical skips OnPath, still inside/area or none
+        if (App::typePathTargetKind(d, 250, 250, false, 1.0f) != 0) return false; // outside makes point text
+        d.layers[d.active].visible = false;
+        if (App::typePathTargetKind(d, 100, 100, false, 1.0f) != 0) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_path_placement.rs body_drag_can_move_text_when_range_reaches_the_open_endpoint):
+// open path body drag keeps the aligned anchor clamped inside [0, length] for left, centre, and right alignment.
+static bool typePathMovedOpenRangeClampsEndpointsByAlignment() {
+    float outEnd = 0;
+    // Left-aligned [20, 60] on length 100 dragged +60 -> anchor clamps at 80? Wait: anchor = clamp(20+60=80), end = min(80+40, 100) = 100.
+    const float sL = typePathMovedOpenRange(20, 60, 60, 0.0f, 100, outEnd);
+    if (std::fabs(sL - 80.0f) > 1e-4f || std::fabs(outEnd - 100.0f) > 1e-4f) return false;
+    // Left-aligned dragged past length (+120) clamps anchor at 100, end at 100.
+    const float sL2 = typePathMovedOpenRange(20, 60, 120, 0.0f, 100, outEnd);
+    if (std::fabs(sL2 - 100.0f) > 1e-4f || std::fabs(outEnd - 100.0f) > 1e-4f) return false;
+    // Right-aligned [40, 80] dragged -60 -> anchor = clamp(80-60=20), start = max(20-40, 0) = 0, end = 20.
+    const float sR = typePathMovedOpenRange(40, 80, -60, 1.0f, 100, outEnd);
+    if (std::fabs(sR - 0.0f) > 1e-4f || std::fabs(outEnd - 20.0f) > 1e-4f) return false;
+    // Center-aligned [30, 70] (center 50, half 20) dragged +40 -> center 90, half = min(20, 90, 10) = 10 -> [80, 100].
+    const float sC = typePathMovedOpenRange(30, 70, 40, 0.5f, 100, outEnd);
+    return std::fabs(sC - 80.0f) < 1e-4f && std::fabs(outEnd - 100.0f) < 1e-4f;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_tests.rs external_edit_invalidates_the_preedit_and_rejects_its_late_commit,
+// reversed_selection_keeps_its_direction_in_byte_offsets, delete_surrounding_bytes_with_preedit_excludes_the_composition,
+// an_empty_point_text_reports_an_available_empty_snapshot):
+static bool typeImeExternalEditAndReversedSelectionAndEmptySnapshot() {
+    // 1. Empty text reports an available zero-byte snapshot.
+    {
+        TypeImeState ed; TypeImeOffsets off;
+        if (!typeImeOffsets("", ed, off) || off.cursorByte != 0 || off.anchorByte != 0 || off.hasPreedit) return false;
+    }
+    // 2. Reversed selection over multi-byte UTF-8 preserves anchorByte > cursorByte.
+    {
+        const std::string utf8 = "a\xC3\xA9" "b"; // "aéb" (4 bytes: 0, 1..3, 3..4)
+        TypeImeState ed; ed.anchor = 2; ed.caret = 1;
+        TypeImeOffsets off;
+        if (!typeImeOffsets(utf8, ed, off) || off.anchorByte != 3 || off.cursorByte != 1) return false;
+    }
+    // 3. External edit invalidates preedit so typeImePreeditIsCurrent rejects stale range and reconcile clears it.
+    {
+        Text t; t.str = "Hello";
+        TypeImeState ed; ed.caret = ed.anchor = 5;
+        if (!typeImeUpdate(t, ed, "\xE3\x81\x82", false) || !ed.hasPreedit) return false;
+        t.str = "External"; // external edit replaced the text behind IME's back
+        TypeImeOffsets off;
+        if (!typeImeOffsets(t.str, ed, off)) return false;
+        if (typeImePreeditIsCurrent(t.str, ed, off)) return false;
+        if (!typeImeReconcilePreedit(t.str, ed) || ed.hasPreedit) return false;
+    }
+    // 4. Delete surrounding bytes with active preedit excludes the composition itself.
+    {
+        Text t; t.str = "abCD";
+        TypeImeState ed; ed.caret = ed.anchor = 2;
+        if (!typeImeUpdate(t, ed, "xy", false) || t.str != "abxyCD") return false;
+        // Delete 1 byte before preedit ('b') and 1 byte after preedit ('C'): composition "xy" stays intact -> "axyD".
+        if (!typeImeDeleteBytes(t, ed, 1, 1) || t.str != "axyD" || !ed.hasPreedit || ed.preeditStart != 1 || ed.preeditLen != 2) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/mask_escape_tests.rs):
+// Escape commits a non-empty Type Mask regardless of useEscToCommit; empty mask or active IME cancels.
+static bool typeMaskEscapeAndPlaceholderRulesMatchPhotoCraft() {
+    if (typeEscapeAction(true, false, false, false) != 1) return false;  // non-empty mask commits even with pref off
+    if (typeEscapeAction(true, false, true, false) != 1) return false;   // non-empty mask commits with pref on
+    if (typeEscapeAction(true, true, true, false) != 2) return false;    // empty mask cancels
+    if (typeEscapeAction(true, false, true, true) != 2) return false;    // composing IME cancels mask
+    if (typeEscapeAction(false, false, true, false) != 1) return false;  // normal Type commits when pref on
+    if (typeEscapeAction(false, false, false, false) != 2) return false; // normal Type cancels when pref off
+    if (typeEscapeAction(false, false, false, true) != 0) return false;  // normal Type ignores Esc while IME composing
+    return true;
+}
+
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -1872,6 +2232,24 @@ int runSelfTests() {
         {"OpenType GSUB table inspection and live glyph shaping", openTypeGsubShapingChangesGlyphs},
         {"Character panel size and tracking presets match PhotoCraft", characterPanelPresetsAndLabelsMatchPhotoCraft},
         {"Type kerning modes, anti-alias coverage and text10 persistence", typeKerningAndAntiAliasModesAndPersistence},
+        {"closed path forward and backward hits clamp at text endpoints", closedPathForwardAndBackwardHitNearEndpoints},
+        {"open path hits keep endpoint clamping", openPathHitsKeepEndpointClamping},
+        {"closed path upstream caret round-trips across the seam", closedPathUpstreamCaretSeamRoundtrip},
+        {"caret hits type on a path along the curve", caretHitsTypeOnPathAlongCurve},
+        {"path placement effective range rejects malformed and inverted ranges", typePathEffectiveRangeRejectsMalformedAndInverted},
+        {"path flip remaps interval and shortened paths clamp safely", typePathFlipRemapsIntervalAndClampsShortenedPath},
+        {"type transform frame and 38pt move reach match PhotoCraft", typeTransformFrameAndMoveReachMatchPhotoCraft},
+        {"type cancel shortcut respects Ctrl+. and active IME composition", typeCancelShortcutFollowsCtrlPeriodAndImeRules},
+        {"paragraph box resize rewraps lines cleanly", typeParagraphBoxResizeRewrapsLines},
+        {"locked group prevents editing descendant text layer", typeLockedLayerAndGroupPreventEditing},
+        {"size presets follow pixel and millimetre type units", typeSizePresetsFollowPixelAndMillimetreUnits},
+        {"closed path aligned text keeps every cluster visible", closedPathAlignedClustersStayVisible},
+        {"Alt paragraph box resize mirrors about centre and clamps at 4px", typeAltBoxResizeMirrorsAndClampsAtMinimum},
+        {"paragraph box overflow clips lines and enlarges handle 2", typeParagraphBoxOverflowClipsAndEnlargesHandle},
+        {"path target rejects 1-anchor, over-cap, hidden and outside clicks", typePathTargetRejectsOneAnchorOverCapHiddenAndOutside},
+        {"open path body drag clamps endpoints by alignment", typePathMovedOpenRangeClampsEndpointsByAlignment},
+        {"IME external edit invalidation, reversed selection and empty snapshot", typeImeExternalEditAndReversedSelectionAndEmptySnapshot},
+        {"Type Mask Escape commit/cancel and IME rules match PhotoCraft", typeMaskEscapeAndPlaceholderRulesMatchPhotoCraft},
     };
     int failed = 0;
     for (const Test& test : tests) {

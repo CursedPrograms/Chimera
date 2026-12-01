@@ -2967,19 +2967,12 @@ static ImVec2 typeCanvasToBoxPoint(ImVec2 p) {
                   typeBoxAnchorY0 + (-sn * dx + cs * dy) / std::max(0.01f, typeBoxScaleY0));
 }
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/pointer.rs box_handle_at): the eight
-// paragraph frame handles stay a fixed size on screen as zoom changes.
+// paragraph frame handles stay a fixed size on screen as zoom changes, plus the enlarged overflow handle.
 static int typeBoxHandleAt(const Text& t, ImVec2 c) {
     if (t.boxWidth <= 0 || t.boxHeight <= 0) return -1;
-    const float mx = t.x + t.boxWidth * 0.5f, my = t.y + t.boxHeight * 0.5f;
-    const float p[16] = {t.x,t.y, t.x+t.boxWidth,t.y, t.x+t.boxWidth,t.y+t.boxHeight, t.x,t.y+t.boxHeight,
-                         mx,t.y, t.x+t.boxWidth,my, mx,t.y+t.boxHeight, t.x,my};
-    const float reach = 6.0f / std::max(zoom, 0.01f), angle = t.rotation * 0.017453292519943295f, cs = std::cos(angle), sn = std::sin(angle);
-    for (int i = 0; i < 8; ++i) {
-        const float dx = (p[i*2] - t.x) * t.scaleX, dy = (p[i*2+1] - t.y) * t.scaleY;
-        const float x = t.x + cs * dx - sn * dy, y = t.y + sn * dx + cs * dy;
-        if (std::fabs(c.x - x) <= reach && std::fabs(c.y - y) <= reach) return i;
-    }
-    return -1;
+    TextLayoutInfo layout;
+    const bool over = textLayout(t, layout, doc.dpi) && layout.overflows(t.str);
+    return typeBoxHandleHit(t, c.x, c.y, zoom, over);
 }
 // Point text uses its rendered bounds as the transform frame; paragraph text has its own frame.
 static int typePointHandleAt(const Text& t, ImVec2 c) {
@@ -3062,14 +3055,6 @@ static float typePathDragStart = 0, typePathDragEnd = 0, typePathDragPointer = 0
 static float typePathDragDelta = 0;
 static float typePathDragInitialSide = 0;
 static bool typePathDragOriginalFlip = false, typePathDragFlipped = false;
-static float typePathMovedOpenRange(float start, float end, float delta, float align, float length, float& outEnd) {
-    // after PhotoCraft (crates/ui-egui/src/tools/type_path_placement.rs moved_open_range): keep the aligned anchor fixed at open endpoints.
-    const float span = end - start, anchor = std::clamp(start + span * align + delta, 0.0f, length);
-    if (align <= 0) { outEnd = std::min(anchor + span, length); return anchor; }
-    if (align >= 1) { outEnd = anchor; return std::max(anchor - span, 0.0f); }
-    const float half = std::min({span * 0.5f, anchor, length - anchor});
-    outEnd = anchor + half; return anchor - half;
-}
 // Signed pointer distance from the unflipped path tangent, used to detect crossing to the other side.
 static float typePathSignedSide(const Text& t, ImVec2 c) {
     const ImVec2 local = typeToTextPoint(t, c); const float arc = typePathNearest(t.path, local.x, local.y);
@@ -3345,17 +3330,9 @@ static void typeScaleByPointer(ImVec2 now, bool constrain) {
 static void typeResizeByPointer(ImVec2 now, bool fromCentre) {
     if (typeResizeHandle < 0 || typeLayer < 0 || typeLayer >= (int)doc.layers.size() || !doc.layers[typeLayer].isText()) return;
     now = typeCanvasToBoxPoint(now);
-    const int h = typeResizeHandle; const bool left = h == 0 || h == 3 || h == 7, right = h == 1 || h == 2 || h == 5;
-    const bool top = h == 0 || h == 1 || h == 4, bottom = h == 2 || h == 3 || h == 6;
-    float x0 = typeBoxX0, y0 = typeBoxY0, x1 = typeBoxX0 + typeBoxW0, y1 = typeBoxY0 + typeBoxH0;
-    if (left) x0 = std::min(now.x, x1 - 4.0f); if (right) x1 = std::max(now.x, x0 + 4.0f);
-    if (top) y0 = std::min(now.y, y1 - 4.0f); if (bottom) y1 = std::max(now.y, y0 + 4.0f);
-    if (fromCentre) {
-        const float cx = typeBoxX0 + typeBoxW0 * 0.5f, cy = typeBoxY0 + typeBoxH0 * 0.5f;
-        if (left || right) { const float half = std::max(2.0f, std::fabs((left ? x0 : x1) - cx)); x0 = cx - half; x1 = cx + half; }
-        if (top || bottom) { const float half = std::max(2.0f, std::fabs((top ? y0 : y1) - cy)); y0 = cy - half; y1 = cy + half; }
-    }
-    Layer& L = doc.layers[typeLayer]; L.text.x = x0; L.text.y = y0; L.text.boxWidth = x1 - x0; L.text.boxHeight = y1 - y0;
+    float rect[4] = {};
+    typeResizeBox(typeBoxX0, typeBoxY0, typeBoxW0, typeBoxH0, typeResizeHandle, now.x, now.y, fromCentre, rect);
+    Layer& L = doc.layers[typeLayer]; L.text.x = rect[0]; L.text.y = rect[1]; L.text.boxWidth = rect[2]; L.text.boxHeight = rect[3];
     renderFill(doc, L); changed();
 }
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/editing.rs insert_typed): mutate only the
@@ -3947,8 +3924,11 @@ static void typeEditor() {
         typeStyleSelectionLayer=typeLayer;typeStyleSelectionValid=!typeMaskEditing;
     }
     ImGui::TextDisabled("Ctrl+Enter or click away to finish, Esc too");
-    const bool cancel = ImGui::IsKeyPressed(ImGuiKey_Escape);
-    const bool done = ImGui::GetIO().KeyCtrl && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter));
+    const bool escPressed = ImGui::IsKeyPressed(ImGuiKey_Escape);
+    const int escAct = escPressed ? typeEscapeAction(typeMaskEditing, typeBuf[0] == '\0', false, typeIme.hasPreedit) : 0;
+    const bool cancel = (escAct == 2) || typeCancelShortcut(false, ImGui::IsKeyPressed(ImGuiKey_Period),
+                                         typeCommand, typeIo.KeyShift, typeIo.KeyAlt, typeIme.hasPreedit);
+    const bool done = (escAct == 1) || (ImGui::GetIO().KeyCtrl && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)));
     ImGui::End();
     if(cancel)typeCancel();else if(done||finishTypeScript)typeCommit();
 }
@@ -4870,10 +4850,18 @@ static void drawCanvas() {
                 const float hx1 = L.text.boxWidth > 0 ? x1 : b[2], hy1 = L.text.boxWidth > 0 ? y1 : b[3];
                 const float mx = (hx0 + hx1) * 0.5f, my = (hy0 + hy1) * 0.5f;
                 const float handles[16] = {hx0,hy0, hx1,hy0, hx1,hy1, hx0,hy1, mx,hy0, hx1,my, mx,hy1, hx0,my};
+                TextLayoutInfo boxLayout;
+                const bool boxOver = L.text.boxWidth > 0 && L.text.boxHeight > 0 && textLayout(L.text, boxLayout, doc.dpi) && boxLayout.overflows(L.text.str);
                 for (int k = 0; k < 8; ++k) {
                     const ImVec2 p = L.text.boxWidth > 0 ? framePoint(handles[k * 2], handles[k * 2 + 1]) : toScreen(handles[k * 2], handles[k * 2 + 1]);
-                    dl->AddRectFilled(ImVec2(p.x - 3.5f, p.y - 3.5f), ImVec2(p.x + 3.5f, p.y + 3.5f), IM_COL32(255,255,255,255));
-                    dl->AddRect(ImVec2(p.x - 3.5f, p.y - 3.5f), ImVec2(p.x + 3.5f, p.y + 3.5f), C_PINK);
+                    const float hs = (boxOver && k == 2) ? 5.5f : 3.5f; // PhotoCraft OVERFLOW_HANDLE = 11.0 px vs 7.0 px
+                    dl->AddRectFilled(ImVec2(p.x - hs, p.y - hs), ImVec2(p.x + hs, p.y + hs), IM_COL32(255,255,255,255));
+                    dl->AddRect(ImVec2(p.x - hs, p.y - hs), ImVec2(p.x + hs, p.y + hs), C_PINK);
+                    if (boxOver && k == 2) {
+                        const float arm = hs - 2.5f;
+                        dl->AddLine(ImVec2(p.x - arm, p.y), ImVec2(p.x + arm, p.y), IM_COL32(0, 0, 0, 255), 1.0f);
+                        dl->AddLine(ImVec2(p.x, p.y - arm), ImVec2(p.x, p.y + arm), IM_COL32(0, 0, 0, 255), 1.0f);
+                    }
                 }
             }
             // after PhotoCraft (crates/ui-egui/src/tools/type_tool/overlay.rs draw_overlay, ime_edit.rs ime_geometry):

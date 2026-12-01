@@ -146,9 +146,10 @@ struct TextLayoutInfo {
     std::vector<TextLineInfo> lines;
     std::vector<TextClusterInfo> clusters;
     std::vector<std::pair<float, float>> glyphPos;
-    // after PhotoCraft (crates/text/src/layout.rs TextLayout::hit_test_line, caret)
+    // after PhotoCraft (crates/text/src/layout.rs TextLayout::hit_test_line, caret, overflows)
     size_t hitTestLine(float x, float y) const;
     void caret(size_t offset, float& outX, float& outTop, float& outBottom) const;
+    bool overflows(const std::string& text) const;
 };
 bool textLayout(const Text& t, TextLayoutInfo& out, float dpi = 72.0f);
 
@@ -202,6 +203,19 @@ bool textSetKerning(Text& text, size_t start, size_t end, bool kerningOff, float
 const std::vector<float>& typeSizePresets();
 const std::vector<std::vector<float>>& typeTrackingPresets();
 std::string typePresetLabel(float value, const char* unit);
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/layout.rs offset_at, type_path_placement.rs effective_range,
+// type_transform.rs frame/MOVE_REACH_PT, ctrl_period_cancel_tests.rs): path caret hit-test, range safeguards & transform frame.
+size_t typePathOffsetAt(const Text& t, float docX, float docY, float dpi = 72.0f);
+bool typePathEffectiveRange(const Text& t, float pathLength, bool closed, float& outStart, float& outEnd);
+bool typePathFlipRemap(float start, float end, float pathLength, bool closed, float& outStart, float& outEnd);
+float typePathMovedOpenRange(float start, float end, float delta, float align, float length, float& outEnd);
+bool typeTransformFrameQuad(const Text& t, float outQuad[8], float dpi = 72.0f);
+bool typeMoveWithinReach(const Text& t, float docX, float docY, float zoom, float dpi = 72.0f);
+bool typeCancelShortcut(bool isEscape, bool isPeriod, bool command, bool shift, bool alt, bool imeComposing);
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/pointer.rs resize_box, box_handle_at, mask_escape_tests.rs)
+void typeResizeBox(float x0, float y0, float w0, float h0, int handle, float px, float py, bool alt, float outRect[4]);
+int typeBoxHandleHit(const Text& t, float cx, float cy, float zoom, bool overflows = false);
+int typeEscapeAction(bool isMask, bool maskEmpty, bool useEscToCommit, bool imeComposing);
 
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs, ime.rs): IME preedit / composition
 // state in Unicode character indices, validated against the live text before mutating or underlining.
