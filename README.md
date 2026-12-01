@@ -194,6 +194,11 @@ Mimic is installed, or in a Mimic folder nearby; otherwise use **Filter > Mimic 
   contour presets, the global light, Fill opacity, Blend Interior Effects as Group, several strokes / shadows /
   overlays per layer, **Blend If** (This Layer / Underlying Layer by Gray, Red, Green or Blue, Alt splits a point), Copy / Paste / Clear Layer Style and Rasterize Layer Style. The fx badge on a layer switches its
   effects on and off. Ported from PhotoCraft's renderer, checked against Photoshop's own readings.
+- **Paths and the pen tools:** a Paths panel (the Work Path and saved paths, Fill Path, Stroke Path, Load Path as a
+  Selection, Make Work Path from Selection with a tolerance, Define Custom Shape) and Photoshop's pen tools: Pen with
+  Rubber Band, Auto Add/Delete and Alt to break handles, Freeform Pen with Curve Fit, Curvature Pen, Add / Delete
+  Anchor, Convert Point, Path and Direct Selection (marquee-select anchors, Alt-drag copies, scale and rotate).
+  Path operations combine, subtract, intersect and exclude shapes; components arrange, align and distribute.
 - **Layer comps** (View > Layer Comps): remember the layers' visibility, position and layer style as named comps,
   step through them with the arrows, update one property at a time, get back the Last Document State, and export
   every comp as a PNG (File > Export > Layer Comps to Files). A warning marks comps whose layers were deleted.
