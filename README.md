@@ -172,7 +172,10 @@ Mimic is installed, or in a Mimic folder nearby; otherwise use **Filter > Mimic 
   frame turns over a fixed picture.
 - **Overlays:** rule of thirds, grid, diagonal, triangle, golden ratio and golden spiral.
 - **The shield** outside the crop: opacity, Match Canvas or a custom colour, Auto Adjust Opacity, Show Cropped Area.
-- **Presets:** ratios and W x H x Resolution (for example 4 x 5 in at 300 ppi), and your own saved presets.
+- **Presets:** ratios and W x H x Resolution (for example 4 x 5 in at 300 ppi, in px, in, cm, mm, pt or pc), Front
+  Image (I) to take another picture's size, and your own saved presets.
+- **Auto Center Preview** keeps the crop in the middle of the window, and a small task bar under the frame has the
+  ratio, Straighten, Cancel and Done (View > Contextual Task Bar).
 - **Straighten:** draw a line along something that should be level; the frame turns to match.
 - **Delete Cropped Pixels** on or off, and **content-aware** filling of the corners a turned crop leaves.
 - **Perspective Crop:** four corners and a warp, keeping the document's layers.
