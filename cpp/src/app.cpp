@@ -3514,17 +3514,72 @@ static bool penAnchorSelected(int subpath, int knot) {
     return std::find(penSelectedAnchors.begin(), penSelectedAnchors.end(),
                      std::array<int, 2>{subpath, knot}) != penSelectedAnchors.end();
 }
-// a knot's handles made smooth from its neighbours (Catmull-Rom: the Curvature Pen's way)
-static void smoothKnot(Subpath& sp, int i) {
-    const int n = (int)sp.knots.size();
-    Knot& k = sp.knots[i];
-    const bool hasPrev = sp.closed || i > 0, hasNext = sp.closed || i < n - 1;
-    const Knot& a = sp.knots[hasPrev ? (i + n - 1) % n : i];
-    const Knot& b = sp.knots[hasNext ? (i + 1) % n : i];
-    const float tx = (b.ax - a.ax) / 6, ty = (b.ay - a.ay) / 6;
-    k.ix = k.ax - tx; k.iy = k.ay - ty; k.ox = k.ax + tx; k.oy = k.ay + ty; k.smooth = true;
+// after PhotoCraft (crates/vector/src/edit.rs curvature_knots)
+void refreshCurvaturePath(Subpath& sp) {
+    const size_t n = sp.knots.size();
+    std::vector<std::array<double, 2>> anchors(n);
+    std::vector<std::array<std::array<double, 2>, 3>> controls(n);
+    for (size_t i = 0; i < n; ++i) {
+        const Knot& knot = sp.knots[i];
+        anchors[i] = {knot.ax, knot.ay};
+        controls[i] = {anchors[i], anchors[i], anchors[i]};
+    }
+    auto distance = [](const std::array<double, 2>& a, const std::array<double, 2>& b) {
+        return std::hypot(b[0] - a[0], b[1] - a[1]);
+    };
+    auto direction = [&](const std::array<double, 2>& a, const std::array<double, 2>& b,
+                         std::array<double, 2>& unit) {
+        const double length = distance(a, b);
+        if (!(length > 1e-9) || !std::isfinite(length)) return false;
+        unit = {(b[0] - a[0]) / length, (b[1] - a[1]) / length};
+        return true;
+    };
+    for (size_t i = 0; i < n; ++i) {
+        if (n < 3 || !sp.knots[i].smooth || (!sp.closed && (i == 0 || i + 1 == n))) continue;
+        const auto& point = anchors[i];
+        const auto& previous = anchors[(i + n - 1) % n];
+        const auto& next = anchors[(i + 1) % n];
+        std::array<double, 2> unit{};
+        if (!direction(previous, next, unit) && !direction(point, next, unit)) continue;
+        const double inLength = distance(previous, point) / 3.0;
+        const double outLength = distance(point, next) / 3.0;
+        controls[i] = {point,
+                       {point[0] - unit[0] * inLength, point[1] - unit[1] * inLength},
+                       {point[0] + unit[0] * outLength, point[1] + unit[1] * outLength}};
+    }
+    if (!sp.closed && n >= 3) {
+        if (sp.knots.front().smooth) {
+            std::array<double, 2> unit{};
+            if (direction(anchors[0], controls[1][1], unit)) {
+                const double length = distance(anchors[0], anchors[1]) / 3.0;
+                controls[0][2] = {anchors[0][0] + unit[0] * length, anchors[0][1] + unit[1] * length};
+            }
+        }
+        if (sp.knots.back().smooth) {
+            std::array<double, 2> unit{};
+            if (direction(anchors[n - 1], controls[n - 2][2], unit)) {
+                const double length = distance(anchors[n - 1], anchors[n - 2]) / 3.0;
+                controls[n - 1][1] = {anchors[n - 1][0] + unit[0] * length, anchors[n - 1][1] + unit[1] * length};
+            }
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        Knot& knot = sp.knots[i];
+        if (knot.smooth) {
+            knot.ix = (float)controls[i][1][0]; knot.iy = (float)controls[i][1][1];
+            knot.ox = (float)controls[i][2][0]; knot.oy = (float)controls[i][2][1];
+        }
+    }
 }
-static void smoothAll(Subpath& sp) { for (int i = 0; i < (int)sp.knots.size(); ++i) smoothKnot(sp, i); }
+static void smoothKnot(Subpath& sp, int i) {
+    if (i < 0 || i >= (int)sp.knots.size()) return;
+    sp.knots[i].smooth = true;
+    refreshCurvaturePath(sp);
+}
+static void smoothAll(Subpath& sp) {
+    for (Knot& knot : sp.knots) knot.smooth = true;
+    refreshCurvaturePath(sp);
+}
 // what's under the mouse: an anchor or a handle (part 0/1/2), within px screen pixels
 static bool penHit(const BezierPath& path, ImVec2 c, float px, float viewZoom, int& sub, int& knot, int& part, bool handles) {
     for (int s2 = (int)path.size() - 1; s2 >= 0; --s2)
@@ -5988,7 +6043,7 @@ static void canvasInput() {
                 if (penSub >= 0 && penSub < (int)doc.workPath.size()) {
                     Subpath& sp = doc.workPath[penSub];
                     if (sp.knots.size() >= 2 && std::hypot(sp.knots[0].ax - c.x, sp.knots[0].ay - c.y) * zoom <= 8) {   // on the first: closed
-                        remember("Close Path"); sp.closed = true; if (pm == PN_CURVE) smoothAll(sp); penSub = -1; dragging = false; changed(); break;
+                        remember("Close Path"); sp.closed = true; if (pm == PN_CURVE) refreshCurvaturePath(sp); penSub = -1; dragging = false; changed(); break;
                     }
                 }
                 if (pm == PN_PEN && (penSub < 0 || penSub >= (int)doc.workPath.size()) && selectedPath == "work") {
@@ -6044,8 +6099,14 @@ static void canvasInput() {
                 }
                 Subpath& sp = doc.workPath[penSub];
                 Knot k; k.ax = k.ix = k.ox = c.x; k.ay = k.iy = k.oy = c.y;
+                k.smooth = pm == PN_CURVE;
                 sp.knots.push_back(k);
-                if (pm == PN_CURVE) smoothAll(sp);
+                if (pm == PN_CURVE) {
+                    refreshCurvaturePath(sp);
+                    penGrabSub = penSub;
+                    penGrabKnot = (int)sp.knots.size() - 1;
+                    penGrabPart = 0;
+                }
                 else { penGrabSub = penSub; penGrabKnot = (int)sp.knots.size() - 1; penGrabPart = 2; }   // a drag pulls its handles out
                 changed();
                 break;
@@ -6338,7 +6399,7 @@ static void canvasInput() {
                 k.ix = c.x; k.iy = c.y;
                 if (k.smooth) { const float l = std::hypot(k.ox - k.ax, k.oy - k.ay), m = std::max(1e-3f, std::hypot(k.ix - k.ax, k.iy - k.ay)); k.ox = k.ax - (k.ix - k.ax) / m * l; k.oy = k.ay - (k.iy - k.ay) / m * l; }
             }
-            if (penMode() == PN_CURVE) smoothAll(sp);
+            if (penMode() == PN_CURVE) refreshCurvaturePath(sp);
             changed();
             break;
         }

@@ -722,6 +722,63 @@ static bool penResumesOpenPathsFromEitherEndpoint() {
            App::findOpenPathEndpoint(path, 110, 30, 1, sub, reverse) && sub == 1 && reverse;
 }
 
+// after PhotoCraft (crates/vector/src/edit.rs curvature_knots)
+static bool curvaturePenUsesChordalHandlesAndReflowsTheLoop() {
+    Subpath path;
+    path.closed = true;
+    for (const std::array<float, 2> point : {std::array<float, 2>{0, 50}, {100, 0}, {200, 50}, {100, 100}}) {
+        Knot knot; knot.ax = knot.ix = knot.ox = point[0]; knot.ay = knot.iy = point[1]; knot.smooth = true;
+        path.knots.push_back(knot);
+    }
+    App::refreshCurvaturePath(path);
+    const float thirdDiagonal = std::sqrt(12500.0f) / 3.0f;
+    if (std::fabs(path.knots[1].ix - (100 - thirdDiagonal)) > 0.001f ||
+        std::fabs(path.knots[1].ox - (100 + thirdDiagonal)) > 0.001f ||
+        path.knots[1].iy != 0 || path.knots[1].oy != 0) return false;
+    const float oldNeighborHandle = path.knots[0].oy;
+    path.knots[1].ay += 60;
+    App::refreshCurvaturePath(path);
+    return std::fabs(path.knots[1].iy - (60 - thirdDiagonal)) > 0.01f &&
+           std::fabs(path.knots[0].oy - oldNeighborHandle) > 0.01f;
+}
+
+// after PhotoCraft (crates/vector/src/edit.rs curvature_knots)
+static bool curvaturePenHonorsCornersAndOpenEndpoints() {
+    Subpath closed = rectangularPath(0, 0, 100, 100)[0];
+    closed.knots[0].ix = -3; closed.knots[0].ox = 4;
+    closed.knots[1].smooth = true;
+    App::refreshCurvaturePath(closed);
+    const float diagonalThird = 100.0f / (3.0f * std::sqrt(2.0f));
+    if (std::fabs(closed.knots[1].ix - (100.0f - diagonalThird)) > 0.001f ||
+        std::fabs(closed.knots[1].iy + diagonalThird) > 0.001f ||
+        std::fabs(closed.knots[1].ox - (100.0f + diagonalThird)) > 0.001f ||
+        std::fabs(closed.knots[1].oy - diagonalThird) > 0.001f ||
+        closed.knots[0].ix != -3 || closed.knots[0].ox != 4) return false;
+    Subpath open;
+    for (const std::array<float, 2> point : {std::array<float, 2>{0, 50}, {50, 0}, {100, 50}}) {
+        Knot knot; knot.ax = knot.ix = knot.ox = point[0]; knot.ay = knot.iy = knot.oy = point[1]; knot.smooth = true;
+        open.knots.push_back(knot);
+    }
+    App::refreshCurvaturePath(open);
+    return std::fabs(open.knots[1].ix - (50.0f - std::sqrt(5000.0f) / 3.0f)) < 0.001f &&
+           std::fabs(open.knots[1].ox - (50.0f + std::sqrt(5000.0f) / 3.0f)) < 0.001f &&
+           open.knots[0].ox != open.knots[0].ax && open.knots[2].ix != open.knots[2].ax;
+}
+
+// after PhotoCraft (crates/vector/src/edit.rs curvature_knots)
+static bool curvaturePenCoincidentAnchorsKeepFiniteHandles() {
+    Subpath path;
+    for (int i = 0; i < 3; ++i) {
+        Knot knot; knot.ax = knot.ix = knot.ox = 5; knot.ay = knot.iy = knot.oy = 7; knot.smooth = true;
+        path.knots.push_back(knot);
+    }
+    App::refreshCurvaturePath(path);
+    return std::all_of(path.knots.begin(), path.knots.end(), [](const Knot& knot) {
+        return std::isfinite(knot.ix) && std::isfinite(knot.iy) && std::isfinite(knot.ox) && std::isfinite(knot.oy) &&
+               knot.ix == knot.ax && knot.iy == knot.ay && knot.ox == knot.ax && knot.oy == knot.ay;
+    });
+}
+
 // after PhotoCraft (crates/vector/src/trace.rs corners_have_bounded_work_for_many_tiny_segments)
 static bool pathCornerDetectionWorkIsBounded() {
     std::vector<VectorTrace::Point> points;
@@ -3231,6 +3288,9 @@ int runSelfTests() {
         {"Pen Alt breaks the outgoing handle", penAltBreaksTheOutHandleWithoutMovingTheIncomingCurve},
         {"Pen Auto Add/Delete edits segments and interior anchors", penAutoAddDeleteEditsSegmentsAndInteriorAnchors},
         {"Pen resumes open paths from either endpoint", penResumesOpenPathsFromEitherEndpoint},
+        {"Curvature Pen uses chordal handles and reflows", curvaturePenUsesChordalHandlesAndReflowsTheLoop},
+        {"Curvature Pen honors corners and open endpoints", curvaturePenHonorsCornersAndOpenEndpoints},
+        {"Curvature Pen keeps coincident anchors finite", curvaturePenCoincidentAnchorsKeepFiniteHandles},
         {"path corner detection has bounded work", pathCornerDetectionWorkIsBounded},
         {"path tracing rejects invalid masks", pathContoursRejectInvalidMasks},
         {"deep knockout uses the Background floor", deepKnockoutUsesBackgroundFloor},
