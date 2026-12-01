@@ -252,6 +252,8 @@ static int magneticSelMode = SEL_NEW;
 static float pupilSize = 50, redDarken = 50;
 static int selMode = SEL_NEW; static float selFeather = 0;
 static std::string selectedPath = "work";
+static const std::string vectorMaskPathKey = "\x1fvector-mask";
+static BezierPath& penTargetPath();
 static float pathPanelStrokeWidth = 4.0f;
 static float pathTraceTolerance = 2.0f;
 static float pathFillColor[3] = {0, 0.482f, 0.718f};
@@ -481,12 +483,17 @@ static Stroke stroke;
 static std::vector<int> ants; static int antsVersion = -1;
 
 // thumbnails
-static std::vector<GLuint> thumbs, mthumbs; static int thumbVersion = -1; static double thumbAt = 0;
+static std::vector<GLuint> thumbs, mthumbs, vmthumbs; static int thumbVersion = -1; static double thumbAt = 0;
 
 static double now() { return SDL_GetTicks() / 1000.0; }
 static void syncTool();
 static void say(const std::string& s) { toast = s; toastUntil = now() + 5; }
-static void changed(Rect r = {0, 0, 1 << 30, 1 << 30}) { magneticClear(); dirty = dirty.unite(r.clip(doc.w, doc.h)); docVersion++; doc.dirty = true; }
+static void changed(Rect r = {0, 0, 1 << 30, 1 << 30}) {
+    if (tool == T_PEN && selectedPath == vectorMaskPathKey && doc.active >= 0 &&
+        doc.active < (int)doc.layers.size() && doc.cur().hasVectorMask &&
+        !rebuildVectorMask(doc.cur(), doc.w, doc.h)) say("The vector mask path could not be rasterized");
+    magneticClear(); dirty = dirty.unite(r.clip(doc.w, doc.h)); docVersion++; doc.dirty = true;
+}
 static void selChanged() { selVersion++; }
 
 // ---------- document tabs ----------
@@ -595,7 +602,7 @@ static void uploadView() {
         dirty = {0, 0, doc.w, doc.h};
     }
     if (dirty.empty()) return;
-    composite(doc, view, dirty, showMask && doc.cur().hasMask);
+    composite(doc, view, dirty, showMask && (doc.cur().hasMask || doc.cur().hasVectorMask));
     glBindTexture(GL_TEXTURE_2D, viewTex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, doc.w);
@@ -657,7 +664,7 @@ static bool uploadCropBeyond() {
 }
 
 // a small picture of a layer (or its mask), on the checkerboard
-static void makeThumb(GLuint& t, const Layer& l, bool mask) {
+static void makeThumb(GLuint& t, const Layer& l, bool mask, bool vectorMask = false) {
     const int S = 40;
     std::vector<uint8_t> px((size_t)S * S * 4);
     const float k = std::max((float)doc.w, (float)doc.h) / S;
@@ -668,6 +675,14 @@ static void makeThumb(GLuint& t, const Layer& l, bool mask) {
             const uint8_t chk = ((x / 5 + y / 5) & 1) ? 0x55 : 0x77;
             o[0] = o[1] = o[2] = chk; o[3] = 255;
             if (cx < 0 || cy < 0 || cx >= doc.w || cy >= doc.h) { o[0] = o[1] = o[2] = 0x24; continue; }
+            if (vectorMask) {
+                uint8_t v = 255;
+                if (l.vectorMaskWidth == doc.w && l.vectorMaskHeight == doc.h &&
+                    l.vectorMaskRaster.size() == (size_t)doc.w * doc.h)
+                    v = l.vectorMaskRaster[(size_t)cy * doc.w + cx];
+                o[0] = o[1] = o[2] = v;
+                continue;
+            }
             const int lx = cx - l.x, ly = cy - l.y;
             const bool in = lx >= 0 && ly >= 0 && lx < l.img.w && ly < l.img.h;
             if (mask) { const uint8_t v = in ? l.mask[(size_t)ly * l.img.w + lx] : 255; o[0] = o[1] = o[2] = v; continue; }
@@ -699,10 +714,11 @@ static void maskColours() {
 static void updateThumbs() {
     if (thumbVersion == docVersion || (thumbVersion >= 0 && thumbs.size() == doc.layers.size() && now() - thumbAt < 0.25)) return;   // new or removed layers: at once
     thumbVersion = docVersion; thumbAt = now();
-    thumbs.resize(doc.layers.size(), 0); mthumbs.resize(doc.layers.size(), 0);
+    thumbs.resize(doc.layers.size(), 0); mthumbs.resize(doc.layers.size(), 0); vmthumbs.resize(doc.layers.size(), 0);
     for (size_t i = 0; i < doc.layers.size(); ++i) {
         makeThumb(thumbs[i], doc.layers[i], false);
         if (doc.layers[i].hasMask) makeThumb(mthumbs[i], doc.layers[i], true);
+        if (doc.layers[i].hasVectorMask) makeThumb(vmthumbs[i], doc.layers[i], true, true);
     }
 }
 
@@ -1605,7 +1621,8 @@ static void changelingStart() {
     else {
         const Layer& l = doc.cur();
         img = l.img; clX = l.x; clY = l.y;
-        for (int y = 0; y < img.h; ++y) for (int x = 0; x < img.w; ++x) img.at(x, y)[3] = (uint8_t)(img.at(x, y)[3] * l.maskAt(x, y) / 255);
+        for (int y = 0; y < img.h; ++y) for (int x = 0; x < img.w; ++x)
+            img.at(x, y)[3] = (uint8_t)(img.at(x, y)[3] * l.combinedMaskAt(x, y, x + l.x, y + l.y) / 255);
     }
     // the Changelings see a photo: flattened onto white; the transparency comes back afterwards
     clW = img.w; clH = img.h; clAlpha.resize((size_t)img.w * img.h);
@@ -1731,7 +1748,8 @@ static bool pluginInput(PluginRun& r, int source, const std::string& name, std::
     else {
         const Layer& l = doc.cur();
         img = l.img; r.x = l.x; r.y = l.y;
-        for (int y = 0; y < img.h; ++y) for (int x = 0; x < img.w; ++x) img.at(x, y)[3] = (uint8_t)(img.at(x, y)[3] * l.maskAt(x, y) / 255);
+        for (int y = 0; y < img.h; ++y) for (int x = 0; x < img.w; ++x)
+            img.at(x, y)[3] = (uint8_t)(img.at(x, y)[3] * l.combinedMaskAt(x, y, x + l.x, y + l.y) / 255);
     }
     r.w = img.w; r.h = img.h; r.alpha.resize((size_t)img.w * img.h);
     for (size_t i = 0; i < r.alpha.size(); ++i) {
@@ -1808,7 +1826,8 @@ static void bathosStart() {
     else {
         const Layer& l = doc.cur();
         img = l.img; btX = l.x; btY = l.y;
-        for (int y = 0; y < img.h; ++y) for (int x = 0; x < img.w; ++x) img.at(x, y)[3] = (uint8_t)(img.at(x, y)[3] * l.maskAt(x, y) / 255);
+        for (int y = 0; y < img.h; ++y) for (int x = 0; x < img.w; ++x)
+            img.at(x, y)[3] = (uint8_t)(img.at(x, y)[3] * l.combinedMaskAt(x, y, x + l.x, y + l.y) / 255);
     }
     // Bathos sees a photo: flattened onto white; the transparency comes back afterwards
     btW = img.w; btH = img.h; btAlpha.resize((size_t)img.w * img.h);
@@ -2673,7 +2692,8 @@ static void styleStart() {
     else {
         const Layer& l = doc.cur();
         img = l.img; stX = l.x; stY = l.y;
-        for (int y = 0; y < img.h; ++y) for (int x = 0; x < img.w; ++x) img.at(x, y)[3] = (uint8_t)(img.at(x, y)[3] * l.maskAt(x, y) / 255);
+        for (int y = 0; y < img.h; ++y) for (int x = 0; x < img.w; ++x)
+            img.at(x, y)[3] = (uint8_t)(img.at(x, y)[3] * l.combinedMaskAt(x, y, x + l.x, y + l.y) / 255);
     }
     if (stThread.joinable()) stThread.join();
     stErr.clear(); stThreadErr.clear(); stState = 1; stStarted = now();
@@ -3833,7 +3853,7 @@ static void applyPerspectiveCrop() {
     mapMarks(doc.samplers);
     mapMarks(doc.counts);
     mapMarks(doc.notes);
-    for (auto &subpath : doc.workPath)
+    for (auto &subpath : penTargetPath())
         for (Knot &knot : subpath.knots) {
             ImVec2 p;
             if (mapPerspectivePoint(inv, w, ht, knot.ax, knot.ay, p)) {
@@ -4221,20 +4241,20 @@ static std::uint64_t penPathSignature(const BezierPath& path) {
     return hash;
 }
 static void validatePenPathSelection() {
-    if (!penPathSelectedComponents.empty() && penPathSelectionSignature != penPathSignature(doc.workPath)) {
+    if (!penPathSelectedComponents.empty() && penPathSelectionSignature != penPathSignature(penTargetPath())) {
         penPathSelectedComponents.clear();
         penPathSelectionSignature = 0;
     }
 }
 static void validatePenAnchorSelection() {
-    if (!penSelectedAnchors.empty() && penAnchorSelectionSignature != penPathSignature(doc.workPath)) {
+    if (!penSelectedAnchors.empty() && penAnchorSelectionSignature != penPathSignature(penTargetPath())) {
         penSelectedAnchors.clear();
         penAnchorSelectionSignature = 0;
     }
 }
 static bool penPathComponentSelected(int subpath) {
     size_t head = (size_t)subpath;
-    while (head > 0 && head < doc.workPath.size() && doc.workPath[head].op == PATH_JOIN) --head;
+    while (head > 0 && head < penTargetPath().size() && penTargetPath()[head].op == PATH_JOIN) --head;
     return std::find(penPathSelectedComponents.begin(), penPathSelectedComponents.end(), (int)head) != penPathSelectedComponents.end();
 }
 static bool penAnchorSelected(int subpath, int knot) {
@@ -4352,7 +4372,7 @@ static bool penHit(const BezierPath& path, ImVec2 c, float px, float viewZoom, i
     return false;
 }
 static bool penHit(ImVec2 c, float px, int& sub, int& knot, int& part, bool handles) {
-    return penHit(doc.workPath, c, px, zoom, sub, knot, part, handles);
+    return penHit(penTargetPath(), c, px, zoom, sub, knot, part, handles);
 }
 // the nearest point on a segment of the path: its subpath, the segment (from knot i) and t along it
 static bool penNearSegment(const BezierPath& path, ImVec2 c, float px, float viewZoom, int& sub, int& seg, float& tOut) {
@@ -4375,7 +4395,7 @@ static bool penNearSegment(const BezierPath& path, ImVec2 c, float px, float vie
     return found;
 }
 static bool penNearSegment(ImVec2 c, float px, int& sub, int& seg, float& tOut) {
-    return penNearSegment(doc.workPath, c, px, zoom, sub, seg, tOut);
+    return penNearSegment(penTargetPath(), c, px, zoom, sub, seg, tOut);
 }
 // a knot put in at t along segment i (de Casteljau: the curve keeps its shape)
 static void penSplit(Subpath& sp, int i, float t) {
@@ -4452,15 +4472,23 @@ static std::vector<uint8_t> pathSelection(const BezierPath& path, int width, int
 static std::vector<uint8_t> pathSelection(const BezierPath& path) { return pathSelection(path, doc.w, doc.h); }
 static const BezierPath* pathDocumentTarget(const Doc& source, const std::string& name) {
     if (name == "work") return source.workPath.empty() ? nullptr : &source.workPath;
+    if (name == vectorMaskPathKey && source.active >= 0 && source.active < (int)source.layers.size() &&
+        source.layers[source.active].hasVectorMask) return &source.layers[source.active].vectorMaskPath;
     const auto found = std::find_if(source.paths.begin(), source.paths.end(),
                                     [&](const NamedPath& path) { return path.name == name; });
     return found == source.paths.end() ? nullptr : &found->path;
 }
 static BezierPath* mutablePathDocumentTarget(Doc& source, const std::string& name) {
     if (name == "work") return source.workPath.empty() ? nullptr : &source.workPath;
+    if (name == vectorMaskPathKey && source.active >= 0 && source.active < (int)source.layers.size() &&
+        source.layers[source.active].hasVectorMask) return &source.layers[source.active].vectorMaskPath;
     const auto found = std::find_if(source.paths.begin(), source.paths.end(),
                                     [&](const NamedPath& path) { return path.name == name; });
     return found == source.paths.end() ? nullptr : &found->path;
+}
+static BezierPath& penTargetPath() {
+    if (BezierPath* path = mutablePathDocumentTarget(doc, selectedPath)) return *path;
+    return doc.workPath;
 }
 // after PhotoCraft (crates/ui-egui/src/canvas/canvas_tool_menu.rs): find the path under a canvas context click.
 bool pathContextHit(const BezierPath& path, float x, float y, float viewZoom, float tolerancePixels) {
@@ -5077,7 +5105,7 @@ bool pathStrokeApply(Doc& target, const BezierPath& path, int tool, float size, 
     }
     return changedPath;
 }
-static std::vector<uint8_t> pathSelection() { return pathSelection(doc.workPath); }
+static std::vector<uint8_t> pathSelection() { return pathSelection(penTargetPath()); }
 static void penFinishSubpath() { penSub = -1; }
 
 // ---------- the Type tools (PhotoCraft's point text; the Type Mask tools make a selection of the letters) ----------
@@ -6567,6 +6595,7 @@ static bool cropTurnCursorActive = false;
 static ImVec2 cropTurnCursorPos(0, 0), cropTurnCursorToward(0, 0);
 static void canvasInput() {
     ImGuiIO& io = ImGui::GetIO();
+    BezierPath& activePath = penTargetPath();
     cropConsumedShortcutKey=0;
     cropTurnCursorActive = false;
     const bool hovered = ImGui::IsItemHovered();
@@ -6800,30 +6829,30 @@ static void canvasInput() {
             penAnchorMarquee = false;
             penGrabSub = penGrabKnot = -1; penGrabPart = 0; penPathCopyPending = false;
             if (pm == PN_PEN || pm == PN_CURVE) {
-                if (penSub >= 0 && penSub < (int)doc.workPath.size()) {
-                    Subpath& sp = doc.workPath[penSub];
+                if (penSub >= 0 && penSub < (int)activePath.size()) {
+                    Subpath& sp = activePath[penSub];
                     if (sp.knots.size() >= 2 && std::hypot(sp.knots[0].ax - c.x, sp.knots[0].ay - c.y) * zoom <= 8) {   // on the first: closed
                         remember("Close Path"); sp.closed = true; if (pm == PN_CURVE) refreshCurvaturePath(sp); penSub = -1; dragging = false; changed(); break;
                     }
                 }
                 if (pm == PN_CURVE && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
-                    App::hitCurvatureAnchor(doc.workPath, c.x, c.y, zoom, sb, kn)) {
+                    App::hitCurvatureAnchor(activePath, c.x, c.y, zoom, sb, kn)) {
                     remember("Curvature Pen");
-                    App::toggleCurvaturePathPoint(doc.workPath[sb], kn);
+                    App::toggleCurvaturePathPoint(activePath[sb], kn);
                     changed();
                     dragging = false;
                     break;
                 }
-                if (pm == PN_PEN && (penSub < 0 || penSub >= (int)doc.workPath.size()) && selectedPath == "work") {
+                if (pm == PN_PEN && (penSub < 0 || penSub >= (int)activePath.size())) {
                     int resumeSubpath = -1;
                     bool reverse = false;
-                    if (App::findOpenPathEndpoint(doc.workPath, c.x, c.y, zoom, resumeSubpath, reverse)) {
+                    if (App::findOpenPathEndpoint(activePath, c.x, c.y, zoom, resumeSubpath, reverse)) {
                         remember("Resume Path");
-                        if (reverse) App::reversePathSubpath(doc.workPath[resumeSubpath]);
+                        if (reverse) App::reversePathSubpath(activePath[resumeSubpath]);
                         penSub = resumeSubpath;
                         penGrabSub = resumeSubpath;
-                        penGrabKnot = (int)doc.workPath[resumeSubpath].knots.size() - 1;
-                        Knot& endpoint = doc.workPath[resumeSubpath].knots[penGrabKnot];
+                        penGrabKnot = (int)activePath[resumeSubpath].knots.size() - 1;
+                        Knot& endpoint = activePath[resumeSubpath].knots[penGrabKnot];
                         endpoint.ox = endpoint.ax;
                         endpoint.oy = endpoint.ay;
                         endpoint.smooth = false;
@@ -6833,15 +6862,15 @@ static void canvasInput() {
                     }
                 }
                 if (pm == PN_PEN && !io.KeyAlt && !io.KeyCtrl) {
-                    BezierPath edited = doc.workPath;
+                    BezierPath edited = activePath;
                     int affectedSubpath = -1, affectedKnot = -1;
                     const AutoAnchorEdit action = App::autoAddDeletePathAnchor(
                         edited, c.x, c.y, zoom, penAutoAddDelete, io.KeyShift, affectedSubpath, affectedKnot);
                     if (action != App::AUTO_ANCHOR_NONE) {
-                        const size_t oldCount = doc.workPath.size();
+                        const size_t oldCount = activePath.size();
                         remember(action == App::AUTO_ANCHOR_ADDED ? "Add Anchor Point" : "Delete Anchor Point");
-                        doc.workPath = std::move(edited);
-                        if (action == App::AUTO_ANCHOR_DELETED && doc.workPath.size() < oldCount) {
+                        activePath = std::move(edited);
+                        if (action == App::AUTO_ANCHOR_DELETED && activePath.size() < oldCount) {
                             if (penSub == affectedSubpath) penSub = -1;
                             else if (penSub > affectedSubpath) --penSub;
                         }
@@ -6859,13 +6888,13 @@ static void canvasInput() {
                     remember("Move Anchor"); penGrabSub = sb; penGrabKnot = kn; penGrabPart = 0; break;
                 }
                 remember(pm == PN_CURVE ? "Curvature Pen" : "Pen");
-                if (penSub < 0 || penSub >= (int)doc.workPath.size()) {
+                if (penSub < 0 || penSub >= (int)activePath.size()) {
                     Subpath subpath;
-                    subpath.op = doc.workPath.empty() ? PATH_COMBINE : penPathOperation;
-                    doc.workPath.push_back(std::move(subpath));
-                    penSub = (int)doc.workPath.size() - 1;
+                    subpath.op = activePath.empty() ? PATH_COMBINE : penPathOperation;
+                    activePath.push_back(std::move(subpath));
+                    penSub = (int)activePath.size() - 1;
                 }
-                Subpath& sp = doc.workPath[penSub];
+                Subpath& sp = activePath[penSub];
                 Knot k; k.ax = k.ix = k.ox = c.x; k.ay = k.iy = k.oy = c.y;
                 k.smooth = pm == PN_CURVE;
                 sp.knots.push_back(k);
@@ -6882,15 +6911,15 @@ static void canvasInput() {
             if (pm == PN_FREE) { penFree = {c.x, c.y}; break; }
             if (pm == PN_ADD) {
                 int seg; float t;
-                if (penNearSegment(c, 8, sb, seg, t)) { remember("Add Anchor Point"); penSplit(doc.workPath[sb], seg, t); changed(); }
+                if (penNearSegment(c, 8, sb, seg, t)) { remember("Add Anchor Point"); penSplit(activePath[sb], seg, t); changed(); }
                 dragging = false; break;
             }
             if (pm == PN_DEL) {
                 if (penHit(c, 8, sb, kn, part, false)) {
                     remember("Delete Anchor Point");
-                    auto& ks = doc.workPath[sb].knots; ks.erase(ks.begin() + kn);
-                    if (ks.empty()) doc.workPath.erase(doc.workPath.begin() + sb);
-                    else if (ks.size() < 3) doc.workPath[sb].closed = false;
+                    auto& ks = activePath[sb].knots; ks.erase(ks.begin() + kn);
+                    if (ks.empty()) activePath.erase(activePath.begin() + sb);
+                    else if (ks.size() < 3) activePath[sb].closed = false;
                     penSub = -1; changed();
                 }
                 dragging = false; break;
@@ -6898,8 +6927,8 @@ static void canvasInput() {
             if (pm == PN_CONVERT) {   // a click: smooth <-> corner; a drag from an anchor pulls new handles
                 if (penHit(c, 8, sb, kn, part, true)) {
                     remember("Convert Point");
-                    Knot& k = doc.workPath[sb].knots[kn];
-                    if (part == 0) { if (k.smooth) { k.ix = k.ox = k.ax; k.iy = k.oy = k.ay; k.smooth = false; } else smoothKnot(doc.workPath[sb], kn); penGrabSub = sb; penGrabKnot = kn; penGrabPart = 4; }
+                    Knot& k = activePath[sb].knots[kn];
+                    if (part == 0) { if (k.smooth) { k.ix = k.ox = k.ax; k.iy = k.oy = k.ay; k.smooth = false; } else smoothKnot(activePath[sb], kn); penGrabSub = sb; penGrabKnot = kn; penGrabPart = 4; }
                     else { k.smooth = false; penGrabSub = sb; penGrabKnot = kn; penGrabPart = part; }   // a handle on its own: a corner
                     changed();
                 }
@@ -6913,14 +6942,14 @@ static void canvasInput() {
                     auto selected = std::find(penSelectedAnchors.begin(), penSelectedAnchors.end(), anchor);
                     if (io.KeyShift && selected != penSelectedAnchors.end()) {
                         penSelectedAnchors.erase(selected);
-                        penAnchorSelectionSignature = penSelectedAnchors.empty() ? 0 : penPathSignature(doc.workPath);
+                        penAnchorSelectionSignature = penSelectedAnchors.empty() ? 0 : penPathSignature(activePath);
                         break;
                     }
                     if (!io.KeyShift && selected == penSelectedAnchors.end())
                         penSelectedAnchors.assign(1, anchor);
                     else if (io.KeyShift && selected == penSelectedAnchors.end())
                         penSelectedAnchors.push_back(anchor);
-                    penAnchorSelectionSignature = penPathSignature(doc.workPath);
+                    penAnchorSelectionSignature = penPathSignature(activePath);
                     remember("Move Point");
                     penGrabSub = sb; penGrabKnot = kn; penGrabPart = part;
                 } else {
@@ -6933,7 +6962,7 @@ static void canvasInput() {
             if (pm == PN_PATHSEL) {
                 if (typePathMarkerPress(c)) break;
                 validatePenPathSelection();
-                const int head = App::pathComponentAt(doc.workPath, c.x, c.y, zoom, 8);
+                const int head = App::pathComponentAt(activePath, c.x, c.y, zoom, 8);
                 if (head < 0) {
                     if (!io.KeyShift) { penPathSelectedComponents.clear(); penPathSelectionSignature = 0; }
                     break;
@@ -6941,14 +6970,14 @@ static void canvasInput() {
                 auto selected = std::find(penPathSelectedComponents.begin(), penPathSelectedComponents.end(), head);
                 if (io.KeyShift && !io.KeyAlt && selected != penPathSelectedComponents.end()) {
                     penPathSelectedComponents.erase(selected);
-                    penPathSelectionSignature = penPathSelectedComponents.empty() ? 0 : penPathSignature(doc.workPath);
+                    penPathSelectionSignature = penPathSelectedComponents.empty() ? 0 : penPathSignature(activePath);
                     break;
                 }
                 if (!io.KeyShift && selected == penPathSelectedComponents.end())
                     penPathSelectedComponents.assign(1, head);
                 else if (io.KeyShift && selected == penPathSelectedComponents.end())
                     penPathSelectedComponents.push_back(head);
-                penPathSelectionSignature = penPathSignature(doc.workPath);
+                penPathSelectionSignature = penPathSignature(activePath);
                 penPathCopyPending = io.KeyAlt;
                 remember(io.KeyAlt ? "Copy Path" : "Move Path");
                 penGrabSub = head; penGrabPart = 3;
@@ -7078,7 +7107,10 @@ static void canvasInput() {
             if (moveGroupId && (dx || dy)) {
                 moveGroupContents(doc, moveGroupId, dx, dy);
                 changed();
-            } else if (nx != l.x || ny != l.y) { l.x = nx; l.y = ny; changed(); }
+            } else if (nx != l.x || ny != l.y) {
+                if (moveLayerContents(doc, l, dx, dy)) changed();
+                else say("The linked vector mask could not move with the layer");
+            }
             break;
         }
         case T_TYPE:
@@ -7122,26 +7154,26 @@ static void canvasInput() {
             if (penAnchorMarquee) { penAnchorMarqueeEnd = c; break; }
             if (typePathDragPart >= 0) { typePathDragTo(c); break; }
             if (penMode() == PN_FREE) { if (penFree.size() >= 2 && std::hypot(c.x - penFree[penFree.size() - 2], c.y - penFree.back()) * zoom > 3) { penFree.push_back(c.x); penFree.push_back(c.y); } break; }
-            if (penGrabSub < 0 || penGrabSub >= (int)doc.workPath.size()) break;
-            Subpath& sp = doc.workPath[penGrabSub];
+            if (penGrabSub < 0 || penGrabSub >= (int)activePath.size()) break;
+            Subpath& sp = activePath[penGrabSub];
             const float dx = c.x - penLast.x, dy = c.y - penLast.y;
             if (penGrabPart == 3) {
                 if (penMode() == PN_PATHSEL) {
                     if (penPathCopyPending) {
                         std::vector<int> copies;
-                        if (!App::copyPathComponents(doc.workPath, penPathSelectedComponents, copies)) {
+                        if (!App::copyPathComponents(activePath, penPathSelectedComponents, copies)) {
                             penPathCopyPending = false;
                             say("The selected path components could not be copied");
                             break;
                         }
                         penPathSelectedComponents = std::move(copies);
-                        penPathSelectionSignature = penPathSignature(doc.workPath);
+                        penPathSelectionSignature = penPathSignature(activePath);
                         penPathCopyPending = false;
                     }
                     const std::vector<int> heads = penPathSelectedComponents.empty()
                         ? std::vector<int>{penGrabSub} : penPathSelectedComponents;
-                    if (!App::movePathComponents(doc.workPath, heads, dx, dy)) { say("The selected path component could not be moved"); break; }
-                    if (!penPathSelectedComponents.empty()) penPathSelectionSignature = penPathSignature(doc.workPath);
+                    if (!App::movePathComponents(activePath, heads, dx, dy)) { say("The selected path component could not be moved"); break; }
+                    if (!penPathSelectedComponents.empty()) penPathSelectionSignature = penPathSignature(activePath);
                 } else {
                     for (auto& k : sp.knots) {
                         k.ax += dx; k.ix += dx; k.ox += dx;
@@ -7153,8 +7185,8 @@ static void canvasInput() {
             }
             if (penGrabKnot < 0 || penGrabKnot >= (int)sp.knots.size()) break;
             if (penMode() == PN_DIRECT && penGrabPart == 0 && penAnchorSelected(penGrabSub, penGrabKnot)) {
-                if (!App::movePathAnchors(doc.workPath, penSelectedAnchors, dx, dy)) { say("The selected anchors could not be moved"); break; }
-                penAnchorSelectionSignature = penPathSignature(doc.workPath);
+                if (!App::movePathAnchors(activePath, penSelectedAnchors, dx, dy)) { say("The selected anchors could not be moved"); break; }
+                penAnchorSelectionSignature = penPathSignature(activePath);
                 changed();
                 break;
             }
@@ -7286,7 +7318,7 @@ static void canvasInput() {
             if (penAnchorMarquee) {
                 penAnchorMarqueeEnd = c;
                 penAnchorMarquee = false;
-                const auto hits = App::pathAnchorsInRect(doc.workPath, penAnchorMarqueeStart.x, penAnchorMarqueeStart.y,
+                const auto hits = App::pathAnchorsInRect(activePath, penAnchorMarqueeStart.x, penAnchorMarqueeStart.y,
                                                          penAnchorMarqueeEnd.x, penAnchorMarqueeEnd.y);
                 if (penAnchorMarqueeAdd) {
                     validatePenAnchorSelection();
@@ -7296,7 +7328,7 @@ static void canvasInput() {
                 } else {
                     penSelectedAnchors = hits;
                 }
-                penAnchorSelectionSignature = penSelectedAnchors.empty() ? 0 : penPathSignature(doc.workPath);
+                penAnchorSelectionSignature = penSelectedAnchors.empty() ? 0 : penPathSignature(activePath);
                 break;
             }
             if (penMode() == PN_FREE && penFree.size() >= 4) {
@@ -7308,8 +7340,8 @@ static void canvasInput() {
                 Subpath sp;
                 if (App::fitFreeformPenPath(trace, zoom, penCurveFit, sp)) {
                     remember("Freeform Pen");
-                    sp.op = doc.workPath.empty() ? PATH_COMBINE : penPathOperation;
-                    doc.workPath.push_back(std::move(sp));
+                    sp.op = activePath.empty() ? PATH_COMBINE : penPathOperation;
+                    activePath.push_back(std::move(sp));
                     selectedPath = "work";
                     changed();
                 }
@@ -7395,6 +7427,7 @@ static void canvasInput() {
 }
 
 static void drawCanvas() {
+    const BezierPath& activePenPath = penTargetPath();
     validatePenPathSelection();
     validatePenAnchorSelection();
     syncCropView();
@@ -7489,18 +7522,18 @@ static void drawCanvas() {
     // points, since it's built click by click.
     if (!poly.empty()) path(poly, true);
     if (tool == T_PEN) {   // the work path; its anchors, and the handles of curved ones
-        const auto polys = flattenPath(doc.workPath);
+        const auto polys = flattenPath(activePenPath);
         for (size_t i = 0; i < polys.size(); ++i) {
             std::vector<ImVec2> pts;
             for (size_t k = 0; k + 1 < polys[i].size(); k += 2) pts.push_back(toScreen(polys[i][k], polys[i][k + 1]));
             if (pts.size() >= 2) {
-                const ImDrawFlags fl = doc.workPath[i].closed ? ImDrawFlags_Closed : 0;
+                const ImDrawFlags fl = activePenPath[i].closed ? ImDrawFlags_Closed : 0;
                 dl->AddPolyline(pts.data(), (int)pts.size(), IM_COL32(0, 0, 0, 160), fl, 3); dl->AddPolyline(pts.data(), (int)pts.size(), C_PINK, fl, 1.5f);
             }
         }
-        for (size_t s = 0; s < doc.workPath.size(); ++s)
-            for (size_t i = 0; i < doc.workPath[s].knots.size(); ++i) {
-                const Knot& k = doc.workPath[s].knots[i];
+        for (size_t s = 0; s < activePenPath.size(); ++s)
+            for (size_t i = 0; i < activePenPath[s].knots.size(); ++i) {
+                const Knot& k = activePenPath[s].knots[i];
                 const ImVec2 a = toScreen(k.ax, k.ay);
                 const bool selectedComponent = penMode() == PN_PATHSEL && penPathComponentSelected((int)s);
                 const bool selectedAnchor = penMode() == PN_DIRECT && penAnchorSelected((int)s, (int)i);
@@ -7537,9 +7570,9 @@ static void drawCanvas() {
         // the Pen's next segment, to the mouse
         if ((penMode() == PN_PEN || penMode() == PN_CURVE) &&
             App::penPreviewLineVisible(penMode() == PN_PEN, penRubberBand) && penSub >= 0 &&
-            penSub < (int)doc.workPath.size() && !doc.workPath[penSub].knots.empty() &&
+            penSub < (int)activePenPath.size() && !activePenPath[penSub].knots.empty() &&
             ImGui::IsWindowHovered() && !dragging) {
-            const Knot& l = doc.workPath[penSub].knots.back();
+            const Knot& l = activePenPath[penSub].knots.back();
             dl->AddLine(toScreen(l.ax, l.ay), io.MousePos, IM_COL32(255, 255, 255, 120), 1);
         }
     }
@@ -9379,6 +9412,7 @@ static void cropPresetDropdown(const char* comboId, float width = 148.0f) {
 }
 
 static void optionsBar() {
+    BezierPath& activePenPath = penTargetPath();
     ImGui::AlignTextToFramePadding();
     {   // the tool: its icon and name
         const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -9938,7 +9972,7 @@ static void optionsBar() {
         ImGui::TextDisabled("Drag a box round an object: it's found inside the box");
         break;
     case T_PEN: {
-        const bool any = !doc.workPath.empty();
+        const bool any = !activePenPath.empty();
         // after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen.rs path_operations_menu)
         const char* pathOperations[] = {"Combine Shapes", "Subtract Front Shape", "Intersect Shape Areas", "Exclude Overlapping Shapes"};
         ImGui::SetNextItemWidth(190);
@@ -9947,13 +9981,13 @@ static void optionsBar() {
             validatePenPathSelection();
             bool editsPath = false;
             for (int head : penPathSelectedComponents)
-                if (head > 0 && head < (int)doc.workPath.size() && doc.workPath[head].op != penPathOperation) editsPath = true;
+                if (head > 0 && head < (int)activePenPath.size() && activePenPath[head].op != penPathOperation) editsPath = true;
             if (editsPath) {
                 remember("Path Operation");
                 for (int head : penPathSelectedComponents)
-                    if (head > 0 && head < (int)doc.workPath.size()) doc.workPath[head].op = penPathOperation;
+                    if (head > 0 && head < (int)activePenPath.size()) activePenPath[head].op = penPathOperation;
                 changed();
-                penPathSelectionSignature = penPathSignature(doc.workPath);
+                penPathSelectionSignature = penPathSignature(activePenPath);
             }
         }
         if (penMode() == PN_FREE) {
@@ -9974,9 +10008,9 @@ static void optionsBar() {
         }
         size_t componentCount = 0;
         bool closedComponents = true;
-        for (size_t i = 0; i < doc.workPath.size(); ++i) {
-            if (i == 0 || doc.workPath[i].op != PATH_JOIN) ++componentCount;
-            if (!doc.workPath[i].closed && !doc.workPath[i].knots.empty()) closedComponents = false;
+        for (size_t i = 0; i < activePenPath.size(); ++i) {
+            if (i == 0 || activePenPath[i].op != PATH_JOIN) ++componentCount;
+            if (!activePenPath[i].closed && !activePenPath[i].knots.empty()) closedComponents = false;
         }
         const bool canMerge = componentCount > 1 && closedComponents;
         ImGui::SameLine(0, 6);
@@ -9984,10 +10018,10 @@ static void optionsBar() {
         if (ImGui::Button("Merge Shape Components")) {
             BezierPath merged;
             std::string error;
-            if (!App::mergePathComponents(doc.workPath, penMergeTolerance, merged, error)) say(error.c_str());
+            if (!App::mergePathComponents(activePenPath, penMergeTolerance, merged, error)) say(error.c_str());
             else {
                 remember("Merge Shape Components");
-                doc.workPath = std::move(merged);
+                activePenPath = std::move(merged);
                 penSub = -1;
                 penPathSelectedComponents.clear();
                 penPathSelectionSignature = 0;
@@ -10006,17 +10040,17 @@ static void optionsBar() {
         ImGui::BeginDisabled(!canArrange);
         if (ImGui::BeginCombo("##pathArrange", "Arrange")) {
             const auto arrange = [&](PathArrange action) {
-                BezierPath reordered = doc.workPath;
+                BezierPath reordered = activePenPath;
                 std::vector<int> heads;
                 if (!App::arrangePathComponents(reordered, penPathSelectedComponents, action, heads)) {
                     say("The selected path components could not be arranged");
                     return;
                 }
-                if (penPathSignature(reordered) == penPathSignature(doc.workPath)) return;
+                if (penPathSignature(reordered) == penPathSignature(activePenPath)) return;
                 remember("Arrange Path Components");
-                doc.workPath = std::move(reordered);
+                activePenPath = std::move(reordered);
                 penPathSelectedComponents = std::move(heads);
-                penPathSelectionSignature = penPathSignature(doc.workPath);
+                penPathSelectionSignature = penPathSignature(activePenPath);
                 changed();
             };
             if (ImGui::MenuItem("Bring to Front")) arrange(PATH_BRING_TO_FRONT);
@@ -10030,7 +10064,7 @@ static void optionsBar() {
         ImGui::EndDisabled();
         ImGui::SameLine(0, 14);
         ImGui::BeginDisabled(!any);
-        if (ImGui::Button("Make Selection")) openPathSelectionDialog("work");
+        if (ImGui::Button("Make Selection")) openPathSelectionDialog(selectedPath);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Ctrl+Enter");
         ImGui::SameLine(); if (ImGui::Button("Fill Path")) {
             if (!pixelLayer()) say("Fill Path paints a layer's pixels");
@@ -10041,8 +10075,8 @@ static void optionsBar() {
             else if (!pixelLayer()) say("Stroke Path paints a layer's pixels");
             else {   // a line along the path in the foreground colour, Width wide, through the selection if there is one
                 remember("Stroke Path");
-                std::vector<bool> closed; for (const auto& sp : doc.workPath) closed.push_back(sp.closed);
-                std::vector<float> cov; polylinesStroke(flattenPath(doc.workPath), closed, penStrokeWidth, doc.w, doc.h, cov);
+                std::vector<bool> closed; for (const auto& sp : activePenPath) closed.push_back(sp.closed);
+                std::vector<float> cov; polylinesStroke(flattenPath(activePenPath), closed, penStrokeWidth, doc.w, doc.h, cov);
                 std::vector<uint8_t> m(cov.size()); for (size_t i = 0; i < cov.size(); ++i) m[i] = to8(cov[i] * (doc.hasSel() ? doc.sel[i] / 255.0f : 1.0f));
                 const auto saved = doc.sel; doc.sel = m; fillSelection(doc, fg, 1.0f, BM_Normal); doc.sel = saved; changed();
             }
@@ -10050,11 +10084,28 @@ static void optionsBar() {
         ImGui::SameLine(0, 4); ImGui::SetNextItemWidth(90); ImGui::SliderFloat("##psw", &penStrokeWidth, 0.5f, 100, "%.1f px", ImGuiSliderFlags_Logarithmic);
         ImGui::SameLine(0, 10); if (ImGui::Button("Make Shape")) {   // a shape layer of the path, in the foreground colour
             remember("New Path Shape");
-            Shape sh; sh.kind = SHAPE_PATH; sh.path = doc.workPath;
+            Shape sh; sh.kind = SHAPE_PATH; sh.path = activePenPath;
             Fill f; f.kind = FILL_SOLID; for (int k = 0; k < 3; ++k) f.colour[k] = fg[k] / 255.0f;
-            addShapeLayer(doc, sh, f); doc.workPath.clear(); penSub = -1; changed();
+            addShapeLayer(doc, sh, f);
+            if (selectedPath == "work") activePenPath.clear();
+            penSub = -1; changed();
         }
-        ImGui::SameLine(); if (ImGui::Button("Delete Path")) { remember("Delete Path"); doc.workPath.clear(); penSub = -1; changed(); }
+        ImGui::SameLine(); if (ImGui::Button("Delete Path")) {
+            remember(selectedPath == vectorMaskPathKey ? "Delete Vector Mask" : "Delete Path");
+            if (selectedPath == vectorMaskPathKey) {
+                Layer& l = doc.cur();
+                l.hasVectorMask = false; l.vectorMaskPath.clear(); l.vectorMaskRaster.clear();
+                l.vectorMaskWidth = l.vectorMaskHeight = 0; l.vectorMaskOn = l.vectorMaskLinked = true;
+                l.vectorMaskInverted = false; l.vectorMaskDensity = 1.0f; l.vectorMaskFeather = 0.0f;
+                selectedPath = "work";
+            } else if (selectedPath == "work") activePenPath.clear();
+            else {
+                std::string error;
+                if (!deletePath(doc, selectedPath, error)) say(error);
+                else selectedPath = doc.paths.empty() ? "work" : doc.paths.front().name;
+            }
+            penSub = -1; changed();
+        }
         ImGui::EndDisabled();
         validatePenPathSelection();
         const bool canAlign = penMode() == PN_PATHSEL && penPathSelectedComponents.size() >= 2;
@@ -10063,15 +10114,15 @@ static void optionsBar() {
         ImGui::BeginDisabled(!canAlign);
         if (ImGui::BeginCombo("##pathAlign", "Align")) {
             const auto align = [&](PathAlign action) {
-                BezierPath aligned = doc.workPath;
+                BezierPath aligned = activePenPath;
                 if (!App::alignPathComponents(aligned, penPathSelectedComponents, action)) {
                     say("The selected paths could not be aligned");
                     return;
                 }
-                if (penPathSignature(aligned) == penPathSignature(doc.workPath)) return;
+                if (penPathSignature(aligned) == penPathSignature(activePenPath)) return;
                 remember("Align Path Components");
-                doc.workPath = std::move(aligned);
-                penPathSelectionSignature = penPathSignature(doc.workPath);
+                activePenPath = std::move(aligned);
+                penPathSelectionSignature = penPathSignature(activePenPath);
                 changed();
             };
             if (ImGui::MenuItem("Left Edges")) align(PATH_ALIGN_LEFT);
@@ -10088,15 +10139,15 @@ static void optionsBar() {
         ImGui::BeginDisabled(!canDistribute);
         if (ImGui::BeginCombo("##pathDistribute", "Distribute")) {
             const auto distribute = [&](PathDistribute action) {
-                BezierPath distributed = doc.workPath;
+                BezierPath distributed = activePenPath;
                 if (!App::distributePathComponents(distributed, penPathSelectedComponents, action)) {
                     say("The selected paths could not be distributed");
                     return;
                 }
-                if (penPathSignature(distributed) == penPathSignature(doc.workPath)) return;
+                if (penPathSignature(distributed) == penPathSignature(activePenPath)) return;
                 remember("Distribute Path Components");
-                doc.workPath = std::move(distributed);
-                penPathSelectionSignature = penPathSignature(doc.workPath);
+                activePenPath = std::move(distributed);
+                penPathSelectionSignature = penPathSignature(activePenPath);
                 changed();
             };
             if (ImGui::MenuItem("Left Edges")) distribute(PATH_DISTRIBUTE_LEFT);
@@ -10810,6 +10861,24 @@ static void layersPanel(float height) {
             if (active && doc.editMask) dl->AddRect(ImVec2(mp.x - 2, mp.y - 2), ImVec2(mp.x + 42, mp.y + 42), C_PINK, 0, 0, 2);
             nameX = mp.x + 48;
         }
+        if (l.hasVectorMask) {
+            const ImVec2 vp(tp.x + (l.hasMask ? 94.0f : 46.0f), tp.y);
+            if (i < (int)vmthumbs.size() && vmthumbs[i]) dl->AddImage((ImTextureID)(intptr_t)vmthumbs[i], vp, ImVec2(vp.x + 40, vp.y + 40));
+            if (!l.vectorMaskOn) {
+                dl->AddLine(vp, ImVec2(vp.x + 40, vp.y + 40), IM_COL32(255, 60, 60, 255), 2);
+                dl->AddLine(ImVec2(vp.x + 40, vp.y), ImVec2(vp.x, vp.y + 40), IM_COL32(255, 60, 60, 255), 2);
+            }
+            ImGui::SetCursorScreenPos(vp);
+            if (ImGui::InvisibleButton("vector-mask", ImVec2(40, 40))) {
+                const ImGuiIO& io = ImGui::GetIO();
+                doc.active = i;
+                if (io.KeyShift) { remember(l.vectorMaskOn ? "Disable Vector Mask" : "Enable Vector Mask"); l.vectorMaskOn = !l.vectorMaskOn; changed(); }
+                else if (io.KeyAlt) { showMask = !showMask; changed(); }
+                else { doc.editMask = false; showMask = false; }
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Vector mask: click to select its layer, Shift+click enables or disables it, Alt+click shows it");
+            nameX = vp.x + 48;
+        }
         // the name; double-click renames
         ImGui::SetCursorScreenPos(ImVec2(nameX, a.y));
         if (ImGui::InvisibleButton("name", ImVec2(std::max(10.0f, a.x + w - nameX), h))) { selectLayer(i); doc.editMask = l.isAdjust() && l.hasMask; }
@@ -10867,31 +10936,38 @@ static void pathsPanel(float height) {
     ImGui::TextColored(col4(C_PINK), "PATHS");
     const bool hasWork = !doc.workPath.empty();
     const bool hasSaved = !doc.paths.empty();
-    bool selectedExists = selectedPath == "work" ? hasWork :
+    const bool hasVectorMaskPath = doc.cur().hasVectorMask;
+    bool selectedExists = selectedPath == vectorMaskPathKey ? hasVectorMaskPath : selectedPath == "work" ? hasWork :
         std::any_of(doc.paths.begin(), doc.paths.end(), [](const NamedPath& p) { return p.name == selectedPath; });
     if (!selectedExists) selectedPath = hasSaved ? doc.paths.front().name : "work";
     auto pathFor = [&](const std::string& name) -> const BezierPath* {
         if (name == "work") return hasWork ? &doc.workPath : nullptr;
+        if (name == vectorMaskPathKey) return hasVectorMaskPath ? &doc.cur().vectorMaskPath : nullptr;
         const auto i = std::find_if(doc.paths.begin(), doc.paths.end(), [&](const NamedPath& p) { return p.name == name; });
         return i == doc.paths.end() ? nullptr : &i->path;
     };
     std::string action, actionName, renameTo;
-    const float listHeight = std::max(70.0f, height - 155.0f);
+    const float listHeight = std::max(70.0f, height - 205.0f);
     if (ImGui::BeginChild("pathlist", ImVec2(0, listHeight), true)) {
-        auto row = [&](const std::string& name, const BezierPath& path, bool isWork, int index) {
+        auto row = [&](const std::string& name, const BezierPath& path, bool isWork, int index, bool isVectorMask = false) {
             ImGui::PushID(index + (isWork ? 100000 : 0));
             const ImVec2 at = ImGui::GetCursorScreenPos();
             const float width = ImGui::GetContentRegionAvail().x;
-            const bool active = selectedPath == (isWork ? "work" : name);
+            const std::string pathKey = isWork ? "work" : isVectorMask ? vectorMaskPathKey : name;
+            const bool active = selectedPath == pathKey;
             const bool rowClicked = ImGui::InvisibleButton("row", ImVec2(width, 42));
             const bool doubleClick = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
             if (active) ImGui::GetWindowDrawList()->AddRectFilled(at, ImVec2(at.x + width, at.y + 42), IM_COL32(0x16, 0x30, 0x40, 255));
             const ImVec2 thumb0(at.x + 7, at.y + 6), thumb1(at.x + 44, at.y + 36);
-            const std::string pathKey = isWork ? "work" : name;
             const bool controlClickOnThumbnail = rowClicked && ImGui::GetIO().KeyCtrl &&
                 ImRect(thumb0, thumb1).Contains(ImGui::GetIO().MousePos);
             if (controlClickOnThumbnail) openPathSelectionDialog(pathKey);
-            else if (rowClicked) selectedPath = pathKey;
+            else if (rowClicked && selectedPath != pathKey) {
+                selectedPath = pathKey;
+                penSub = -1;
+                penPathSelectedComponents.clear(); penPathSelectionSignature = 0;
+                penSelectedAnchors.clear(); penAnchorSelectionSignature = 0;
+            }
             ImGui::GetWindowDrawList()->AddRectFilled(thumb0, thumb1, C_WELL);
             const float scale = std::min((thumb1.x - thumb0.x - 4) / std::max(1, doc.w),
                                          (thumb1.y - thumb0.y - 4) / std::max(1, doc.h));
@@ -10915,13 +10991,21 @@ static void pathsPanel(float height) {
                 if (isWork) {
                     if (ImGui::MenuItem("Save Path")) { action = "save"; actionName = name; }
                     if (ImGui::MenuItem("Make Selection...")) openPathSelectionDialog(pathKey);
+                    if (ImGui::MenuItem("Add Vector Mask", nullptr, false, !doc.cur().hasVectorMask && !doc.cur().isShape())) { action = "mask"; actionName = pathKey; }
                     if (ImGui::MenuItem("Define Custom Shape...")) openPathDefineDialog(pathKey);
                     if (ImGui::MenuItem("Fill Path...")) openPathFillDialog(pathKey);
                     if (ImGui::MenuItem("Stroke Path...")) openPathStrokeDialog(pathKey);
                     if (ImGui::MenuItem("Delete Path")) { action = "delete"; actionName = "work"; }
+                } else if (isVectorMask) {
+                    if (ImGui::MenuItem("Make Selection...")) openPathSelectionDialog(pathKey);
+                    if (ImGui::MenuItem("Define Custom Shape...")) openPathDefineDialog(pathKey);
+                    if (ImGui::MenuItem("Fill Path...")) openPathFillDialog(pathKey);
+                    if (ImGui::MenuItem("Stroke Path...")) openPathStrokeDialog(pathKey);
+                    if (ImGui::MenuItem("Delete Vector Mask")) { action = "delete"; actionName = vectorMaskPathKey; }
                 } else {
                     if (ImGui::MenuItem("Duplicate Path")) { action = "duplicate"; actionName = name; }
                     if (ImGui::MenuItem("Make Selection...")) openPathSelectionDialog(pathKey);
+                    if (ImGui::MenuItem("Add Vector Mask", nullptr, false, !doc.cur().hasVectorMask && !doc.cur().isShape())) { action = "mask"; actionName = pathKey; }
                     if (ImGui::MenuItem("Define Custom Shape...")) openPathDefineDialog(pathKey);
                     if (ImGui::MenuItem("Fill Path...")) openPathFillDialog(pathKey);
                     if (ImGui::MenuItem("Stroke Path...")) openPathStrokeDialog(pathKey);
@@ -10936,6 +11020,7 @@ static void pathsPanel(float height) {
             ImGui::PopID();
         };
         if (hasWork) row("Work Path", doc.workPath, true, 0);
+        if (hasVectorMaskPath) row("Vector Mask", doc.cur().vectorMaskPath, false, 100000, true);
         for (int i = 0; i < (int)doc.paths.size(); ++i) row(doc.paths[i].name, doc.paths[i].path, false, i + 1);
         if (!hasWork && !hasSaved) ImGui::TextDisabled("Draw with the Pen tool to create a Work Path.");
     }
@@ -10962,6 +11047,54 @@ static void pathsPanel(float height) {
         if (flatnessChanged) changed();
         ImGui::TextDisabled("%s", doc.clippingPath.name.c_str());
     }
+    if (doc.cur().hasVectorMask && ImGui::CollapsingHeader("Vector Mask Properties")) {
+        bool enabled = doc.cur().vectorMaskOn;
+        if (ImGui::Checkbox("Vector Mask", &enabled)) {
+            remember(enabled ? "Enable Vector Mask" : "Disable Vector Mask");
+            doc.cur().vectorMaskOn = enabled;
+            changed();
+        }
+        bool linked = doc.cur().vectorMaskLinked;
+        if (ImGui::Checkbox("Link", &linked)) {
+            remember(linked ? "Link Vector Mask" : "Unlink Vector Mask");
+            doc.cur().vectorMaskLinked = linked;
+            changed();
+        }
+        bool inverted = doc.cur().vectorMaskInverted;
+        if (ImGui::Checkbox("Invert", &inverted)) {
+            remember(inverted ? "Invert Vector Mask" : "Restore Vector Mask");
+            doc.cur().vectorMaskInverted = inverted;
+            if (rebuildVectorMask(doc.cur(), doc.w, doc.h)) changed();
+            else { hist.doUndo(doc); say("The vector mask could not be inverted"); }
+        }
+        float density = doc.cur().vectorMaskDensity * 100.0f;
+        const float densityBefore = density;
+        if (sliderF("Density", &density, 0, 100, "%.0f%%")) {
+            if (ImGui::IsItemActivated()) {
+                remember("Vector Mask Density");
+                hist.undo.back().cur().vectorMaskDensity = densityBefore / 100.0f;
+            }
+            doc.cur().vectorMaskDensity = density / 100.0f;
+            if (rebuildVectorMask(doc.cur(), doc.w, doc.h)) changed();
+            else { hist.doUndo(doc); say("The vector mask density could not be applied"); }
+        }
+        const float featherBefore = doc.cur().vectorMaskFeather;
+        float feather = featherBefore;
+        if (sliderF("Feather", &feather, 0, 1000, "%.1f px")) {
+            if (ImGui::IsItemActivated()) {
+                remember("Vector Mask Feather");
+                hist.undo.back().cur().vectorMaskFeather = featherBefore;
+            }
+            doc.cur().vectorMaskFeather = feather;
+            if (rebuildVectorMask(doc.cur(), doc.w, doc.h)) changed();
+            else { hist.doUndo(doc); say("The vector mask feather could not be applied"); }
+        }
+        if (ImGui::Button("Rasterize Vector Mask")) {
+            remember("Rasterize Vector Mask");
+            if (rasterizeVectorMask(doc.cur())) changed();
+            else { hist.doUndo(doc); say("The vector mask could not be rasterized"); }
+        }
+    }
     ImGui::Separator();
     const bool hasPath = pathFor(selectedPath) != nullptr;
     if (ImGui::Button("Fill path", ImVec2(-1, 0)) && hasPath) action = "fill";
@@ -10970,6 +11103,11 @@ static void pathsPanel(float height) {
         else action = "stroke";
     }
     if (ImGui::Button("Load path as a selection", ImVec2(-1, 0)) && hasPath) action = "selection";
+    ImGui::BeginDisabled(!hasPath || doc.cur().hasVectorMask || doc.cur().isShape());
+    if (Toolbar::iconButton("##pathAddVectorMask", "square", "Add vector mask from selected path")) {
+        action = "mask"; actionName = selectedPath;
+    }
+    ImGui::EndDisabled();
     sliderF("Tolerance", &pathTraceTolerance, 0.1f, 100.0f, "%.1f px");
     ImGui::BeginDisabled(!doc.hasSel());
     if (ImGui::Button("Make Work Path from Selection", ImVec2(-1, 0))) action = "trace";
@@ -11014,6 +11152,17 @@ static void pathsPanel(float height) {
                 changed();
             }
         }
+    } else if (action == "mask") {
+        if (actionName == "work") penFinishSubpath();
+        const BezierPath* source = pathFor(actionName);
+        if (source) {
+            remember("Add Vector Mask");
+            std::string error;
+            if (!addVectorMaskFromPath(doc, *source, error)) {
+                hist.doUndo(doc);
+                say(error);
+            } else changed();
+        }
     } else if (action == "save") {
         const std::string name = nextPathName(doc);
         remember("Save Path"); std::string err;
@@ -11052,6 +11201,18 @@ static void pathsPanel(float height) {
         if (setClippingPath(doc, actionName, 0, err)) changed(); else say(err);
     } else if (action == "unclip") {
         remember("Clear Clipping Path"); clearClippingPath(doc); changed();
+    } else if (action == "delete" && actionName == vectorMaskPathKey) {
+        remember("Delete Vector Mask");
+        Layer& layer = doc.cur();
+        layer.hasVectorMask = false;
+        layer.vectorMaskPath.clear();
+        layer.vectorMaskRaster.clear();
+        layer.vectorMaskWidth = layer.vectorMaskHeight = 0;
+        layer.vectorMaskOn = layer.vectorMaskLinked = true;
+        layer.vectorMaskInverted = false; layer.vectorMaskDensity = 1.0f;
+        layer.vectorMaskFeather = 0.0f;
+        selectedPath = "work";
+        changed();
     } else if (action == "delete") {
         remember("Delete Path"); std::string err;
         if (deletePath(doc, actionName, err)) {
@@ -11502,7 +11663,7 @@ static void keys() {
     }
     if (k(ImGuiKey_Delete) || k(ImGuiKey_Backspace)) { clearSelection(); return; }
     if (tool == T_PEN && (k(ImGuiKey_Enter) || k(ImGuiKey_KeypadEnter))) {
-        if (ctrl && !doc.workPath.empty()) openPathSelectionDialog("work"); else penFinishSubpath();
+        if (ctrl && !penTargetPath().empty()) openPathSelectionDialog(selectedPath); else penFinishSubpath();
         return;
     }
     if (k(ImGuiKey_Enter) && poly.size() >= 6) { finishShape(shapePolygon(doc, poly), selMode, "Polygonal Lasso"); poly.clear(); return; }
@@ -11521,7 +11682,11 @@ static void keys() {
         int dx = 0, dy = 0;
         if (kr(ImGuiKey_LeftArrow)) dx = -step; if (kr(ImGuiKey_RightArrow)) dx = step;
         if (kr(ImGuiKey_UpArrow)) dy = -step; if (kr(ImGuiKey_DownArrow)) dy = step;
-        if (dx || dy) { remember("Nudge"); doc.cur().x += dx; doc.cur().y += dy; changed(); }
+        if (dx || dy) {
+            remember("Nudge");
+            if (moveLayerContents(doc, doc.cur(), dx, dy)) changed();
+            else { hist.doUndo(doc); say("The linked vector mask could not move with the layer"); }
+        }
     }
 }
 
@@ -11910,9 +12075,10 @@ void script(const std::string& what) {
                 path.knots.size(), path.closed, penCurveFit);
         return;
     }
-    if (what == "paths" || what == "paths-transform") {
+    if (what == "paths" || what == "paths-transform" || what == "vector-mask") {
         noDoc = false;
         doc = newDoc(640, 420, true); hist = History();
+        selectPathsPanel = what != "vector-mask";
         addLayer(doc, emptyLayer(doc, "Path artwork"));
         Subpath sp; sp.closed = true;
         auto knot = [](float x, float y, float ix, float iy, float ox, float oy, bool smooth) {
@@ -11969,13 +12135,25 @@ void script(const std::string& what) {
         if (copiedPath)
             copiedPath = App::copyPathComponents(doc.workPath, copiedHeads, moreCopiedHeads) &&
                          App::movePathComponents(doc.workPath, moreCopiedHeads, 70, 0);
+        Layer& background = doc.layers.front();
+        doc.active = 0;
+        background.hasVectorMask = true;
+        background.vectorMaskPath = {sp};
+        background.vectorMaskDensity = 1.0f;
+        background.vectorMaskFeather = 0.0f;
+        if (!rebuildVectorMask(background, doc.w, doc.h)) {
+            background.hasVectorMask = false;
+            background.vectorMaskPath.clear();
+            fprintf(stderr, "paths vector mask: unable to build the mask raster\n");
+        }
+        if (what == "vector-mask" && background.hasVectorMask) selectedPath = vectorMaskPathKey;
         Toolbar::select(Toolbar::PATH_SELECTION); syncTool();
         penPathSelectedComponents.clear();
         if (copiedPath) penPathSelectedComponents = {accessoryHead, copiedHeads.front(), moreCopiedHeads.front()};
         penPathSelectionSignature = penPathSelectedComponents.empty() ? 0 : penPathSignature(doc.workPath);
         selChanged(); changed(); fitNext = true;
-        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; combined %zu paths; merged=%d; copied component=%d; tool=%s; fill and stroke rendered; visible=%d\n",
-                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), doc.workPath.size(), mergedPath, copiedPath,
+        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; combined %zu paths; merged=%d; copied component=%d; vector mask=%d; tool=%s; fill and stroke rendered; visible=%d\n",
+                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), doc.workPath.size(), mergedPath, copiedPath, background.hasVectorMask,
                 Toolbar::label(Toolbar::current()), noDoc ? 0 : 1);
         if (what == "paths-transform") { doc.workPath.clear(); selectedPath = "Path 1"; openDlg(D_TRANSFORM); }
         return;

@@ -85,6 +85,11 @@ struct Layer {
     int x = 0, y = 0;                            // where its top-left sits on the canvas
     std::vector<uint8_t> mask;                   // same size as img when hasMask; 255 reveals, 0 hides
     bool hasMask = false, maskOn = true;
+    BezierPath vectorMaskPath;
+    std::vector<uint8_t> vectorMaskRaster;        // canvas-sized coverage derived from vectorMaskPath
+    int vectorMaskWidth = 0, vectorMaskHeight = 0;
+    bool hasVectorMask = false, vectorMaskOn = true, vectorMaskLinked = true, vectorMaskInverted = false;
+    float vectorMaskDensity = 1.0f, vectorMaskFeather = 0.0f;
     bool visible = true;
     float opacity = 1.0f;
     int blend = 0;                               // a BlendMode
@@ -117,6 +122,16 @@ struct Layer {
     bool blendIfDefault() const {
         for (const auto& ch : blendIf) for (const auto& r : ch) if (r[0] || r[1] || r[2] != 255 || r[3] != 255) return false;
         return true;
+    }
+    uint8_t vectorMaskAt(int x, int y) const {
+        if (!hasVectorMask || !vectorMaskOn) return 255;
+        if (x < 0 || y < 0 || x >= vectorMaskWidth || y >= vectorMaskHeight ||
+            vectorMaskRaster.size() != (size_t)vectorMaskWidth * vectorMaskHeight) return 0;
+        return vectorMaskRaster[(size_t)y * vectorMaskWidth + x];
+    }
+    uint8_t combinedMaskAt(int lx, int ly, int x, int y) const {
+        const uint8_t pixel = hasMask && maskOn ? mask[(size_t)ly * img.w + lx] : 255;
+        return (uint8_t)((pixel * vectorMaskAt(x, y) + 127) / 255);
     }
 };
 
@@ -176,6 +191,9 @@ Layer emptyLayer(const Doc& d, const std::string& name);
 void addLayer(Doc& d, Layer l);                  // above the active one, and makes it active
 void addFillLayer(Doc& d, const Fill& f);        // above the active one, masked to the selection when there is one
 void renderFill(const Doc& d, Layer& l);         // a fill layer's pixels from its settings (canvas-sized); shapes too
+bool rebuildVectorMask(Layer& layer, int canvasWidth, int canvasHeight);
+bool addVectorMaskFromPath(Doc& d, const BezierPath& path, std::string& error);
+bool rasterizeVectorMask(Layer& layer);
 void addShapeLayer(Doc& d, const Shape& s, const Fill& f);   // above the active one, named "Rectangle 1"...
 void addTextLayer(Doc& d, const Text& t, const Fill& f);     // above the active one, named by its words
 std::string textLayerName(const std::string& text);
@@ -192,6 +210,7 @@ bool layerShown(const Doc& d, int layerIndex); // the layer and each containing 
 int maxGroupDepth(const Doc& d);
 bool groupLocked(const Doc& d, int groupId);
 void moveGroupContents(Doc& d, int groupId, int dx, int dy);
+bool moveLayerContents(Doc& d, Layer& layer, int dx, int dy);
 
 // ---- document paths, after PhotoCraft (crates/engine/src/cmd/vector_cmds/paths.rs)
 bool saveWorkPath(Doc& d, const std::string& name, std::string& err);

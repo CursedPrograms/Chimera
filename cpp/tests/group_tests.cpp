@@ -211,6 +211,135 @@ static BezierPath rectangularPath(float x0, float y0, float x1, float y1) {
     return {subpath};
 }
 
+// after PhotoCraft (crates/doc/src/vector.rs VectorMask): path coverage, density, feather, persistence and rasterization.
+static bool vectorMaskRendersSavesAndRasterizes() {
+    Doc d = newDoc(12, 10, false);
+    d.layers[0] = solidLayer(d, "colour", 210, 80, 35);
+    Layer& layer = d.layers[0];
+    layer.hasVectorMask = true;
+    layer.vectorMaskPath = rectangularPath(3, 2, 9, 8);
+    layer.vectorMaskDensity = 0.8f;
+    layer.vectorMaskFeather = 1.0f;
+    layer.vectorMaskLinked = false;
+    if (!rebuildVectorMask(layer, d.w, d.h)) return false;
+    Image rendered;
+    composite(d, rendered, {0, 0, d.w, d.h}, false);
+    if (rendered.at(5, 5)[3] < 250 || rendered.at(0, 0)[3] >= 100 ||
+        layer.vectorMaskRaster[(size_t)5 * d.w + 2] == 0 ||
+        layer.vectorMaskRaster[(size_t)5 * d.w + 2] >= 255) {
+        fprintf(stderr, "vector-mask render values: center=%u outside=%u edge=%u\n", rendered.at(5, 5)[3],
+                rendered.at(0, 0)[3], layer.vectorMaskRaster[(size_t)5 * d.w + 2]);
+        return false;
+    }
+    layer.vectorMaskInverted = true;
+    if (!rebuildVectorMask(layer, d.w, d.h)) return false;
+    Image inverted;
+    composite(d, inverted, {0, 0, d.w, d.h}, false);
+    if (inverted.at(5, 5)[3] >= 100 || inverted.at(0, 0)[3] <= 150) return false;
+
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / "chimera-vector-mask-selftest.chimera";
+    std::string error;
+    Doc loaded;
+    const bool saved = saveProject(d, file.u8string(), error) && openDoc(file.u8string(), loaded, error);
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+    if (!saved || !loaded.layers[0].hasVectorMask || loaded.layers[0].vectorMaskLinked != layer.vectorMaskLinked ||
+        !loaded.layers[0].vectorMaskInverted ||
+        std::abs(loaded.layers[0].vectorMaskDensity - 0.8f) > 0.001f ||
+        std::abs(loaded.layers[0].vectorMaskFeather - 1.0f) > 0.001f ||
+        loaded.layers[0].vectorMaskPath.size() != layer.vectorMaskPath.size()) {
+        fprintf(stderr, "vector-mask roundtrip: saved=%d err=%s has=%d linked=%d/%d density=%f feather=%f paths=%zu/%zu\n",
+                saved, error.c_str(), loaded.layers.empty() ? 0 : loaded.layers[0].hasVectorMask,
+                loaded.layers.empty() ? 0 : loaded.layers[0].vectorMaskLinked, layer.vectorMaskLinked,
+                loaded.layers.empty() ? -1.0f : loaded.layers[0].vectorMaskDensity,
+                loaded.layers.empty() ? -1.0f : loaded.layers[0].vectorMaskFeather,
+                loaded.layers.empty() ? 0 : loaded.layers[0].vectorMaskPath.size(), layer.vectorMaskPath.size());
+        return false;
+    }
+    Image roundTrip;
+    composite(loaded, roundTrip, {0, 0, loaded.w, loaded.h}, false);
+    if (roundTrip.at(0, 0)[3] != inverted.at(0, 0)[3] || roundTrip.at(5, 5)[3] != inverted.at(5, 5)[3]) return false;
+    loaded.layers[0].vectorMaskOn = false;
+    Image disabled;
+    composite(loaded, disabled, {0, 0, loaded.w, loaded.h}, false);
+    if (disabled.at(0, 0)[3] != 255) return false;
+    loaded.layers[0].vectorMaskOn = true;
+    if (!rasterizeVectorMask(loaded.layers[0]) || loaded.layers[0].hasVectorMask) return false;
+    Image rasterized;
+    composite(loaded, rasterized, {0, 0, loaded.w, loaded.h}, false);
+    return loaded.layers[0].hasMask && rasterized.at(0, 0)[3] == roundTrip.at(0, 0)[3] &&
+           rasterized.at(5, 5)[3] == roundTrip.at(5, 5)[3];
+}
+
+static bool linkedVectorMasksMoveWithTheirLayer() {
+    Doc d = newDoc(12, 10, false);
+    Layer& layer = d.layers[0];
+    layer.img = Image(12, 10);
+    layer.hasVectorMask = true;
+    layer.vectorMaskPath = rectangularPath(2, 2, 8, 8);
+    if (!rebuildVectorMask(layer, d.w, d.h)) return false;
+    const Knot original = layer.vectorMaskPath[0].knots[0];
+    if (!moveLayerContents(d, layer, 3, 1) || layer.x != 3 || layer.y != 1 ||
+        layer.vectorMaskPath[0].knots[0].ax != original.ax + 3 ||
+        layer.vectorMaskPath[0].knots[0].ay != original.ay + 1) return false;
+    layer.vectorMaskLinked = false;
+    const Knot unlinked = layer.vectorMaskPath[0].knots[0];
+    return moveLayerContents(d, layer, 2, 2) && layer.x == 5 && layer.y == 3 &&
+           layer.vectorMaskPath[0].knots[0].ax == unlinked.ax &&
+           layer.vectorMaskPath[0].knots[0].ay == unlinked.ay;
+}
+
+static bool vectorMaskPathUndoRedoRestoresRaster() {
+    Doc d = newDoc(12, 10, false);
+    Layer& layer = d.layers[0];
+    layer.hasVectorMask = true;
+    layer.vectorMaskPath = rectangularPath(2, 2, 8, 8);
+    if (!rebuildVectorMask(layer, d.w, d.h)) return false;
+    const auto originalRaster = layer.vectorMaskRaster;
+    const float originalX = layer.vectorMaskPath[0].knots[0].ax;
+    History history;
+    history.push(d, "Move Vector Mask Anchor");
+    layer.vectorMaskPath[0].knots[0].ax += 2;
+    if (!rebuildVectorMask(layer, d.w, d.h)) return false;
+    history.doUndo(d);
+    if (d.layers[0].vectorMaskPath[0].knots[0].ax != originalX ||
+        d.layers[0].vectorMaskRaster != originalRaster) return false;
+    history.doRedo(d);
+    return d.layers[0].vectorMaskPath[0].knots[0].ax == originalX + 2 &&
+           d.layers[0].vectorMaskRaster != originalRaster;
+}
+
+static bool emptyVectorMasksRevealEverything() {
+    Layer layer;
+    layer.img = Image(3, 2);
+    layer.hasVectorMask = true;
+    if (!rebuildVectorMask(layer, 3, 2) ||
+        !std::all_of(layer.vectorMaskRaster.begin(), layer.vectorMaskRaster.end(), [](uint8_t v) { return v == 255; })) return false;
+    layer.vectorMaskInverted = true;
+    return rebuildVectorMask(layer, 3, 2) &&
+           std::all_of(layer.vectorMaskRaster.begin(), layer.vectorMaskRaster.end(), [](uint8_t v) { return v == 0; });
+}
+
+static bool addVectorMaskConvertsBackgroundAndUndoesAsOneStep() {
+    Doc d = newDoc(12, 10, true);
+    const BezierPath path = rectangularPath(2, 2, 8, 8);
+    History history;
+    history.push(d, "Add Vector Mask");
+    std::string error;
+    if (!addVectorMaskFromPath(d, path, error)) return false;
+    if (d.cur().name != "Layer 0" || !d.cur().hasVectorMask || !d.cur().vectorMaskOn ||
+        !d.cur().vectorMaskLinked || d.cur().vectorMaskInverted ||
+        d.cur().vectorMaskPath.size() != path.size() ||
+        d.cur().vectorMaskPath[0].knots[0].ax != path[0].knots[0].ax ||
+        d.cur().vectorMaskDensity != 1.0f || d.cur().vectorMaskFeather != 0.0f) return false;
+    history.doUndo(d);
+    if (d.cur().name != "Background" || d.cur().hasVectorMask) return false;
+    Doc shapes = newDoc(12, 10, false);
+    Shape shape; shape.kind = SHAPE_RECT; shape.x0 = 1; shape.y0 = 1; shape.x1 = 9; shape.y1 = 8;
+    addShapeLayer(shapes, shape, Fill());
+    return !addVectorMaskFromPath(shapes, path, error) && !error.empty() && !shapes.cur().hasVectorMask;
+}
+
 // after PhotoCraft (crates/engine/src/cmd/edit_menu_cmds/presets.rs define_custom_shape)
 static bool customShapePresetsFitAndPreserveBezierGeometry() {
     const BezierPath original = rectangularPath(10, 20, 20, 40);
@@ -3287,6 +3416,11 @@ int runSelfTests() {
         {"nested group project round trip", nestedGroupRoundTrip},
         {"named paths and work path project round trip", namedPathsAndWorkPathSurviveProjectRoundTrip},
         {"named path save, duplicate, rename, delete and clipping", namedPathCommandsFollowPhotoshopRules},
+        {"vector masks render, persist and rasterize", vectorMaskRendersSavesAndRasterizes},
+        {"linked vector masks move with layer contents", linkedVectorMasksMoveWithTheirLayer},
+        {"vector-mask path edits survive undo and redo", vectorMaskPathUndoRedoRestoresRaster},
+        {"empty vector masks reveal the whole layer", emptyVectorMasksRevealEverything},
+        {"adding a vector mask converts Background in one undo step", addVectorMaskConvertsBackgroundAndUndoesAsOneStep},
         {"Make Selection dialog rendering and operations", pathSelectionDialogRenderingAndOperations},
         {"Custom shape presets fit and preserve Bezier geometry", customShapePresetsFitAndPreserveBezierGeometry},
         {"Canvas path context hit follows outline and zoom", canvasPathContextHitUsesOutlineAndScreenTolerance},

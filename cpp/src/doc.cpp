@@ -1,6 +1,7 @@
 // Chimera - the document: layers, masks, compositing, files and undo.
 #include "doc.h"
 #include "blend.h"
+#include "refine.h"
 #include "util.h"
 #include <cstring>
 #include <algorithm>
@@ -42,6 +43,97 @@ Doc newDoc(int w, int h, bool white) {
     if (white) std::fill(l.img.px.begin(), l.img.px.end(), (uint8_t)255);
     d.layers.push_back(std::move(l));
     return d;
+}
+
+// after PhotoCraft (crates/compose/src/masks.rs build_mask)
+bool rebuildVectorMask(Layer& layer, int canvasWidth, int canvasHeight) {
+    if (!layer.hasVectorMask || canvasWidth <= 0 || canvasHeight <= 0 ||
+        !std::isfinite(layer.vectorMaskDensity) || layer.vectorMaskDensity < 0 || layer.vectorMaskDensity > 1 ||
+        !std::isfinite(layer.vectorMaskFeather) || layer.vectorMaskFeather < 0 || layer.vectorMaskFeather > 1000)
+        return false;
+    const uint64_t count = (uint64_t)canvasWidth * canvasHeight;
+    if (count > std::vector<float>().max_size() || count > std::vector<uint8_t>().max_size()) return false;
+    std::vector<float> coverage;
+    if (layer.vectorMaskPath.empty()) coverage.assign((size_t)count, 1.0f);
+    else pathCoverage(layer.vectorMaskPath, canvasWidth, canvasHeight, coverage);
+    if (coverage.size() != count) return false;
+    gaussianCoverage(coverage, canvasWidth, canvasHeight, layer.vectorMaskFeather);
+    layer.vectorMaskRaster.resize((size_t)count);
+    for (size_t i = 0; i < coverage.size(); ++i) {
+        const float path = layer.vectorMaskInverted ? 1.0f - coverage[i] : coverage[i];
+        layer.vectorMaskRaster[i] = to8(1.0f - layer.vectorMaskDensity * (1.0f - std::clamp(path, 0.0f, 1.0f)));
+    }
+    layer.vectorMaskWidth = canvasWidth;
+    layer.vectorMaskHeight = canvasHeight;
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/vector_cmds/vector_mask.rs vector_mask_add)
+bool addVectorMaskFromPath(Doc& d, const BezierPath& path, std::string& error) {
+    if (d.active < 0 || d.active >= (int)d.layers.size()) {
+        error = "There is no active layer";
+        return false;
+    }
+    if (path.empty()) {
+        error = "The path has no vector mask area";
+        return false;
+    }
+    Layer& layer = d.cur();
+    if (layer.isShape()) {
+        error = "A shape layer's path is already its vector mask";
+        return false;
+    }
+    if (layer.hasVectorMask) {
+        error = "The layer already has a vector mask";
+        return false;
+    }
+    Layer mask;
+    mask.hasVectorMask = true;
+    mask.vectorMaskPath = path;
+    if (!rebuildVectorMask(mask, d.w, d.h)) {
+        error = "The vector mask could not be rasterized";
+        return false;
+    }
+    if (layer.name == "Background") layer.name = "Layer 0";
+    layer.hasVectorMask = true;
+    layer.vectorMaskOn = true;
+    layer.vectorMaskLinked = true;
+    layer.vectorMaskInverted = false;
+    layer.vectorMaskDensity = 1.0f;
+    layer.vectorMaskFeather = 0.0f;
+    layer.vectorMaskPath = std::move(mask.vectorMaskPath);
+    layer.vectorMaskRaster = std::move(mask.vectorMaskRaster);
+    layer.vectorMaskWidth = mask.vectorMaskWidth;
+    layer.vectorMaskHeight = mask.vectorMaskHeight;
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/vector_cmds/vector_mask.rs vector_mask_rasterize)
+bool rasterizeVectorMask(Layer& layer) {
+    if (!layer.hasVectorMask || layer.img.w <= 0 || layer.img.h <= 0 ||
+        layer.img.px.size() != (size_t)layer.img.w * layer.img.h * 4) return false;
+    const size_t count = (size_t)layer.img.w * layer.img.h;
+    if (layer.hasMask && layer.mask.size() != count) return false;
+    if (!layer.hasMask) {
+        layer.mask.assign(count, 255);
+        layer.hasMask = true;
+        layer.maskOn = true;
+    }
+    for (int y = 0; y < layer.img.h; ++y)
+        for (int x = 0; x < layer.img.w; ++x) {
+            const size_t i = (size_t)y * layer.img.w + x;
+            layer.mask[i] = (uint8_t)((layer.mask[i] * layer.vectorMaskAt(x + layer.x, y + layer.y) + 127) / 255);
+        }
+    layer.hasVectorMask = false;
+    layer.vectorMaskPath.clear();
+    layer.vectorMaskRaster.clear();
+    layer.vectorMaskWidth = layer.vectorMaskHeight = 0;
+    layer.vectorMaskOn = true;
+    layer.vectorMaskLinked = true;
+    layer.vectorMaskInverted = false;
+    layer.vectorMaskDensity = 1.0f;
+    layer.vectorMaskFeather = 0.0f;
+    return true;
 }
 
 Layer emptyLayer(const Doc& d, const std::string& name) {
@@ -213,6 +305,29 @@ bool groupLocked(const Doc& d, int id) {
     return false;
 }
 
+// after PhotoCraft (crates/doc/src/vector.rs VectorMask::linked): a linked path moves with its layer.
+bool moveLayerContents(Doc& d, Layer& layer, int dx, int dy) {
+    if (!dx && !dy) return true;
+    BezierPath before;
+    if (layer.hasVectorMask && layer.vectorMaskLinked) {
+        before = layer.vectorMaskPath;
+        for (Subpath& subpath : layer.vectorMaskPath)
+            for (Knot& knot : subpath.knots) {
+                knot.ax += dx; knot.ix += dx; knot.ox += dx;
+                knot.ay += dy; knot.iy += dy; knot.oy += dy;
+            }
+        if (!rebuildVectorMask(layer, d.w, d.h)) {
+            layer.vectorMaskPath = std::move(before);
+            rebuildVectorMask(layer, d.w, d.h);
+            return false;
+        }
+    }
+    layer.x += dx;
+    layer.y += dy;
+    d.dirty = true;
+    return true;
+}
+
     // after PhotoCraft (crates/doc/src/comps.rs artboard movement): translate each descendant through its layer offset.
 void moveGroupContents(Doc& d, int groupId, int dx, int dy) {
     auto descendsFrom = [&](int parent) {
@@ -224,9 +339,7 @@ void moveGroupContents(Doc& d, int groupId, int dx, int dy) {
         }
         return false;
     };
-    for (Layer& layer : d.layers) if (descendsFrom(layer.groupId)) {
-        layer.x += dx; layer.y += dy;
-    }
+    for (Layer& layer : d.layers) if (descendsFrom(layer.groupId)) moveLayerContents(d, layer, dx, dy);
     for (LayerGroup& group : d.groups) if (group.id == groupId && group.hasMask && group.mask.size() == (size_t)d.w * d.h) {
         std::vector<uint8_t> moved(group.mask.size(), 0);
         for (int y = 0; y < d.h; ++y) for (int x = 0; x < d.w; ++x) {
@@ -877,13 +990,11 @@ static void drawLayer(const Layer& l, std::vector<float>& buf, Rect r, int mode,
     const int lx0 = std::max(r.x0, l.x), ly0 = std::max(r.y0, l.y);
     const int lx1 = std::min(r.x1, l.x + l.img.w), ly1 = std::min(r.y1, l.y + l.img.h);
     const int rw = r.x1 - r.x0;
-    const bool masked = l.hasMask && l.maskOn;
     for (int y = ly0; y < ly1; ++y) {
         float* b = &buf[((size_t)(y - r.y0) * rw + (lx0 - r.x0)) * 4];
         const uint8_t* p = l.img.at(lx0 - l.x, y - l.y);
-        const uint8_t* m = masked ? &l.mask[(size_t)(y - l.y) * l.img.w + (lx0 - l.x)] : nullptr;
         for (int x = lx0; x < lx1; ++x, b += 4, p += 4) {
-            float mk = m ? *m++ / 255.0f : 1.0f;
+            float mk = l.combinedMaskAt(x - l.x, y - l.y, x, y) / 255.0f;
             if (cov) mk *= cov[(size_t)(y - r.y0) * rw + (x - r.x0)];   // clipped: only where its base shows
             if (!p[3] || mk <= 0.0f) continue;
             const float s[4] = {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f, p[3] / 255.0f * mk * opacity};
@@ -900,12 +1011,10 @@ static void drawAdjust(const Layer& l, std::vector<float>& buf, Rect r, int mode
     if (lx1 <= lx0 || ly1 <= ly0) return;
     AdjPrepared* prep = adjPrepare(l.adj);
     const int rw = r.x1 - r.x0;
-    const bool masked = l.hasMask && l.maskOn;
     for (int y = ly0; y < ly1; ++y) {
         float* b = &buf[((size_t)(y - r.y0) * rw + (lx0 - r.x0)) * 4];
-        const uint8_t* m = masked ? &l.mask[(size_t)(y - l.y) * l.img.w + (lx0 - l.x)] : nullptr;
         for (int x = lx0; x < lx1; ++x, b += 4) {
-            float mk = (m ? *m++ / 255.0f : 1.0f) * opacity;
+            float mk = l.combinedMaskAt(x - l.x, y - l.y, x, y) / 255.0f * opacity;
             if (cov) mk *= cov[(size_t)(y - r.y0) * rw + (x - r.x0)];
             if (b[3] <= 0.0f || mk <= 0.0f) continue;
             float c[3] = {b[0], b[1], b[2]};
@@ -923,13 +1032,13 @@ static void compositeFlat(const Doc& d, Image& out, Rect r, bool showMask, bool 
     if (out.w != d.w || out.h != d.h) out = Image(d.w, d.h);
     r = r.clip(d.w, d.h);
     if (r.empty()) return;
-    if (showMask && d.layers[d.active].hasMask) {
-        // the active layer's mask in grey: what you paint is what you see
+    if (showMask && (d.layers[d.active].hasMask || d.layers[d.active].hasVectorMask)) {
         const Layer& l = d.layers[d.active];
         for (int y = r.y0; y < r.y1; ++y)
             for (int x = r.x0; x < r.x1; ++x) {
                 const int lx = x - l.x, ly = y - l.y;
-                const uint8_t v = (lx >= 0 && ly >= 0 && lx < l.img.w && ly < l.img.h) ? l.mask[(size_t)ly * l.img.w + lx] : 0;
+                const uint8_t pixel = l.hasMask ? ((lx >= 0 && ly >= 0 && lx < l.img.w && ly < l.img.h) ? l.mask[(size_t)ly * l.img.w + lx] : 0) : 255;
+                const uint8_t v = (uint8_t)((pixel * l.vectorMaskAt(x, y) + 127) / 255);
                 uint8_t* o = out.at(x, y);
                 o[0] = o[1] = o[2] = v; o[3] = 255;
             }
@@ -952,7 +1061,8 @@ static void compositeFlat(const Doc& d, Image& out, Rect r, bool showMask, bool 
                 const int lx0 = std::max(r.x0, l.x), ly0 = std::max(r.y0, l.y), lx1 = std::min(r.x1, l.x + l.img.w), ly1 = std::min(r.y1, l.y + l.img.h);
                 for (int y = ly0; y < ly1; ++y)
                     for (int x = lx0; x < lx1; ++x)
-                        cov[(size_t)(y - r.y0) * rw + (x - r.x0)] = (l.isAdjust() ? 1.0f : l.img.at(x - l.x, y - l.y)[3] / 255.0f) * l.maskAt(x - l.x, y - l.y) / 255.0f;
+                        cov[(size_t)(y - r.y0) * rw + (x - r.x0)] =
+                            (l.isAdjust() ? 1.0f : l.img.at(x - l.x, y - l.y)[3] / 255.0f) * l.combinedMaskAt(x - l.x, y - l.y, x, y) / 255.0f;
             }
         }
         if (!l.visible || l.opacity <= 0.0f) continue;
@@ -963,7 +1073,7 @@ static void compositeFlat(const Doc& d, Image& out, Rect r, bool showMask, bool 
             const std::vector<float>& target = l.clip && !clipFloor.empty() ? clipFloor : floor;
             for (int y = ly0; y < ly1; ++y) for (int x = lx0; x < lx1; ++x) {
                 const int lx = x - l.x, ly = y - l.y;
-                float coverage = l.img.at(lx, ly)[3] / 255.0f * l.maskAt(lx, ly) / 255.0f;
+                float coverage = l.img.at(lx, ly)[3] / 255.0f * l.combinedMaskAt(lx, ly, x, y) / 255.0f;
                 if (c) coverage *= c[(size_t)(y - r.y0) * rw + x - r.x0];
                 if (coverage <= 0) continue;
                 float* p = &buf[((size_t)(y - r.y0) * rw + x - r.x0) * 4];
@@ -1038,11 +1148,13 @@ void composite(const Doc& d, Image& out, Rect r, bool showMask) {
     if (out.w != d.w || out.h != d.h) out = Image(d.w, d.h);
     r = r.clip(d.w, d.h);
     if (r.empty()) return;
-    if (showMask && d.active >= 0 && d.active < (int)d.layers.size() && d.layers[d.active].hasMask) {
+    if (showMask && d.active >= 0 && d.active < (int)d.layers.size() &&
+        (d.layers[d.active].hasMask || d.layers[d.active].hasVectorMask)) {
         const Layer& l = d.layers[d.active];
         for (int y = r.y0; y < r.y1; ++y) for (int x = r.x0; x < r.x1; ++x) {
             const int lx = x - l.x, ly = y - l.y;
-            const uint8_t v = (lx >= 0 && ly >= 0 && lx < l.img.w && ly < l.img.h) ? l.mask[(size_t)ly * l.img.w + lx] : 0;
+            const uint8_t pixel = l.hasMask ? ((lx >= 0 && ly >= 0 && lx < l.img.w && ly < l.img.h) ? l.mask[(size_t)ly * l.img.w + lx] : 0) : 255;
+            const uint8_t v = (uint8_t)((pixel * l.vectorMaskAt(x, y) + 127) / 255);
             uint8_t* p = out.at(x, y); p[0] = p[1] = p[2] = v; p[3] = 255;
         }
         return;
@@ -1285,13 +1397,16 @@ void rasterizeLayerStyle(const Doc& d, Layer& l) {
             const uint8_t* p = l.img.at(x, y);
             float* b = &buf[((size_t)cy * d.w + cx) * 4];
             b[0] = p[0] / 255.0f; b[1] = p[1] / 255.0f; b[2] = p[2] / 255.0f;
-            b[3] = p[3] / 255.0f * l.maskAt(x, y) / 255.0f * std::clamp(l.fillOpacity, 0.0f, 1.0f);
+            b[3] = p[3] / 255.0f * l.combinedMaskAt(x, y, x + l.x, y + l.y) / 255.0f *
+                   std::clamp(l.fillOpacity, 0.0f, 1.0f);
         }
     }
     Image out(d.w, d.h);
     for (size_t i = 0; i < buf.size(); ++i) out.px[i] = to8(buf[i]);
     l.img = std::move(out); l.x = l.y = 0;
     l.hasMask = false; l.mask.clear();
+    l.hasVectorMask = false; l.vectorMaskPath.clear(); l.vectorMaskRaster.clear();
+    l.vectorMaskWidth = l.vectorMaskHeight = 0;
     l.effects.clear(); l.effectsOn = true; l.fillOpacity = 1; l.blendInterior = false;
     l.fill = Fill(); l.shape = Shape(); l.hasText = false;
 }
@@ -1311,7 +1426,9 @@ static void mergeInto(Doc& d, Layer& bottom, const Layer& topIn) {
                 if (tx < 0 || ty < 0 || tx >= top.img.w || ty >= top.img.h) continue;
                 uint8_t* q = bottom.img.at(x, y);
                 if (!q[3]) continue;
-                const float mk = top.maskAt(tx, ty) / 255.0f * top.opacity * (bottom.hasMask && bottom.maskOn ? bottom.mask[(size_t)y * bottom.img.w + x] / 255.0f : 1.0f);
+                const float mk = top.combinedMaskAt(tx, ty, cx, cy) / 255.0f * top.opacity *
+                                 (bottom.hasMask && bottom.maskOn ? bottom.mask[(size_t)y * bottom.img.w + x] / 255.0f : 1.0f) *
+                                 bottom.vectorMaskAt(cx, cy) / 255.0f;
                 if (mk <= 0) continue;
                 float b[4] = {q[0] / 255.0f, q[1] / 255.0f, q[2] / 255.0f, 1.0f};
                 float c[3] = {b[0], b[1], b[2]};
@@ -1323,6 +1440,7 @@ static void mergeInto(Doc& d, Layer& bottom, const Layer& topIn) {
         adjFree(prep);
         return;
     }
+    if (bottom.hasVectorMask) rasterizeVectorMask(bottom);
     if (bottom.hasMask) { // bake the bottom's mask first, so what you see is what you get
         for (size_t i = 0; i < bottom.mask.size(); ++i) bottom.img.px[i * 4 + 3] = (uint8_t)(bottom.img.px[i * 4 + 3] * bottom.mask[i] / 255);
         bottom.hasMask = false; bottom.mask.clear();
@@ -1337,7 +1455,8 @@ static void mergeInto(Doc& d, Layer& bottom, const Layer& topIn) {
             if (!p[3]) continue;
             uint8_t* q = bottom.img.at(x, y);
             float b[4] = {q[0] / 255.0f, q[1] / 255.0f, q[2] / 255.0f, q[3] / 255.0f * bottom.opacity};
-            const float s[4] = {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f, p[3] / 255.0f * top.maskAt(tx, ty) / 255.0f * top.opacity};
+            const float s[4] = {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f,
+                                p[3] / 255.0f * top.combinedMaskAt(tx, ty, cx, cy) / 255.0f * top.opacity};
             compositePixel(top.blend, b, s, cx, cy);
             float a = bottom.opacity > 0 ? std::min(1.0f, b[3] / bottom.opacity) : b[3];
             if (top.clip) a = q[3] / 255.0f;   // clipped: it only ever showed where the base did
@@ -1734,6 +1853,29 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                         std::none_of(n.paths.begin(), n.paths.end(), [&](const NamedPath& p) { return p.name == n.clippingPath.name; })) r.ok = false;
                 }
             }
+            if (r.ok && r.i < b.size()) {
+                if (r.i + 8 > b.size() || memcmp(b.data() + r.i, "VMS1", 4)) { err = "The project has an unknown extension"; return false; }
+                r.i += 4;
+                const uint32_t masks = r.u32();
+                if (masks != n.layers.size()) { r.ok = false; }
+                for (uint32_t i = 0; i < masks && r.ok; ++i) {
+                    Layer& layer = n.layers[i];
+                    const uint32_t flags = r.u32();
+                    if (flags & ~15u) { r.ok = false; break; }
+                    layer.hasVectorMask = (flags & 1u) != 0;
+                    layer.vectorMaskOn = (flags & 2u) != 0;
+                    layer.vectorMaskLinked = (flags & 4u) != 0;
+                    layer.vectorMaskInverted = (flags & 8u) != 0;
+                    layer.vectorMaskDensity = r.f();
+                    layer.vectorMaskFeather = r.f();
+                    if (!std::isfinite(layer.vectorMaskDensity) || layer.vectorMaskDensity < 0 || layer.vectorMaskDensity > 1 ||
+                        !std::isfinite(layer.vectorMaskFeather) || layer.vectorMaskFeather < 0 || layer.vectorMaskFeather > 1000) {
+                        r.ok = false; break;
+                    }
+                    if (layer.hasVectorMask &&
+                        (!readPath(r, layer.vectorMaskPath) || !rebuildVectorMask(layer, n.w, n.h))) { r.ok = false; break; }
+                }
+            }
             for (const LayerGroup& g : n.groups) {
                 if (g.stackIndex < 0 || g.stackIndex > (int)n.layers.size()) { r.ok = false; break; }
                 int parent = g.parentId;
@@ -1950,6 +2092,16 @@ bool saveProject(const Doc& d, const std::string& path, std::string& err) {
     putPath(o, d.workPath);
     putBytes(o, (const uint8_t*)d.clippingPath.name.data(), d.clippingPath.name.size());
     putF(o, d.clippingPath.flatness);
+    // after PhotoCraft (crates/doc/src/vector.rs VectorMask): editable mask paths and settings follow PTH1.
+    o.insert(o.end(), {'V', 'M', 'S', '1'});
+    putU32(o, (uint32_t)d.layers.size());
+    for (const Layer& layer : d.layers) {
+        putU32(o, (layer.hasVectorMask ? 1u : 0u) | (layer.vectorMaskOn ? 2u : 0u) |
+                  (layer.vectorMaskLinked ? 4u : 0u) | (layer.vectorMaskInverted ? 8u : 0u));
+        putF(o, layer.vectorMaskDensity);
+        putF(o, layer.vectorMaskFeather);
+        if (layer.hasVectorMask) putPath(o, layer.vectorMaskPath);
+    }
     if (!writeFile(path, o)) { err = "Can't write " + path; return false; }
     return true;
 }

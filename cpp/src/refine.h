@@ -24,6 +24,7 @@ struct RefineCache {
 
 // m: canvas-sized coverage 0..1; rgb: the canvas picture, 3 floats a pixel 0..1. Returns the refined coverage.
 std::vector<float> refineMask(const std::vector<float>& rgb, const std::vector<float>& m, int w, int h, const RefineParams& p, RefineCache* cache = nullptr);
+void gaussianCoverage(std::vector<float>& coverage, int width, int height, float sigma);
 
 // fringe pixels (soft alpha) move towards the colour of nearby fully covered ones, by amount 0..100.
 // rgba: 8-bit straight, canvas-sized.

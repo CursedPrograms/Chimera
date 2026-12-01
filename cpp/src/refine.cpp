@@ -263,6 +263,10 @@ std::vector<float> detectEdge(const std::vector<float>& rgb, const std::vector<f
 
 } // namespace
 
+void gaussianCoverage(std::vector<float>& coverage, int width, int height, float sigma) {
+    gaussian(coverage, width, height, sigma);
+}
+
 std::vector<float> refineMask(const std::vector<float>& rgb, const std::vector<float>& m, int w, int h, const RefineParams& p, RefineCache* cache) {
     std::vector<float> a;
     if (p.radius > 0) {

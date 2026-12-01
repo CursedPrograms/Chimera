@@ -1067,7 +1067,6 @@ void drawLayerWithEffects(const Layer& l, std::vector<float>& buf, Rect r, const
     const Rect region{lb.x0 - margin, lb.y0 - margin, lb.x1 + margin, lb.y1 + margin};
     const Rect big{std::max(r.x0, region.x0), std::max(r.y0, region.y0), std::min(r.x1, region.x1), std::min(r.y1, region.y1)};
     if (big.empty()) return;
-    const bool masked = l.hasMask && l.maskOn;
     // the shape: the layer's alpha after its mask, over the whole region (maps reach across render tiles)
     const int RW = region.x1 - region.x0, RH = region.y1 - region.y0;
     if ((int64_t)RW * RH > 120'000'000) return;
@@ -1075,11 +1074,19 @@ void drawLayerWithEffects(const Layer& l, std::vector<float>& buf, Rect r, const
     uint64_t key = 1469598103934665603ull;
     key = fnv(key, &region, sizeof region);
     key = fnv(key, &light, sizeof light);
+    const uint32_t maskFlags = (l.hasMask ? 1u : 0u) | (l.maskOn ? 2u : 0u) |
+                               (l.hasVectorMask ? 4u : 0u) | (l.vectorMaskOn ? 8u : 0u);
+    key = fnv(key, &maskFlags, sizeof maskFlags);
     for (const LayerEffect* e : enabledItems(l)) { const std::string s = e->save(); key = fnv(key, s.data(), s.size()); }
     for (int y = 0; y < l.img.h; ++y) {
         const uint8_t* p = l.img.at(0, y);
         for (int x = 0; x < l.img.w; ++x) key = (key ^ p[x * 4 + 3]) * 1099511628211ull;
-        if (masked) key = fnv(key, &l.mask[(size_t)y * l.img.w], l.img.w);
+        if (l.hasMask && l.maskOn) key = fnv(key, &l.mask[(size_t)y * l.img.w], l.img.w);
+    }
+    if (l.hasVectorMask && l.vectorMaskOn) {
+        key = fnv(key, &l.vectorMaskDensity, sizeof l.vectorMaskDensity);
+        key = fnv(key, &l.vectorMaskFeather, sizeof l.vectorMaskFeather);
+        key = fnv(key, l.vectorMaskRaster.data(), l.vectorMaskRaster.size());
     }
     std::shared_ptr<FxMaps> maps;
     {
@@ -1091,7 +1098,8 @@ void drawLayerWithEffects(const Layer& l, std::vector<float>& buf, Rect r, const
         Map shape(RW, RH, 0.0f);
         for (int y = 0; y < l.img.h; ++y)
             for (int x = 0; x < l.img.w; ++x)
-                shape.v[(size_t)(y + lb.y0 - region.y0) * RW + (x + lb.x0 - region.x0)] = l.img.at(x, y)[3] / 255.0f * (masked ? l.mask[(size_t)y * l.img.w + x] / 255.0f : 1.0f);
+                shape.v[(size_t)(y + lb.y0 - region.y0) * RW + (x + lb.x0 - region.x0)] =
+                    l.img.at(x, y)[3] / 255.0f * l.combinedMaskAt(x, y, x + l.x, y + l.y) / 255.0f;
         maps = buildMaps(l, std::move(shape), region, light, ax, ay);
         std::lock_guard<std::mutex> g(cacheLock);
         cache.push_front({key, maps});
@@ -1113,7 +1121,7 @@ void drawLayerWithEffects(const Layer& l, std::vector<float>& buf, Rect r, const
             const size_t i = (size_t)(y - big.y0) * w + (x - big.x0);
             float* c = content.at(i);
             c[0] = p[0] / 255.0f; c[1] = p[1] / 255.0f; c[2] = p[2] / 255.0f;
-            c[3] = p[3] / 255.0f * (masked ? l.mask[(size_t)ly * l.img.w + lx] / 255.0f : 1.0f);
+            c[3] = p[3] / 255.0f * l.combinedMaskAt(lx, ly, x, y) / 255.0f;
             shape.v[i] = c[3];
         }
     // the backdrop under big, which the exterior effects paint on
