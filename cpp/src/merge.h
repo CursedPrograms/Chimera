@@ -275,4 +275,158 @@ bool isLayerPinned(const Doc& d, int layerIndex);
 // Edit > Auto-Align Layers (after PhotoCraft crates/engine/src/cmd/align_cmds.rs auto_align).
 bool autoAlignLayers(Doc& d, const std::vector<int>& selected, const AutoAlignOpts& opts, AutoAlignResult& out, std::string& err);
 
+// ---------- panorama photometric, seams and multi-band blend (after PhotoCraft crates/algo/src/panorama/blend.rs) ----------
+
+struct RoiImage {
+    int x0 = 0, y0 = 0;
+    size_t w = 0, h = 0, ch = 3;
+    std::vector<float> px;    // w * h * ch (colour channels, no alpha)
+    std::vector<float> alpha; // w * h coverage 0..1
+};
+
+struct Photometric {
+    std::vector<std::vector<float>> gains;
+    std::array<double, 2> vignette = {0.0, 0.0};
+    float factor(size_t i, size_t c, double r2) const;
+};
+
+struct BlendGeometry {
+    const std::vector<Placement>* placements = nullptr;
+    const std::vector<std::pair<size_t, size_t>>* sizes = nullptr;
+    std::pair<double, double> offset = {0.0, 0.0};
+};
+
+Photometric photometric(
+    const std::vector<RoiImage>& imgs,
+    const std::vector<Placement>* placements,
+    const std::vector<std::pair<size_t, size_t>>* sizes,
+    bool gain, bool vignette);
+
+std::vector<int32_t> seamLabels(
+    size_t w, size_t h,
+    const std::vector<std::vector<float>>& luma,
+    const std::vector<std::vector<uint8_t>>& cover,
+    const std::vector<size_t>& order);
+
+size_t blendLevels(size_t w, size_t h);
+bool multiband(
+    size_t w, size_t h,
+    const std::vector<RoiImage>& imgs,
+    const std::vector<std::vector<float>>& weights,
+    size_t levels,
+    std::vector<float>& outPx,
+    std::vector<float>& outCov);
+
+// ---------- Laplacian pyramid & focus stack fusion (after PhotoCraft crates/algo/src/pyramid.rs) ----------
+
+struct PyrLevel {
+    size_t w = 0, h = 0;
+    std::vector<float> px;
+};
+
+constexpr float HALO_MAX = 8.0f;
+
+struct StackFusion {
+    size_t energyRadius = 1;
+    float halo = 2.0f;
+    size_t guide = 2;
+    std::optional<size_t> levels;
+};
+
+PyrLevel pyrReduce(const PyrLevel& l, size_t ch);
+std::vector<float> pyrExpand(const PyrLevel& l, size_t ch, size_t w, size_t h);
+std::vector<PyrLevel> gaussianPyramid(size_t w, size_t h, size_t ch, const float* px, size_t levels);
+std::vector<PyrLevel> laplacianPyramid(size_t w, size_t h, size_t ch, const float* px, size_t levels);
+std::vector<float> collapsePyramid(const std::vector<PyrLevel>& pyr, size_t ch);
+size_t autoLevels(size_t w, size_t h);
+size_t stackLevels(size_t w, size_t h);
+std::vector<float> pyramidBlend(
+    size_t w, size_t h, size_t ch,
+    const std::vector<const float*>& images,
+    const std::vector<std::vector<float>>& weights,
+    size_t levels);
+std::vector<float> fuseStack(
+    size_t w, size_t h, size_t ch,
+    const std::vector<const float*>& images,
+    const std::vector<std::vector<float>>& luma,
+    const std::vector<std::vector<float>>& alpha,
+    const StackFusion& params);
+std::vector<std::vector<float>> stackWeights(
+    size_t w, size_t h,
+    const std::vector<std::vector<float>>& luma,
+    const std::vector<std::vector<float>>& alpha);
+std::vector<std::vector<float>> panoramaWeights(
+    size_t w, size_t h,
+    const std::vector<std::vector<float>>& alpha);
+
+// ---------- Depth from Focus (after PhotoCraft crates/algo/src/dff.rs) ----------
+
+struct DepthParams {
+    size_t scale = 1;
+    size_t rIn = 1;
+    size_t rOut = 3;
+    size_t aggRadius = 3;
+    float aggEps = 1e-4f;
+    float lambda = 3.0f;
+    float sigmaC = 0.04f;
+    float gate = 1.0f;
+    float robust = 1.0f;
+};
+
+struct DepthMap {
+    std::vector<float> depth;
+    std::vector<float> conf;
+    size_t w = 0, h = 0;
+};
+
+std::vector<float> focusMeasure(const float* y, size_t w, size_t h, size_t rIn, size_t rOut);
+DepthMap depthFromFocus(const std::vector<const float*>& luma, const float* guide, size_t w, size_t h, const DepthParams& params);
+
+// ---------- seam_blend, content-aware edge fill & Edit > Auto-Blend Layers ----------
+
+struct SeamBlendOpts {
+    bool seamless = true;
+    bool gains = true;
+    const BlendGeometry* geometry = nullptr;
+};
+
+struct SeamBlendResult {
+    std::vector<Layer> layers; // each has warped/blended pixels and seam mask over its ROI
+    Layer composite;           // blended composite over `canvas`
+    std::vector<std::vector<float>> gains;
+    std::array<double, 2> vignette = {0.0, 0.0};
+};
+
+std::vector<size_t> seamOrder(const std::vector<Layer>& warped, size_t reference);
+bool seamBlend(
+    const std::vector<Layer>& warped, Rect canvas, const std::vector<size_t>& order,
+    const SeamBlendOpts& opts, SeamBlendResult& out, std::string& err);
+
+// Content-aware fill of transparent areas of `comp` over `canvas` (after PhotoCraft photo_cmds.rs content_aware_fill).
+Layer contentAwareFillComposite(const Layer& comp, Rect canvas);
+
+enum class AutoBlendMethod { Panorama, Stack };
+
+struct AutoBlendOpts {
+    AutoBlendMethod method = AutoBlendMethod::Panorama;
+    bool seamlessTones = true;
+    float haloControl = 2.0f; // 0..HALO_MAX (Stack Images)
+    bool depthMap = false;    // Stack Images only: create hidden Depth layer
+    bool contentAwareFill = false;
+};
+
+struct AutoBlendResult {
+    AutoBlendMethod method = AutoBlendMethod::Panorama;
+    std::vector<int> layerIndices;
+    int blendedLayer = -1;
+    int depthLayer = -1;
+    int fillLayer = -1;
+};
+
+constexpr uint64_t MAX_BLEND_BYTES = 4ULL << 30;
+uint64_t blendBytesPerPixel(uint64_t layers, uint64_t channels, bool fuse);
+
+// Edit > Auto-Blend Layers (after PhotoCraft crates/engine/src/cmd/align_cmds.rs auto_blend).
+bool autoBlendLayers(Doc& d, const std::vector<int>& selected, const AutoBlendOpts& opts, AutoBlendResult& out, std::string& err);
+
 } // namespace Merge

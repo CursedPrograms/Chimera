@@ -2024,8 +2024,80 @@ static void drawAutoAlign() {
     ImGui::EndPopup();
 }
 
+static bool abAsk = false;
+static int abMethod = 0;           // 0 Panorama, 1 Stack Images
+static bool abSeamless = true;
+static bool abFillEdges = false;
+static float abHalo = 2.0f;        // 0..8 (Stack Images)
+static bool abDepthMap = false;    // Stack Images
+static std::string abErr;
+
+static void openAutoBlend() {
+    abAsk = true;
+    abErr.clear();
+}
+
+static void drawAutoBlend() {
+    if (abAsk) { abAsk = false; ImGui::OpenPopup("Auto-Blend Layers"); }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Auto-Blend Layers", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const auto pixIds = Merge::selectedPixelLayers(doc, mergeSelectedLayers());
+    if (pixIds.size() < 2) {
+        ImGui::TextUnformatted("Select two or more pixel layers in the Layers panel.");
+        if (ImGui::Button("Close", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    ImGui::TextUnformatted("Blend Method");
+    if (ImGui::RadioButton("Panorama", abMethod == 0)) abMethod = 0;
+    if (ImGui::RadioButton("Stack Images", abMethod == 1)) abMethod = 1;
+    ImGui::Separator();
+    ImGui::Checkbox("Seamless Tones and Colors", &abSeamless);
+    ImGui::Checkbox("Content-Aware Fill Transparent Areas", &abFillEdges);
+    if (abMethod == 1) {
+        ImGui::Separator();
+        ImGui::BeginDisabled(!abSeamless);
+        ImGui::PushItemWidth(220);
+        ImGui::SliderFloat("Halo Control", &abHalo, 0.0f, Merge::HALO_MAX, "%.1f");
+        ImGui::PopItemWidth();
+        ImGui::EndDisabled();
+        ImGui::Checkbox("Create Depth Map Layer", &abDepthMap);
+    }
+    if (!abErr.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", abErr.c_str());
+    }
+    ImGui::Separator();
+    if (ImGui::Button("OK", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+        Merge::AutoBlendOpts opts;
+        opts.method = abMethod == 1 ? Merge::AutoBlendMethod::Stack : Merge::AutoBlendMethod::Panorama;
+        opts.seamlessTones = abSeamless;
+        opts.contentAwareFill = abFillEdges;
+        opts.haloControl = abHalo;
+        opts.depthMap = (abMethod == 1) && abDepthMap;
+        Doc trial = doc;
+        Merge::AutoBlendResult res;
+        std::string err;
+        if (Merge::autoBlendLayers(trial, pixIds, opts, res, err)) {
+            remember("Auto-Blend Layers");
+            doc = std::move(trial);
+            layerSelection = {doc.active};
+            changed();
+            say(abMethod == 1 ? "Blended focus stack" : "Blended panorama layers");
+            abErr.clear();
+            ImGui::CloseCurrentPopup();
+        } else {
+            abErr = err;
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) { abErr.clear(); ImGui::CloseCurrentPopup(); }
+    ImGui::EndPopup();
+}
+
 static void drawMergeDialogs() {
     drawAutoAlign();
+    drawAutoBlend();
 }
 // ---------- Filter > Style Transfer: repainted in a painting's style (four ready styles, or any picture's) ----------
 static bool stAsk = false;
@@ -10500,6 +10572,9 @@ static void menus() {
         ImGui::Separator();
         const bool canMultiPixel = Merge::selectedPixelLayers(doc, mergeSelectedLayers()).size() >= 2;
         if (item("Auto-Align Layers...", nullptr, canMultiPixel)) openAutoAlign();
+        if (!canMultiPixel && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", "Select two or more pixel layers in the Layers panel");
+        if (item("Auto-Blend Layers...", nullptr, canMultiPixel)) openAutoBlend();
         if (!canMultiPixel && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("%s", "Select two or more pixel layers in the Layers panel");
         ImGui::Separator();

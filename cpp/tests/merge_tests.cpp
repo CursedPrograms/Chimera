@@ -821,6 +821,566 @@ bool testAutoAlignDirectIntensityAndRejection() {
     return err == NO_DETAIL_ERR;
 }
 
+// ---------- Auto-Blend, panorama/blend, pyramid & dff tests ----------
+
+static float rmsVec(const std::vector<float>& a, const std::vector<float>& b) {
+    double s = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = double(a[i]) - double(b[i]);
+        s += d * d;
+    }
+    return float(std::sqrt(s / double((std::max)(a.size(), size_t(1)))));
+}
+
+static std::vector<float> checkerBuf(size_t w, size_t h, size_t cell, size_t ch) {
+    std::vector<float> px(w * h * ch, 0.0f);
+    for (size_t y = 0; y < h; ++y) {
+        for (size_t x = 0; x < w; ++x) {
+            const float v = ((x / cell + y / cell) % 2 == 0) ? 0.2f : 0.8f;
+            for (size_t c = 0; c < ch; ++c) {
+                px[(y * w + x) * ch + c] = (c == 0) ? v : (c == 1) ? v * 0.9f : (c == 2) ? v * 0.5f : 1.0f;
+            }
+        }
+    }
+    return px;
+}
+
+static std::vector<float> lumaOfBuf(size_t w, size_t h, size_t ch, const std::vector<float>& px) {
+    std::vector<float> out(w * h);
+    for (size_t i = 0; i < w * h; ++i) {
+        out[i] = ch >= 3 ? (0.2126f * px[i * ch] + 0.7152f * px[i * ch + 1] + 0.0722f * px[i * ch + 2]) : px[i * ch];
+    }
+    return out;
+}
+
+static std::vector<float> blurBuf5(size_t w, size_t h, size_t ch, const std::vector<float>& px, int passes) {
+    static constexpr float k[5] = {1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f};
+    std::vector<std::vector<float>> planes(ch, std::vector<float>(w * h));
+    for (size_t i = 0; i < w * h; ++i) for (size_t c = 0; c < ch; ++c) planes[c][i] = px[i * ch + c];
+    std::vector<float> tmp(w * h), dst(w * h);
+    for (int pass = 0; pass < passes; ++pass) {
+        for (auto& p : planes) {
+            for (size_t y = 0; y < h; ++y) {
+                for (size_t x = 0; x < w; ++x) {
+                    float s = 0.0f;
+                    for (int t = 0; t < 5; ++t) s += k[t] * p[y * w + size_t(std::clamp<int64_t>(int64_t(x) + t - 2, 0, int64_t(w) - 1))];
+                    tmp[y * w + x] = s;
+                }
+            }
+            for (size_t y = 0; y < h; ++y) {
+                for (size_t x = 0; x < w; ++x) {
+                    float s = 0.0f;
+                    for (int t = 0; t < 5; ++t) s += k[t] * tmp[size_t(std::clamp<int64_t>(int64_t(y) + t - 2, 0, int64_t(h) - 1)) * w + x];
+                    dst[y * w + x] = s;
+                }
+            }
+            p.swap(dst);
+        }
+    }
+    std::vector<float> out(w * h * ch);
+    for (size_t i = 0; i < w * h; ++i) for (size_t c = 0; c < ch; ++c) out[i * ch + c] = planes[c][i];
+    return out;
+}
+
+// after PhotoCraft (crates/algo/src/panorama.rs photometric_recovers_gain_and_vignette &
+// an_oversized_level_count_is_clamped)
+bool testPanoramaPhotometricAndLevelClamp() {
+    const size_t w = 200, h = 100;
+    auto base = [](int x, int y) {
+        return 0.3f + 0.2f * std::fabs(std::sin(float(x) * 0.05f) * std::cos(float(y) * 0.07f));
+    };
+    std::vector<RoiImage> imgs;
+    std::vector<Placement> pls;
+    const std::pair<int, float> specs[2] = {{0, 1.0f}, {100, 1.3f}};
+    for (const auto& [x0, g] : specs) {
+        RoiImage im;
+        im.x0 = x0; im.y0 = 0; im.w = w; im.h = h; im.ch = 1;
+        im.px.resize(w * h);
+        im.alpha.assign(w * h, 1.0f);
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < w; ++x) im.px[y * w + x] = base(int(x) + x0, int(y)) * g;
+        }
+        imgs.push_back(std::move(im));
+        Placement pl;
+        pl.projection = Projection::Plane;
+        pl.focal = 200.0;
+        pl.center = {100.0, 50.0};
+        pl.k1 = 0.0;
+        pl.h = Homography{{1.0, 0.0, 100.0 + double(x0), 0.0, 1.0, 50.0, 0.0, 0.0, 1.0}};
+        pls.push_back(pl);
+    }
+    const std::vector<std::pair<size_t, size_t>> sizes = {{w, h}, {w, h}};
+    const auto ph = photometric(imgs, &pls, &sizes, true, false);
+    const float ratio = ph.gains[1][0] / ph.gains[0][0];
+    if (std::fabs(ratio - 1.3f) >= 0.03f) return false;
+    const auto pv = photometric(imgs, &pls, &sizes, true, true);
+    if (std::fabs(pv.vignette[0]) >= 0.1) return false;
+
+    // Oversized level count is clamped.
+    RoiImage small;
+    small.x0 = 0; small.y0 = 0; small.w = 4; small.h = 4; small.ch = 1;
+    small.px.assign(16, 0.5f);
+    small.alpha.assign(16, 1.0f);
+    std::vector<float> out, cov;
+    if (!multiband(4, 4, {small}, {std::vector<float>(16, 1.0f)}, (std::numeric_limits<size_t>::max)(), out, cov)) return false;
+    for (size_t i = 0; i < 16; ++i) {
+        if (std::fabs(out[i] - 0.5f) >= 1e-5f || cov[i] != 1.0f) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/panorama.rs seams_avoid_disagreement_and_multiband_is_seamless &
+// an_image_wholly_inside_the_composite_still_gets_its_side)
+bool testPanoramaSeamsAndMultiband() {
+    const size_t w = 120, h = 40;
+    std::vector<std::vector<float>> luma(2, std::vector<float>(w * h, 0.5f));
+    std::vector<std::vector<uint8_t>> cover(2, std::vector<uint8_t>(w * h, 0));
+    for (size_t i = 0; i < w * h; ++i) {
+        cover[0][i] = (i % w < 80) ? 1 : 0;
+        cover[1][i] = (i % w >= 40) ? 1 : 0;
+    }
+    for (size_t y = 0; y < h; ++y) for (size_t x = 50; x < 58; ++x) luma[1][y * w + x] = 1.0f;
+    auto labels = seamLabels(w, h, luma, cover, {0, 1});
+    for (size_t y = 0; y < h; ++y) {
+        const int32_t owner0 = labels[y * w + 50];
+        for (size_t x = 51; x < 58; ++x) if (labels[y * w + x] != owner0) return false;
+    }
+    if (labels[5] != 0 || labels[w - 1] != 1) return false;
+
+    // Multi-band blend of two flat images joins smoothly.
+    RoiImage r0{0, 0, 80, h, 1, std::vector<float>(80 * h, 0.3f), std::vector<float>(80 * h, 1.0f)};
+    RoiImage r1{40, 0, 80, h, 1, std::vector<float>(80 * h, 0.7f), std::vector<float>(80 * h, 1.0f)};
+    std::vector<std::vector<float>> wts(2, std::vector<float>(80 * h, 0.0f));
+    for (size_t k = 0; k < 2; ++k) {
+        const int rx0 = k == 0 ? 0 : 40;
+        for (size_t i = 0; i < 80 * h; ++i) {
+            const int x = int(i % 80) + rx0;
+            wts[k][i] = ((x < 60) == (k == 0)) ? 1.0f : 0.0f;
+        }
+    }
+    std::vector<float> out, cov;
+    if (!multiband(w, h, {r0, r1}, wts, 4, out, cov)) return false;
+    if (std::fabs(out[20 * w + 2] - 0.3f) >= 0.02f || std::fabs(out[20 * w + w - 3] - 0.7f) >= 0.02f) return false;
+    float maxJump = 0.0f;
+    for (size_t x = 1; x < w; ++x) maxJump = (std::max)(maxJump, std::fabs(out[20 * w + x] - out[20 * w + x - 1]));
+    if (maxJump >= 0.1f) return false;
+    for (float c : cov) if (c != 1.0f) return false;
+
+    // Contained image (#5745): right side, left side, top side, 1-px strip, and centred tie.
+    std::vector<std::vector<float>> flatL(2, std::vector<float>(w * h, 0.5f));
+    std::vector<std::vector<uint8_t>> rightCov = {std::vector<uint8_t>(w * h, 1), std::vector<uint8_t>(w * h, 0)};
+    for (size_t i = 0; i < w * h; ++i) rightCov[1][i] = (i % w >= 70) ? 1 : 0;
+    labels = seamLabels(w, h, flatL, rightCov, {0, 1});
+    for (size_t y = 0; y < h; ++y) {
+        if (labels[y * w + 5] != 0 || labels[y * w + w - 1] != 1) return false;
+    }
+    std::vector<std::vector<uint8_t>> leftCov = {std::vector<uint8_t>(w * h, 1), std::vector<uint8_t>(w * h, 0)};
+    for (size_t i = 0; i < w * h; ++i) leftCov[1][i] = (i % w < 50) ? 1 : 0;
+    labels = seamLabels(w, h, flatL, leftCov, {0, 1});
+    for (size_t y = 0; y < h; ++y) {
+        if (labels[y * w + 0] != 1 || labels[y * w + w - 1] != 0) return false;
+    }
+    std::vector<std::vector<uint8_t>> centredCov = {std::vector<uint8_t>(w * h, 1), std::vector<uint8_t>(w * h, 0)};
+    for (size_t i = 0; i < w * h; ++i) centredCov[1][i] = (i % w >= 20 && i % w < 100) ? 1 : 0;
+    labels = seamLabels(w, h, flatL, centredCov, {0, 1});
+    for (int32_t l : labels) if (l != 0) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/pyramid.rs laplacian_round_trip, blend_with_one_hot, stack_weights, panorama_weights)
+bool testPyramidRoundTripAndWeights() {
+    const size_t w = 37, h = 23;
+    std::vector<float> img(w * h * 2);
+    for (size_t i = 0; i < img.size(); ++i) img[i] = float((i * 37) % 101) / 101.0f;
+    const auto pyr = laplacianPyramid(w, h, 2, img.data(), 5);
+    if (pyr.size() != 5) return false;
+    const auto back = collapsePyramid(pyr, 2);
+    for (size_t i = 0; i < img.size(); ++i) if (std::fabs(img[i] - back[i]) >= 1e-4f) return false;
+
+    const size_t bw = 64, bh = 32;
+    std::vector<float> a(bw * bh, 0.2f), b(bw * bh, 0.8f);
+    std::vector<float> wa(bw * bh), wb(bw * bh);
+    for (size_t i = 0; i < bw * bh; ++i) { wa[i] = (i % bw < 32) ? 1.0f : 0.0f; wb[i] = 1.0f - wa[i]; }
+    const auto out = pyramidBlend(bw, bh, 1, {a.data(), b.data()}, {wa, wb}, autoLevels(bw, bh));
+    if (std::fabs(out[5 * bw + 2] - 0.2f) >= 1e-3f || std::fabs(out[5 * bw + 61] - 0.8f) >= 1e-3f) return false;
+    if (!(out[5 * bw + 31] > 0.3f && out[5 * bw + 31] < 0.7f)) return false;
+
+    // stack_weights picks sharp half
+    const size_t sw = 48, sh = 48;
+    std::vector<float> i0(sw * sh), i1(sw * sh), ones(sw * sh, 1.0f);
+    for (size_t y = 0; y < sh; ++y) {
+        for (size_t x = 0; x < sw; ++x) {
+            const float ck = ((x / 2 + y / 2) % 2 == 0) ? 0.1f : 0.9f;
+            i0[y * sw + x] = (x < 24) ? ck : 0.5f;
+            i1[y * sw + x] = (x >= 24) ? ck : 0.5f;
+        }
+    }
+    const auto swts = stackWeights(sw, sh, {i0, i1}, {ones, ones});
+    if (swts[0][20 * sw + 4] != 1.0f || swts[1][20 * sw + 44] != 1.0f) return false;
+
+    // panorama_weights splits overlap
+    const size_t pw = 60, ph = 20;
+    std::vector<float> pa(pw * ph), pb(pw * ph);
+    for (size_t i = 0; i < pw * ph; ++i) { pa[i] = (i % pw < 40) ? 1.0f : 0.0f; pb[i] = (i % pw >= 20) ? 1.0f : 0.0f; }
+    const auto pwts = panoramaWeights(pw, ph, {pa, pb});
+    if (pwts[0][10 * pw + 5] != 1.0f || pwts[1][10 * pw + 55] != 1.0f) return false;
+    size_t seamX = pw;
+    for (size_t x = 0; x < pw; ++x) { if (pwts[1][10 * pw + x] == 1.0f) { seamX = x; break; } }
+    return seamX >= 25 && seamX <= 35;
+}
+
+// after PhotoCraft (crates/algo/src/pyramid.rs stack_levels, fuse_stack_identical,
+// fuse_stack_picks_sharp_half, fuse_stack_ignores_uncovered, halo_control, residual_rule)
+bool testPyramidFuseStackAndHaloControl() {
+    if (stackLevels(64, 64) != 2 || stackLevels(48, 100) != 1 || stackLevels(2070, 1378) != 6 || stackLevels(100000, 100000) != 10) {
+        return false;
+    }
+    // Identical images are a fixed point.
+    {
+        const size_t w = 70, h = 50, ch = 3;
+        const auto im = checkerBuf(w, h, 7, ch);
+        const auto lm = lumaOfBuf(w, h, ch, im);
+        const std::vector<float> ones(w * h, 1.0f);
+        StackFusion three; three.levels = 3;
+        const auto out = fuseStack(w, h, ch, {im.data(), im.data(), im.data()}, {lm, lm, lm}, {ones, ones, ones}, three);
+        if (rmsVec(out, im) >= 1e-5f) return false;
+    }
+    // Picks sharp half from each image & ignores uncovered pixels.
+    {
+        const size_t w = 96, h = 64, ch = 4;
+        const auto sharp = checkerBuf(w, h, 6, ch);
+        const auto soft = blurBuf5(w, h, ch, sharp, 6);
+        auto a = sharp, b = sharp;
+        for (size_t i = 0; i < w * h; ++i) {
+            for (size_t c = 0; c < ch; ++c) {
+                if (i % w >= w / 2) a[i * ch + c] = soft[i * ch + c];
+                else                b[i * ch + c] = soft[i * ch + c];
+            }
+        }
+        const auto la = lumaOfBuf(w, h, ch, a), lb = lumaOfBuf(w, h, ch, b);
+        const std::vector<float> ones(w * h, 1.0f);
+        const auto fused = fuseStack(w, h, ch, {a.data(), b.data()}, {la, lb}, {ones, ones}, StackFusion{});
+        if (rmsVec(fused, sharp) >= 0.3f * rmsVec(a, sharp)) return false;
+
+        // Uncovered right half of B doesn't pollute A's gray.
+        std::vector<float> gray(w * h * ch), bHalf(w * h * ch), alphaB(w * h);
+        for (size_t i = 0; i < w * h; ++i) {
+            const bool left = (i % w) < (w / 2);
+            alphaB[i] = left ? 1.0f : 0.0f;
+            for (size_t c = 0; c < ch; ++c) {
+                gray[i * ch + c] = (c == 3) ? 1.0f : 0.5f;
+                bHalf[i * ch + c] = left ? sharp[i * ch + c] : ((c == 3) ? 0.0f : 1.0f);
+            }
+        }
+        StackFusion g0; g0.guide = 0;
+        const auto outU = fuseStack(w, h, ch, {gray.data(), bHalf.data()},
+                                    {lumaOfBuf(w, h, ch, gray), lumaOfBuf(w, h, ch, bHalf)}, {ones, alphaB}, g0);
+        if (std::fabs(outU[(30 * w + 12) * ch] - sharp[(30 * w + 12) * ch]) >= 0.05f) return false;
+        if (std::fabs(outU[(30 * w + 70) * ch] - 0.5f) >= 0.03f) return false;
+    }
+    // Halo control keeps coarse defocused bump out.
+    {
+        const size_t w = 192, h = 144, ch = 3;
+        const auto a = checkerBuf(w, h, 6, ch);
+        auto b = blurBuf5(w, h, ch, a, 64);
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < w; ++x) {
+                const float dx = float(x) - 96.0f, dy = float(y) - 72.0f;
+                const float bump = 0.35f * std::exp(-(dx * dx + dy * dy) / (2.0f * 20.0f * 20.0f));
+                for (size_t c = 0; c < ch; ++c) b[(y * w + x) * ch + c] = (std::min)(b[(y * w + x) * ch + c] + bump, 1.0f);
+            }
+        }
+        const std::vector<float> ones(w * h, 1.0f);
+        const auto la = lumaOfBuf(w, h, ch, a), lb = lumaOfBuf(w, h, ch, b);
+        StackFusion pOff; pOff.halo = 0.0f; pOff.guide = 2; pOff.levels = 5;
+        StackFusion pOn;  pOn.halo = 2.0f;  pOn.guide = 2;  pOn.levels = 5;
+        const float off = rmsVec(fuseStack(w, h, ch, {a.data(), b.data()}, {la, lb}, {ones, ones}, pOff), a);
+        const float on  = rmsVec(fuseStack(w, h, ch, {a.data(), b.data()}, {la, lb}, {ones, ones}, pOn), a);
+        if (!(off > 0.05f && on < 0.15f * off)) return false;
+    }
+    // Residual rule: 1-level stack takes checker over flat, averages ties.
+    {
+        const size_t w = 40, h = 40, ch = 3;
+        const auto a = checkerBuf(w, h, 2, ch);
+        const std::vector<float> b(w * h * ch, 0.5f), ones(w * h, 1.0f);
+        StackFusion one; one.levels = 1; one.halo = 0.0f;
+        const auto out = fuseStack(w, h, ch, {b.data(), a.data()}, {lumaOfBuf(w, h, ch, b), lumaOfBuf(w, h, ch, a)}, {ones, ones}, one);
+        if (rmsVec(out, a) >= 1e-6f) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/dff.rs ring_difference & depth_from_focus_finds_the_sharp_layer)
+bool testDffFocusMeasureAndDepthMap() {
+    const size_t fmW = 32, fmH = 32;
+    const std::vector<float> flat(fmW * fmH, 0.4f);
+    for (float v : focusMeasure(flat.data(), fmW, fmH, 1, 3)) if (std::fabs(v) >= 1e-6f) return false;
+    std::vector<float> ck(fmW * fmH);
+    for (size_t i = 0; i < fmW * fmH; ++i) ck[i] = (((i % fmW) / 2 + (i / fmW) / 2) % 2 == 0) ? 0.2f : 0.8f;
+    float peakFm = 0.0f;
+    for (float v : focusMeasure(ck.data(), fmW, fmH, 1, 3)) peakFm = (std::max)(peakFm, v);
+    if (peakFm <= 0.1f) return false;
+
+    const size_t w = 96, h = 48;
+    auto tex = [](size_t x, size_t y) { return ((x / 2 + y / 2) % 2 == 0) ? 0.2f : 0.8f; };
+    std::vector<std::vector<float>> layers(3, std::vector<float>(w * h, 0.5f));
+    std::vector<float> guide(w * h);
+    for (size_t y = 0; y < h; ++y) {
+        for (size_t x = 0; x < w; ++x) {
+            const float tv = tex(x, y);
+            guide[y * w + x] = tv;
+            layers[x / 32][y * w + x] = tv;
+        }
+    }
+    const std::vector<const float*> refs = {layers[0].data(), layers[1].data(), layers[2].data()};
+    const auto dm = depthFromFocus(refs, guide.data(), w, h, DepthParams{});
+    if (dm.w != w || dm.h != h || dm.depth.size() != w * h) return false;
+    const std::pair<size_t, float> checks[3] = {{8, 0.0f}, {48, 1.0f}, {88, 2.0f}};
+    for (const auto& [x, want] : checks) {
+        if (std::fabs(dm.depth[24 * w + x] - want) >= 0.35f) return false;
+        if (dm.conf[24 * w + x] <= 0.3f) return false;
+    }
+    // Degenerate inputs.
+    const auto empty = depthFromFocus({}, guide.data(), w, h, DepthParams{});
+    for (float v : empty.depth) if (v != 0.0f) return false;
+    const auto one = depthFromFocus({layers[0].data()}, guide.data(), w, h, DepthParams{});
+    for (float v : one.depth) if (v != 0.0f) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/align_cmds/tests.rs auto_blend_panorama_* & budget)
+bool testAutoBlendPanoramaMasksExposureAndOffCanvas() {
+    // Budget formula check.
+    if (blendBytesPerPixel(2, 4, false) != 88) return false;
+    if (blendBytesPerPixel(2, 4, true) != 88 + 80) return false;
+    if (!(36000000ULL * blendBytesPerPixel(2, 4, false) <= MAX_BLEND_BYTES)) return false;
+    if (!(36000000ULL * blendBytesPerPixel(2, 4, true) > MAX_BLEND_BYTES)) return false;
+    if (blendBytesPerPixel((std::numeric_limits<uint64_t>::max)(), 4, true) != (std::numeric_limits<uint64_t>::max)()) return false;
+
+    // Panorama masks and seamless layer.
+    {
+        Doc d = newDoc(200, 60, false);
+        Layer l = emptyLayer(d, "left");
+        fillLayerRect(l, 0, 0, 130, 60, to8(0.2f), to8(0.3f), to8(0.8f), 255);
+        d.layers.push_back(std::move(l));
+        const int left = int(d.layers.size()) - 1;
+        Layer r = emptyLayer(d, "right");
+        fillLayerRect(r, 70, 0, 200, 60, to8(0.9f), to8(0.6f), to8(0.2f), 255);
+        d.layers.push_back(std::move(r));
+        const int right = int(d.layers.size()) - 1;
+        AutoBlendOpts opts;
+        opts.method = AutoBlendMethod::Panorama;
+        AutoBlendResult res;
+        std::string err;
+        if (!autoBlendLayers(d, {left, right}, opts, res, err)) return false;
+        if (maskValueAtDoc(d.layers[left], 10, 30) != 255 || maskValueAtDoc(d.layers[right], 10, 30) != 0) return false;
+        if (maskValueAtDoc(d.layers[left], 190, 30) != 0 || maskValueAtDoc(d.layers[right], 190, 30) != 255) return false;
+        if (res.blendedLayer < 0) return false;
+        const uint8_t* px = d.layers[res.blendedLayer].img.at(5, 30);
+        if (std::fabs(px[2] / 255.0f - 0.8f) >= 0.02f) return false;
+    }
+
+    // Turns Background into normal Layer 0 to take a mask (#5745).
+    {
+        Doc d = newDoc(200, 60, true);
+        Layer r = emptyLayer(d, "right");
+        fillLayerRect(r, 70, 0, 200, 60, to8(0.9f), to8(0.6f), to8(0.2f), 255);
+        d.layers.push_back(std::move(r));
+        AutoBlendResult res;
+        std::string err;
+        if (!autoBlendLayers(d, {0, 1}, AutoBlendOpts{}, res, err)) return false;
+        if (d.layers[0].name == "Background" || !d.layers[0].hasMask) return false;
+    }
+
+    // Seamless Tones evens out a 10% exposure step.
+    {
+        Doc d = newDoc(200, 60, false);
+        Layer l = emptyLayer(d, "left");
+        fillLayerRect(l, 0, 0, 130, 60, to8(0.2f), to8(0.4f), to8(0.5f), 255);
+        d.layers.push_back(std::move(l));
+        const int li = int(d.layers.size()) - 1;
+        Layer r = emptyLayer(d, "right");
+        fillLayerRect(r, 70, 0, 200, 60, to8(0.22f), to8(0.44f), to8(0.55f), 255);
+        d.layers.push_back(std::move(r));
+        const int ri = int(d.layers.size()) - 1;
+        AutoBlendResult res;
+        std::string err;
+        if (!autoBlendLayers(d, {li, ri}, AutoBlendOpts{}, res, err)) return false;
+        const float ba = d.layers[res.blendedLayer].img.at(10, 30)[2] / 255.0f;
+        const float bb = d.layers[res.blendedLayer].img.at(190, 30)[2] / 255.0f;
+        if (std::fabs(ba - bb) >= 0.018f) return false;
+    }
+
+    // Off-canvas layer is masked and blended past the canvas (#5745).
+    {
+        Doc d = newDoc(200, 60, false);
+        Layer l = emptyLayer(d, "left");
+        fillLayerRect(l, 0, 0, 150, 60, to8(0.2f), to8(0.4f), to8(0.5f), 255);
+        d.layers.push_back(std::move(l));
+        const int li = int(d.layers.size()) - 1;
+        Layer r;
+        r.name = "right"; r.x = 120; r.y = 0; r.img = Image(200, 60);
+        fillLayerRect(r, 120, 0, 320, 60, to8(0.2f), to8(0.4f), to8(0.5f), 255);
+        d.layers.push_back(std::move(r));
+        const int ri = int(d.layers.size()) - 1;
+        AutoBlendResult res;
+        std::string err;
+        if (!autoBlendLayers(d, {li, ri}, AutoBlendOpts{}, res, err)) return false;
+        if (maskValueAtDoc(d.layers[li], 10, 30) != 255 || maskValueAtDoc(d.layers[ri], 300, 30) != 255) return false;
+        const Layer& bl = d.layers[res.blendedLayer];
+        if (bl.x + bl.img.w < 310 || bl.img.at(300 - bl.x, 30 - bl.y)[3] != 255) return false;
+    }
+
+    // Content-Aware Fill Transparent Areas fills corner holes.
+    {
+        Doc d = newDoc(80, 60, false);
+        Layer l = emptyLayer(d, "left");
+        fillLayerRect(l, 0, 0, 50, 50, 60, 120, 180, 255);
+        d.layers.push_back(std::move(l));
+        const int li = int(d.layers.size()) - 1;
+        Layer r = emptyLayer(d, "right");
+        fillLayerRect(r, 30, 10, 80, 60, 60, 120, 180, 255);
+        d.layers.push_back(std::move(r));
+        const int ri = int(d.layers.size()) - 1;
+        AutoBlendOpts opts;
+        opts.method = AutoBlendMethod::Panorama;
+        opts.contentAwareFill = true;
+        AutoBlendResult res;
+        std::string err;
+        if (!autoBlendLayers(d, {li, ri}, opts, res, err)) return false;
+        if (res.fillLayer < 0) return false;
+        const Layer& fl = d.layers[res.fillLayer];
+        // Transparent corner (5, 55) is now opaque and close to the blue fill color.
+        const uint8_t* p = fl.img.at(5 - fl.x, 55 - fl.y);
+        if (p[3] != 255 || std::abs(int(p[2]) - 180) > 40) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/align_cmds/tests.rs auto_blend_stack_without_seamless,
+// auto_blend_stack_fuses_the_sharp_halves & auto_blend_stack_depth_map)
+bool testAutoBlendStackFusionAndDepthMap() {
+    // Stack without seamless: detailed checker wins over flat gray.
+    {
+        Doc d = newDoc(64, 64, false);
+        Layer sharp = emptyLayer(d, "sharp");
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const uint8_t v = ((x / 2 + y / 2) % 2 == 0) ? to8(0.1f) : to8(0.9f);
+                uint8_t* p = sharp.img.at(x, y);
+                p[0] = v; p[1] = v; p[2] = v; p[3] = 255;
+            }
+        }
+        d.layers.push_back(std::move(sharp));
+        const int a = int(d.layers.size()) - 1;
+        Layer flat = emptyLayer(d, "flat");
+        fillLayerRect(flat, 0, 0, 64, 64, 128, 128, 128, 255);
+        d.layers.push_back(std::move(flat));
+        const int fl = int(d.layers.size()) - 1;
+        AutoBlendOpts opts;
+        opts.method = AutoBlendMethod::Stack;
+        opts.seamlessTones = false;
+        AutoBlendResult res;
+        std::string err;
+        if (!autoBlendLayers(d, {a, fl}, opts, res, err)) return false;
+        if (res.blendedLayer != -1) return false;
+        for (int x = 0; x < 64; ++x) if (maskValueAtDoc(d.layers[a], x, 32) <= 128) return false;
+        if (maskValueAtDoc(d.layers[fl], 10, 10) != 0) return false;
+    }
+
+    // Stack fuses sharp halves with haloControl 0 and 2, rejects out-of-range haloControl.
+    {
+        auto ck = [](int x, int y) { return ((x / 3 + y / 3) % 2 == 0) ? 0.2f : 0.8f; };
+        Doc base = newDoc(96, 64, false);
+        for (bool sharpLeft : {true, false}) {
+            Layer l = emptyLayer(base, sharpLeft ? "left" : "right");
+            for (int y = 0; y < 64; ++y) {
+                for (int x = 0; x < 96; ++x) {
+                    const uint8_t v = to8(((x < 48) == sharpLeft) ? ck(x, y) : 0.5f);
+                    uint8_t* p = l.img.at(x, y);
+                    p[0] = v; p[1] = v; p[2] = v; p[3] = 255;
+                }
+            }
+            base.layers.push_back(std::move(l));
+        }
+        const std::vector<int> ids = {1, 2};
+        for (float halo : {0.0f, 2.0f}) {
+            Doc d = base;
+            AutoBlendOpts opts;
+            opts.method = AutoBlendMethod::Stack;
+            opts.seamlessTones = true;
+            opts.haloControl = halo;
+            AutoBlendResult res;
+            std::string err;
+            if (!autoBlendLayers(d, ids, opts, res, err)) return false;
+            if (res.blendedLayer < 0) return false;
+            const Layer& bl = d.layers[res.blendedLayer];
+            const std::pair<int, int> pts[4] = {{10, 20}, {20, 40}, {76, 20}, {85, 40}};
+            for (const auto& [x, y] : pts) {
+                const uint8_t* p = bl.img.at(x - bl.x, y - bl.y);
+                if (std::fabs(p[0] / 255.0f - ck(x, y)) >= 0.08f || p[3] < 254) return false;
+            }
+            if (maskValueAtDoc(d.layers[1], 10, 20) != 255 || maskValueAtDoc(d.layers[2], 85, 40) != 255) return false;
+        }
+        // Invalid haloControl refused.
+        for (float badHalo : {-1.0f, 9.0f}) {
+            Doc d = base;
+            AutoBlendOpts opts;
+            opts.method = AutoBlendMethod::Stack;
+            opts.haloControl = badHalo;
+            AutoBlendResult res;
+            std::string err;
+            if (autoBlendLayers(d, ids, opts, res, err)) return false;
+        }
+    }
+
+    // Three thirds -> hidden Depth layer black to white; panorama + depthMap refused.
+    {
+        Doc base = newDoc(96, 48, false);
+        for (int k = 0; k < 3; ++k) {
+            Layer l = emptyLayer(base, "L" + std::to_string(k));
+            for (int y = 0; y < 48; ++y) {
+                for (int x = 0; x < 96; ++x) {
+                    float vf = 0.5f;
+                    if (x / 32 == k) vf = ((x / 2 + y / 2) % 2 == 0) ? 0.2f : 0.8f;
+                    const uint8_t v = to8(vf);
+                    uint8_t* p = l.img.at(x, y);
+                    p[0] = v; p[1] = v; p[2] = v; p[3] = 255;
+                }
+            }
+            base.layers.push_back(std::move(l));
+        }
+        const std::vector<int> ids = {1, 2, 3};
+        {
+            Doc d = base;
+            AutoBlendOpts bad; bad.method = AutoBlendMethod::Panorama; bad.depthMap = true;
+            AutoBlendResult res; std::string err;
+            if (autoBlendLayers(d, ids, bad, res, err)) return false;
+        }
+        for (bool seamless : {false, true}) {
+            Doc d = base;
+            AutoBlendOpts opts;
+            opts.method = AutoBlendMethod::Stack;
+            opts.seamlessTones = seamless;
+            opts.depthMap = true;
+            AutoBlendResult res;
+            std::string err;
+            if (!autoBlendLayers(d, ids, opts, res, err)) return false;
+            if (res.depthLayer < 0) return false;
+            const Layer& dl = d.layers[res.depthLayer];
+            if (dl.visible || dl.name.rfind("Depth", 0) != 0) return false;
+            const std::pair<int, float> checks[3] = {{8, 0.0f}, {48, 0.5f}, {88, 1.0f}};
+            for (const auto& [x, want] : checks) {
+                const uint8_t* p = dl.img.at(x - dl.x, 24 - dl.y);
+                if (std::fabs(p[0] / 255.0f - want) >= 0.2f || p[3] != 255) return false;
+            }
+            if (seamless && d.active != res.blendedLayer) return false;
+            if (!seamless && res.blendedLayer != -1) return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int runMergeSelfTests(int& totalOut) {
@@ -844,6 +1404,13 @@ int runMergeSelfTests(int& totalOut) {
         {"Merge Auto-Align moves Background as normal Layer 0 when needed", testAutoAlignMovesBackgroundAsNormalLayer},
         {"Merge Auto-Align warps layer masks preserving reveal/hide outside default", testAutoAlignWarpsLayerMasksKeepingDefault},
         {"Merge Auto-Align smooth bracket intensity registration and unrelated rejection", testAutoAlignDirectIntensityAndRejection},
+        {"Merge panorama photometric gain/vignette recovery and level clamping", testPanoramaPhotometricAndLevelClamp},
+        {"Merge panorama DP seams avoid disagreement, handle contained images and multiband blends smoothly", testPanoramaSeamsAndMultiband},
+        {"Merge pyramid Laplacian round-trip, spline blend, focus-stack and panorama weights", testPyramidRoundTripAndWeights},
+        {"Merge pyramid fuse_stack picks sharp halves, ignores uncovered, halo control and residual rule", testPyramidFuseStackAndHaloControl},
+        {"Merge dff Ring Difference Filter and Depth from Focus map recovery", testDffFocusMeasureAndDepthMap},
+        {"Merge Auto-Blend Panorama masks, Background conversion, exposure match, off-canvas and CAF", testAutoBlendPanoramaMasksExposureAndOffCanvas},
+        {"Merge Auto-Blend Stack Images fusion, haloControl validation and hidden Depth layer", testAutoBlendStackFusionAndDepthMap},
     };
     int failed = 0;
     for (const auto& t : tests) {
