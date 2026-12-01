@@ -21,6 +21,7 @@
 #include "inpaint.h"
 #include "crop.h"
 #include "lutfile.h"
+#include "vector_trace.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -246,6 +247,7 @@ static float pupilSize = 50, redDarken = 50;
 static int selMode = SEL_NEW; static float selFeather = 0;
 static std::string selectedPath = "work";
 static float pathPanelStrokeWidth = 4.0f;
+static float pathTraceTolerance = 2.0f;
 static bool selectPathsPanel = false;
 static std::string pathDialogName = "work";
 static int tolerance = 32; static bool contiguous = true, sampleAll = false; static float bucketOpacity = 1.0f;
@@ -8818,12 +8820,30 @@ static void pathsPanel(float height) {
     if (ImGui::Button("Fill path", ImVec2(-1, 0)) && hasPath) action = "fill";
     if (ImGui::Button("Stroke path", ImVec2(-1, 0)) && hasPath) action = "stroke";
     if (ImGui::Button("Load path as a selection", ImVec2(-1, 0)) && hasPath) action = "selection";
+    sliderF("Tolerance", &pathTraceTolerance, 0.1f, 100.0f, "%.1f px");
+    ImGui::BeginDisabled(!doc.hasSel());
+    if (ImGui::Button("Make Work Path from Selection", ImVec2(-1, 0))) action = "trace";
+    ImGui::EndDisabled();
     const float actionWidth = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
     if (ImGui::Button("New path", ImVec2(actionWidth, 0))) { action = "new"; }
     ImGui::SameLine();
     if (ImGui::Button("Delete", ImVec2(-1, 0)) && hasPath) { action = "delete"; actionName = selectedPath; }
 
-    if (action == "fill" || action == "stroke" || action == "selection") {
+    if (action == "trace") {
+        if (!doc.hasSel()) say("Select an area before making a Work Path");
+        else {
+            std::vector<float> coverage(doc.sel.size());
+            for (size_t i = 0; i < doc.sel.size(); ++i) coverage[i] = doc.sel[i] / 255.0f;
+            BezierPath traced = VectorTrace::traceMask(coverage, doc.w, doc.h, 0, pathTraceTolerance);
+            if (traced.empty()) say("The selection did not produce a path");
+            else {
+                remember("Make Work Path");
+                doc.workPath = std::move(traced);
+                penSub = -1; selectedPath = "work";
+                changed();
+            }
+        }
+    } else if (action == "fill" || action == "stroke" || action == "selection") {
         const BezierPath* selected = pathFor(selectedPath);
         if (selected) {
             const BezierPath target = *selected;
@@ -9632,6 +9652,10 @@ void script(const std::string& what) {
         fg[0] = 0; fg[1] = 123; fg[2] = 183; fg[3] = 255;
         combineSel(doc, pathSelection(BezierPath{sp}), SEL_NEW);
         featherSel(doc, 2);
+        std::vector<float> tracedCoverage(doc.sel.size());
+        for (size_t i = 0; i < doc.sel.size(); ++i) tracedCoverage[i] = doc.sel[i] / 255.0f;
+        const BezierPath traced = VectorTrace::traceMask(tracedCoverage, doc.w, doc.h, 0, 2);
+        if (!traced.empty()) doc.workPath = traced;
         std::vector<bool> closed = {sp.closed};
         std::vector<float> coverage;
         polylinesStroke(flattenPath(BezierPath{sp}), closed, 5, doc.w, doc.h, coverage);
@@ -9643,8 +9667,8 @@ void script(const std::string& what) {
         fillSelection(doc, fg, 1, BM_Normal);
         doc.sel = savedSelection;
         selChanged(); changed(); fitNext = true;
-        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; fill and stroke rendered\n",
-                saved ? "saved" : err.c_str(), doc.paths.size());
+        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; fill and stroke rendered\n",
+                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size());
         return;
     }
     if (what == "area") {

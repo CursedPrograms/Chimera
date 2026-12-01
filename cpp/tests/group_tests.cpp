@@ -4,6 +4,7 @@
 #include "text.h"
 #include "stylewarp.h"
 #include "lutfile.h"
+#include "vector_trace.h"
 #include <cmath>
 #include "imgui_internal.h"
 
@@ -230,6 +231,141 @@ static bool pathSelectionDialogRenderingAndOperations() {
     if (!App::pathSelectionCombine(d, path, 2, true, 0) ||
         std::none_of(d.sel.begin(), d.sel.end(), [](uint8_t v) { return v > 0 && v < 255; })) return false;
     return !App::pathSelectionCombine(d, path, -1, true, 0);
+}
+
+static double traceMaxDeviation(const Subpath& path, const std::vector<VectorTrace::Point>& samples) {
+    const size_t count = path.closed ? path.knots.size() : path.knots.size() - 1;
+    std::vector<VectorTrace::Point> curve;
+    for (size_t i = 0; i < count; ++i) {
+        const Knot& a = path.knots[i]; const Knot& b = path.knots[(i + 1) % path.knots.size()];
+        const std::array<VectorTrace::Point, 4> segment = {{{a.ax,a.ay}, {a.ox,a.oy}, {b.ix,b.iy}, {b.ax,b.ay}}};
+        for (int k = 0; k <= 400; ++k) {
+            const double t = k / 400.0, mt = 1 - t;
+            const double weights[] = {mt * mt * mt, 3 * mt * mt * t, 3 * mt * t * t, t * t * t};
+            VectorTrace::Point point{0, 0};
+            for (int j = 0; j < 4; ++j) { point[0] += segment[j][0] * weights[j]; point[1] += segment[j][1] * weights[j]; }
+            curve.push_back(point);
+        }
+    }
+    double maximum = 0;
+    for (const auto& sample : samples) {
+        double nearest = std::numeric_limits<double>::max();
+        for (const auto& point : curve) nearest = std::min(nearest, std::hypot(point[0] - sample[0], point[1] - sample[1]));
+        maximum = std::max(maximum, nearest);
+    }
+    return maximum;
+}
+
+// after PhotoCraft (crates/vector/src/trace.rs square_contour_orientation_and_count)
+static bool traceContourOrientationAndCount() {
+    const int width = 6, height = 5;
+    std::vector<float> values(width * height, 0);
+    for (int y = 1; y < 4; ++y) for (int x = 1; x < 5; ++x) values[(size_t)y * width + x] = 1;
+    const auto contours = VectorTrace::contours(values, width, height, 0);
+    if (contours.size() != 1) return false;
+    double area = 0;
+    for (size_t i = 0; i < contours[0].size(); ++i) {
+        const auto& a = contours[0][i]; const auto& b = contours[0][(i + 1) % contours[0].size()];
+        area += a[0] * b[1] - b[0] * a[1];
+    }
+    area *= 0.5;
+    return area < 0 && std::fabs(-area - 11.5) < 1e-9;
+}
+
+// after PhotoCraft (crates/vector/src/trace.rs traced_rect_has_corners)
+static bool tracedRectangleHasCorners() {
+    const int width = 40, height = 30;
+    std::vector<float> values(width * height, 0);
+    for (int y = 5; y < 25; ++y) for (int x = 5; x < 35; ++x) values[(size_t)y * width + x] = 1;
+    const BezierPath path = VectorTrace::traceMask(values, width, height, 0, 1);
+    if (path.size() != 1) return false;
+    const auto& knots = path[0].knots;
+    return knots.size() >= 4 && knots.size() <= 12 &&
+           std::count_if(knots.begin(), knots.end(), [](const Knot& knot) { return !knot.smooth; }) >= 4;
+}
+
+// after PhotoCraft (crates/vector/src/trace.rs fit_trace_follows_fixtures_with_few_anchors)
+static bool freehandTraceFitsFixtures() {
+    const double tolerance = 2;
+    std::vector<VectorTrace::Point> line;
+    for (int i = 0; i <= 100; ++i) line.push_back({10.0 + 3 * i, 50.0 + (i % 2 == 0 ? 0.5 : -0.5)});
+    Subpath path;
+    if (!VectorTrace::fitTrace(line, tolerance, false, path) || path.closed || path.knots.size() != 2 ||
+        traceMaxDeviation(path, line) > tolerance + 0.05) return false;
+
+    const std::array<VectorTrace::Point, 6> turns = {{{0,0}, {60,0}, {60,60}, {120,60}, {120,120}, {180,120}}};
+    std::vector<VectorTrace::Point> zig;
+    for (size_t i = 0; i + 1 < turns.size(); ++i)
+        for (int k = 0; k < 30; ++k) zig.push_back({turns[i][0] + (turns[i + 1][0] - turns[i][0]) * k / 30.0,
+                                                   turns[i][1] + (turns[i + 1][1] - turns[i][1]) * k / 30.0});
+    zig.push_back(turns.back());
+    if (!VectorTrace::fitTrace(zig, tolerance, false, path) || path.knots.size() != turns.size()) return false;
+    for (size_t i = 0; i < turns.size(); ++i)
+        if (std::fabs(path.knots[i].ax - turns[i][0]) > 1e-3f || std::fabs(path.knots[i].ay - turns[i][1]) > 1e-3f) return false;
+    if (std::any_of(path.knots.begin() + 1, path.knots.end() - 1, [](const Knot& knot) { return knot.smooth; }) ||
+        traceMaxDeviation(path, zig) > tolerance + 0.05) return false;
+
+    std::vector<VectorTrace::Point> circle;
+    for (int i = 0; i < 180; ++i) {
+        const double angle = i * 2.0 * 3.14159265358979323846 / 180.0;
+        circle.push_back({100 + 80 * std::cos(angle), 100 + 80 * std::sin(angle)});
+    }
+    if (!VectorTrace::fitTrace(circle, tolerance, true, path) || !path.closed ||
+        path.knots.size() < 2 || path.knots.size() > 8 ||
+        std::any_of(path.knots.begin(), path.knots.end(), [](const Knot& knot) { return !knot.smooth; }) ||
+        traceMaxDeviation(path, circle) > tolerance + 0.05) return false;
+
+    std::vector<VectorTrace::Point> sine;
+    for (int i = 0; i <= 200; ++i) {
+        const double x = i * 2.0;
+        sine.push_back({x, 100 + 40 * std::sin(x / 200 * 6.283185307179586) + 0.5 - (i % 2)});
+    }
+    return VectorTrace::fitTrace(sine, tolerance, false, path) && path.knots.size() >= 3 && path.knots.size() <= 9 &&
+           std::all_of(path.knots.begin() + 1, path.knots.end() - 1, [](const Knot& knot) { return knot.smooth; }) &&
+           traceMaxDeviation(path, sine) <= tolerance + 0.05;
+}
+
+// after PhotoCraft (crates/vector/src/trace.rs fit_trace_survives_hostile_input)
+static bool freehandTraceRejectsHostileInput() {
+    Subpath path;
+    if (VectorTrace::fitTrace({}, 2, false, path) ||
+        VectorTrace::fitTrace(std::vector<VectorTrace::Point>(50, {1, 1}), 2, false, path) ||
+        VectorTrace::fitTrace({{std::numeric_limits<double>::quiet_NaN(), 0}, {INFINITY, 1}, {1e300, 2}},
+                              std::numeric_limits<double>::quiet_NaN(), true, path)) return false;
+    std::vector<VectorTrace::Point> longTrace;
+    longTrace.reserve(200000);
+    for (int i = 0; i < 200000; ++i) longTrace.push_back({i * 0.01, std::sin(i * 0.001) * 40});
+    return VectorTrace::fitTrace(longTrace, -5, false, path) && path.knots.size() >= 2 &&
+           std::all_of(path.knots.begin(), path.knots.end(), [](const Knot& knot) {
+               return std::isfinite(knot.ax) && std::isfinite(knot.oy);
+           });
+}
+
+// after PhotoCraft (crates/vector/src/trace.rs corners_have_bounded_work_for_many_tiny_segments)
+static bool pathCornerDetectionWorkIsBounded() {
+    std::vector<VectorTrace::Point> points;
+    points.reserve(20000);
+    for (int i = 0; i < 20000; ++i) points.push_back({i * 0.01, i % 2 == 0 ? 0.0 : 1e-5});
+    return VectorTrace::cornerIndices(points, 100, false).size() <= points.size();
+}
+
+// after PhotoCraft (crates/vector/src/trace.rs contours_reject_empty_rect_and_clean_non_finite_values)
+static bool pathContoursRejectInvalidMasks() {
+    if (!VectorTrace::contours({}, 0, 1000000000, 0).empty() ||
+        !VectorTrace::contours({}, 1000000000, 0, 0).empty() ||
+        !VectorTrace::contours({1}, 10, 10, 0).empty()) return false;
+    const int width = 6, height = 6;
+    std::vector<float> values(width * height, 0);
+    for (int y = 1; y < 5; ++y) for (int x = 1; x < 5; ++x) values[(size_t)y * width + x] = INFINITY;
+    values[2 * width + 2] = std::numeric_limits<float>::quiet_NaN();
+    values[width + 1] = values[width + 2] = values[2 * width + 1] = 1;
+    const BezierPath path = VectorTrace::traceMask(values, width, height, std::numeric_limits<float>::quiet_NaN(), 1);
+    return !path.empty() && std::all_of(path.begin(), path.end(), [](const Subpath& subpath) {
+        return std::all_of(subpath.knots.begin(), subpath.knots.end(), [](const Knot& knot) {
+            return std::isfinite(knot.ax) && std::isfinite(knot.ay) && std::isfinite(knot.ix) &&
+                   std::isfinite(knot.iy) && std::isfinite(knot.ox) && std::isfinite(knot.oy);
+        });
+    });
 }
 
 // A deep knockout replaces the previous stack composite with the Background before drawing its pixels.
@@ -2692,6 +2828,12 @@ int runSelfTests() {
         {"named paths and work path project round trip", namedPathsAndWorkPathSurviveProjectRoundTrip},
         {"named path save, duplicate, rename, delete and clipping", namedPathCommandsFollowPhotoshopRules},
         {"Make Selection dialog rendering and operations", pathSelectionDialogRenderingAndOperations},
+        {"vector trace contour orientation and bounds", traceContourOrientationAndCount},
+        {"selection tracing preserves rectangle corners", tracedRectangleHasCorners},
+        {"freehand path fitting follows curve fixtures", freehandTraceFitsFixtures},
+        {"freehand path fitting rejects hostile input", freehandTraceRejectsHostileInput},
+        {"path corner detection has bounded work", pathCornerDetectionWorkIsBounded},
+        {"path tracing rejects invalid masks", pathContoursRejectInvalidMasks},
         {"deep knockout uses the Background floor", deepKnockoutUsesBackgroundFloor},
         {"partial pass-through group isolates adjustments", partialPassThroughGroupIsIsolated},
         {"group knockout uses composite shape", groupKnockoutUsesItsCompositeShape},
