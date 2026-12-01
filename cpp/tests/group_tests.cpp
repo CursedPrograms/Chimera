@@ -263,6 +263,29 @@ static bool pathComponentsRespectBooleanOperations() {
     return coverage[5 * 32 + 5] > 0.99f && coverage[10 * 32 + 10] < 0.01f;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/path_components.rs component_at and move_selected)
+static bool pathComponentsCanBePickedAndMoved() {
+    BezierPath path = rectangularPath(2, 2, 20, 20);
+    BezierPath front = rectangularPath(10, 10, 28, 28);
+    front[0].op = PATH_SUBTRACT;
+    path.push_back(front[0]);
+    if (App::pathComponentAt(path, 5, 5, 1, 0) != 0 ||
+        App::pathComponentAt(path, 15, 15, 1, 0) != 1 ||
+        App::pathComponentAt(path, 31, 31, 1, 0) != -1) return false;
+    const BezierPath before = path;
+    if (!App::movePathComponents(path, {1}, 3, -4) ||
+        path[0].knots[0].ax != before[0].knots[0].ax ||
+        path[1].knots[0].ax != before[1].knots[0].ax + 3 ||
+        path[1].knots[0].ay != before[1].knots[0].ay - 4 ||
+        path[1].op != PATH_SUBTRACT) return false;
+    BezierPath joined = {before[0], rectangularPath(6, 6, 16, 16)[0]};
+    joined[1].op = PATH_JOIN;
+    return App::movePathComponents(joined, {0}, 2, 5) &&
+           joined[0].knots[0].ax == before[0].knots[0].ax + 2 &&
+           joined[1].knots[0].ay == 11 &&
+           !App::movePathComponents(path, {0, 99}, 1, 1);
+}
+
 static bool customShapePresetLibraryPersistsNamedPaths() {
     const std::filesystem::path file = std::filesystem::temp_directory_path() / "chimera-custom-shapes-selftest.chimera";
     const std::vector<App::CustomShapePreset> source = {
@@ -2943,6 +2966,7 @@ int runSelfTests() {
         {"Custom shape presets fit and preserve Bezier geometry", customShapePresetsFitAndPreserveBezierGeometry},
         {"Canvas path context hit follows outline and zoom", canvasPathContextHitUsesOutlineAndScreenTolerance},
         {"Path components respect boolean operations", pathComponentsRespectBooleanOperations},
+        {"Path components can be picked and moved", pathComponentsCanBePickedAndMoved},
         {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},
         {"Stroke Path pressure tapers both ends", pathStrokeDialogPressureTapersBothEnds},

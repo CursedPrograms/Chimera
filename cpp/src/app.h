@@ -24,6 +24,8 @@ bool customShapeFitPath(const BezierPath& source, float x0, float y0, float x1, 
 bool saveCustomShapeLibrary(const std::filesystem::path& file, const std::vector<CustomShapePreset>& presets, std::string& error);
 bool loadCustomShapeLibrary(const std::filesystem::path& file, std::vector<CustomShapePreset>& presets, std::string& error);
 bool pathContextHit(const BezierPath& path, float x, float y, float zoom, float tolerancePixels);
+int pathComponentAt(const BezierPath& path, float x, float y, float zoom, float tolerancePixels);
+bool movePathComponents(BezierPath& path, const std::vector<int>& componentHeads, float dx, float dy);
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs): SDL2 IME composition events.
 bool imeActive();
 bool imeComposing();
