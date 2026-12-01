@@ -193,8 +193,12 @@ static int sliceActive = -1;
 static int artboardActive = -1, artboardWidth = 750, artboardHeight = 1334, artboardBackground = 0;
 static std::vector<int> layerSelection;
 static int layerRangeAnchor = -1, activeGroupId = 0;
-static bool artboardMoving = false;
-static int artboardMoveDX = 0, artboardMoveDY = 0;
+// the Artboard tool's gesture (after PhotoCraft artboard_tool.rs ArtboardDrag): 0 none, 1 drawing a new board, 2 moving
+// the board artboardActive, 3 dragging its handle (artboardHX, artboardHY), 4 a "+" button took the press
+enum { AB_NONE, AB_NEW, AB_MOVE, AB_RESIZE, AB_DONE };
+static int artboardDrag = AB_NONE, artboardHX = 0, artboardHY = 0, artboardPreset = 0;   // preset -1: Custom
+static Rect artboardDragRect;
+static bool artboardAdding = false;   // Add New Artboard's placing mode: a click on empty canvas puts a board there
 // Keep multi-selection contiguous when Shift-clicking because groups own a range in the flat stack.
 static void selectLayer(int index) {
     layerSelection.erase(std::remove_if(layerSelection.begin(), layerSelection.end(), [](int i) { return i < 0 || i >= (int)doc.layers.size(); }), layerSelection.end());
@@ -2604,34 +2608,92 @@ static bool createFrame(Rect rect) {
     changed();
     return true;
 }
-// Create an artboard as a regular group with a rectangle fill at its base.
+// an edit that was refused after remember(): put the document back and drop the step (no redo entry)
+static void forgetLastStep() {
+    if (!hist.canUndo()) return;
+    doc = std::move(hist.undo.back()); hist.undo.pop_back(); hist.undoNames.pop_back();
+}
+// Create an artboard: a group masked to the board with a "Background" rectangle at its base (doc.cpp newArtboard).
 static bool createArtboard(Rect rect) {
-    rect = rect.clip(doc.w, doc.h);
     if (rect.empty()) return false;
-    int number = 1;
-    for (const Artboard& a : doc.artboards) if (a.name.rfind("Artboard ", 0) == 0) ++number;
     remember("New Artboard");
-    int id = 1; for (const LayerGroup& g : doc.groups) id = std::max(id, g.id + 1);
-    LayerGroup group; group.id = id; group.name = "Artboard " + std::to_string(number); group.expanded = true; group.hasMask = true;
-    group.mask.assign((size_t)doc.w * doc.h, 0);
-    for (int y = std::max(0, rect.y0); y < std::min(doc.h, rect.y1); ++y)
-        std::fill(group.mask.begin() + (size_t)y * doc.w + std::max(0, rect.x0), group.mask.begin() + (size_t)y * doc.w + std::min(doc.w, rect.x1), (uint8_t)255);
-    doc.groups.push_back(group);
-    Artboard board; board.rect = rect; board.name = group.name; board.background = artboardBackground; board.groupId = id;
-    doc.artboards.push_back(board);
-    Layer bg = emptyLayer(doc, "Background"); bg.groupId = id;
-    bg.fill.kind = FILL_SOLID;
-    if (artboardBackground == 0) bg.fill.colour[0] = bg.fill.colour[1] = bg.fill.colour[2] = 1;
-    else if (artboardBackground == 1) bg.fill.colour[0] = bg.fill.colour[1] = bg.fill.colour[2] = 0;
-    else if (artboardBackground == 2) { bg.fill.colour[0] = 0; bg.fill.colour[1] = 123.0f / 255.0f; bg.fill.colour[2] = 183.0f / 255.0f; }
-    bg.shape.kind = SHAPE_RECT; bg.shape.x0 = (float)rect.x0; bg.shape.y0 = (float)rect.y0; bg.shape.x1 = (float)rect.x1; bg.shape.y1 = (float)rect.y1;
-    if (!doc.layers.empty() && doc.cur().groupId) bg.groupId = doc.cur().groupId;
-    renderFill(doc, bg);
-    doc.layers.push_back(std::move(bg)); doc.active = (int)doc.layers.size() - 1;
-    doc.layers.back().groupId = id;
-    artboardActive = (int)doc.artboards.size() - 1;
+    const int board = newArtboard(doc, rect, artboardBackground);
+    if (board < 0) { forgetLastStep(); say("The canvas can't grow that far"); return false; }
+    artboardActive = board;
     changed();
     return true;
+}
+// ---- the Artboard tool's gestures, after PhotoCraft (crates/ui-egui/src/tools/artboard_tool.rs)
+static constexpr float ARTBOARD_HANDLE_PX = 6, ARTBOARD_CLICK_PX = 3, ARTBOARD_PLUS_OFFSET_PX = 18, ARTBOARD_PLUS_RADIUS_PX = 8;
+// the selected board: artboardActive, else the board the active layer sits in
+static int selectedArtboard() {
+    if (artboardActive >= 0 && artboardActive < (int)doc.artboards.size()) return artboardActive;
+    return noDoc ? -1 : artboardOfLayer(doc, doc.active);
+}
+// the selected board's handle under a document point: hx, hy -1 left/top, 1 right/bottom, 0 neither
+static bool artboardHandleAt(float x, float y, int& hx, int& hy) {
+    const int b = selectedArtboard();
+    if (b < 0) return false;
+    const Rect r = doc.artboards[b].rect;
+    const float t = ARTBOARD_HANDLE_PX / std::max(zoom, 0.01f);
+    if (x < r.x0 - t || x > r.x1 + t || y < r.y0 - t || y > r.y1 + t) return false;
+    hx = std::fabs(x - r.x0) <= t ? -1 : std::fabs(x - r.x1) <= t ? 1 : 0;
+    hy = std::fabs(y - r.y0) <= t ? -1 : std::fabs(y - r.y1) <= t ? 1 : 0;
+    return hx || hy;
+}
+// the "+" buttons' centres, top, right, bottom, left (document pixels)
+static bool artboardPlusButtons(ImVec2 out[4]) {
+    const int b = selectedArtboard();
+    if (b < 0) return false;
+    const Rect r = doc.artboards[b].rect;
+    const float off = ARTBOARD_PLUS_OFFSET_PX / std::max(zoom, 0.01f);
+    const float cx = (r.x0 + r.x1) * 0.5f, cy = (r.y0 + r.y1) * 0.5f, hw = (r.x1 - r.x0) * 0.5f + off, hh = (r.y1 - r.y0) * 0.5f + off;
+    out[ARTBOARD_TOP] = {cx, cy - hh}; out[ARTBOARD_RIGHT] = {cx + hw, cy}; out[ARTBOARD_BOTTOM] = {cx, cy + hh}; out[ARTBOARD_LEFT] = {cx - hw, cy};
+    return true;
+}
+static int artboardPlusAt(float x, float y) {
+    ImVec2 c[4];
+    if (!artboardPlusButtons(c)) return -1;
+    const float rad = ARTBOARD_PLUS_RADIUS_PX / std::max(zoom, 0.01f);
+    for (int i = 0; i < 4; ++i) if (std::hypot(x - c[i].x, y - c[i].y) <= rad) return i;
+    return -1;
+}
+// the board the gesture in progress would leave
+static Rect artboardPreview(ImVec2 from, ImVec2 to, bool shift) {
+    const int dx = (int)std::lround(to.x - from.x), dy = (int)std::lround(to.y - from.y);
+    switch (artboardDrag) {
+    case AB_NEW: return {(int)std::lround(std::min(from.x, to.x)), (int)std::lround(std::min(from.y, to.y)), (int)std::lround(std::max(from.x, to.x)), (int)std::lround(std::max(from.y, to.y))};
+    case AB_MOVE: return {artboardDragRect.x0 + dx, artboardDragRect.y0 + dy, artboardDragRect.x1 + dx, artboardDragRect.y1 + dy};
+    case AB_RESIZE:
+        return shift && artboardHX && artboardHY ? artboardResizedKeep(artboardDragRect, artboardHX, artboardHY, dx, dy)
+                                                 : artboardResized(artboardDragRect, artboardHX, artboardHY, dx, dy);
+    default: return artboardDragRect;
+    }
+}
+static bool sameRect(const Rect& a, const Rect& b) { return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1; }
+// one undo step per edit of a board; refused edits (the canvas would grow too far) leave nothing behind
+static bool editArtboardRect(int board, Rect r, bool moveContents) {
+    if (board < 0 || board >= (int)doc.artboards.size() || sameRect(doc.artboards[board].rect, r)) return false;
+    remember("Edit Artboard");
+    if (!setArtboardRect(doc, board, r, moveContents)) { forgetLastStep(); say("The canvas can't grow that far"); return false; }
+    changed();
+    return true;
+}
+static void artboardPlus(int side, bool duplicate) {
+    const int b = selectedArtboard();
+    if (b < 0) return;
+    remember(duplicate ? "Duplicate Artboard" : "New Artboard");
+    const int added = addArtboardBeside(doc, b, side, duplicate);
+    if (added < 0) { forgetLastStep(); say("No room for an artboard there"); return; }
+    artboardActive = added;
+    changed();
+}
+// a resize pointer for handle (hx, hy) as the turned view shows it
+static ImGuiMouseCursor artboardResizeCursor(int hx, int hy) {
+    const float a = std::atan2((float)hy, (float)hx) * 180.0f / 3.14159265f + viewRotation;
+    const int step = (int)std::lround(std::fmod(std::fmod(a, 180.0f) + 180.0f, 180.0f) / 45.0f) % 4;
+    static const ImGuiMouseCursor cursors[4] = {ImGuiMouseCursor_ResizeEW, ImGuiMouseCursor_ResizeNWSE, ImGuiMouseCursor_ResizeNS, ImGuiMouseCursor_ResizeNESW};
+    return cursors[step];
 }
 // Place an image into the active frame without tying later frame edits to image resampling.
 static void addPlacedImage(Image image, const std::string &name) {
@@ -4342,13 +4404,22 @@ static void canvasInput() {
         case T_FRAME:
             break;
         case T_ARTBOARD: {
-            artboardMoving = false;
-            for (int i = (int)doc.artboards.size() - 1; i >= 0; --i) {
-                const Rect r = doc.artboards[i].rect;
-                if (c.x >= r.x0 && c.x < r.x1 && c.y >= r.y0 && c.y < r.y1) {
-                    artboardActive = i; artboardMoving = true; artboardMoveDX = artboardMoveDY = 0; remember("Move Artboard"); break;
-                }
+            // after artboard_tool.rs pointer: a "+" button, the selected board's handle, a board, or empty canvas
+            artboardDrag = AB_NONE;
+            const int side = artboardPlusAt(c.x, c.y);
+            if (side >= 0) { artboardPlus(side, io.KeyAlt); artboardDrag = AB_DONE; break; }
+            int hx = 0, hy = 0;
+            if (artboardHandleAt(c.x, c.y, hx, hy)) {
+                artboardActive = selectedArtboard(); artboardDrag = AB_RESIZE; artboardHX = hx; artboardHY = hy;
+                artboardDragRect = doc.artboards[artboardActive].rect;
+                break;
             }
+            const int board = artboardAt(doc, c.x, c.y);
+            if (board >= 0) {
+                artboardActive = board; artboardDrag = AB_MOVE; artboardDragRect = doc.artboards[board].rect;
+                // the board's top layer becomes the active one, as selecting the board in the Layers panel does
+                for (int i = (int)doc.layers.size() - 1; i >= 0; --i) if (artboardOfLayer(doc, i) == board) { doc.active = i; break; }
+            } else artboardDrag = AB_NEW;
             break;
         }
         case T_GRADIENT: case T_OBJECT: break;   // done when the drag ends
@@ -4573,15 +4644,7 @@ static void canvasInput() {
             }
             else if (typeResizeHandle >= 0) typeResizeByPointer(c, io.KeyAlt);
             break;
-        case T_ARTBOARD:
-            if (artboardMoving && artboardActive >= 0 && artboardActive < (int)doc.artboards.size()) {
-                Artboard& board = doc.artboards[artboardActive];
-                const int x = (int)std::lround(c.x - dragStart.x), y = (int)std::lround(c.y - dragStart.y);
-                moveGroupContents(doc, board.groupId, x - artboardMoveDX, y - artboardMoveDY);
-                artboardMoveDX = x; artboardMoveDY = y;
-                changed();
-            }
-            break;
+        case T_ARTBOARD: break;   // the overlay previews the board; it changes when the drag ends
         case T_LASSO: if (std::hypot(c.x - lasso[lasso.size() - 2], c.y - lasso.back()) * zoom > 2) { lasso.push_back(c.x); lasso.push_back(c.y); } break;
         case T_DROPPER: pickColour(c, io.KeyAlt); break;
         case T_CROP: if(straightenLine)straightenEnd=c;else if(cropMoveImage)cropImageMoveTo(m);else cropDragTo(c, io.KeyShift, io.KeyAlt); break;
@@ -4702,17 +4765,22 @@ static void canvasInput() {
                 createFrame(r);
             }
             break;
-        case T_ARTBOARD:
-            if (artboardMoving) {
-                artboardMoving = false;
-            } else if (std::fabs(c.x - dragStart.x) >= 3 && std::fabs(c.y - dragStart.y) >= 3) {
-                createArtboard({(int)std::floor(std::min(c.x, dragStart.x)), (int)std::floor(std::min(c.y, dragStart.y)),
-                                (int)std::ceil(std::max(c.x, dragStart.x)), (int)std::ceil(std::max(c.y, dragStart.y))});
-            } else {
-                const int x = (int)std::lround(c.x), y = (int)std::lround(c.y);
-                createArtboard({x, y, x + artboardWidth, y + artboardHeight});
-            }
+        case T_ARTBOARD: {
+            const int gesture = artboardDrag;
+            const Rect r = artboardPreview(dragStart, c, io.KeyShift);
+            artboardDrag = AB_NONE;
+            if (gesture == AB_NEW) {
+                if (std::hypot(c.x - dragStart.x, c.y - dragStart.y) * zoom < ARTBOARD_CLICK_PX) {
+                    // a click: with Add New Artboard's mode on it places a board of the bar's size, its corner at the click
+                    if (artboardAdding) {
+                        const int x = (int)std::lround(dragStart.x), y = (int)std::lround(dragStart.y);
+                        createArtboard({x, y, x + artboardWidth, y + artboardHeight});
+                    }
+                } else if (!r.empty()) createArtboard(r);
+            } else if (gesture == AB_MOVE) editArtboardRect(artboardActive, r, true);
+            else if (gesture == AB_RESIZE) editArtboardRect(artboardActive, r, false);   // contents stay, as in Photoshop
             break;
+        }
         case T_QUICK: quickSelectStroke(); break;
         case T_PEN:
             typePathDragPart = -1; typePathDragLayer = -1; typePathDragTab = -1; typePathDragRemembered = false;
@@ -5034,10 +5102,43 @@ static void drawCanvas() {
             dl->AddText(ImVec2(a.x + 5, a.y + 4), C_PINK, board.name.c_str());
         }
     }
-    if (tool == T_ARTBOARD && dragging) {
-        const ImVec2 a = toScreen(std::min(dragStart.x, dragNow.x), std::min(dragStart.y, dragNow.y));
-        const ImVec2 b = toScreen(std::max(dragStart.x, dragNow.x), std::max(dragStart.y, dragNow.y));
-        dl->AddRect(a, b, C_PINK, 0, 0, 2.0f);
+    if (tool == T_ARTBOARD) {
+        // after artboard_tool.rs draw_overlay: the board a gesture would leave, the selected board's "+" buttons and handles
+        const bool live = dragging && artboardDrag >= AB_NEW && artboardDrag <= AB_RESIZE;
+        auto outline = [&](const Rect& r, ImU32 col, float width) {
+            const ImVec2 q[4] = {toScreen((float)r.x0, (float)r.y0), toScreen((float)r.x1, (float)r.y0), toScreen((float)r.x1, (float)r.y1), toScreen((float)r.x0, (float)r.y1)};
+            dl->AddPolyline(q, 4, col, ImDrawFlags_Closed, width);
+        };
+        if (live) outline(artboardPreview(dragStart, dragNow, ImGui::GetIO().KeyShift), C_PINK, 1.5f);
+        const int sel = selectedArtboard();
+        if (sel >= 0 && !(live && artboardDrag == AB_NEW)) {
+            ImVec2 plus[4];
+            if (!live && artboardPlusButtons(plus))
+                for (const ImVec2& p : plus) {
+                    const ImVec2 c = toScreen(p.x, p.y);
+                    const float rad = ARTBOARD_PLUS_RADIUS_PX, arm = rad * 0.5f;
+                    dl->AddCircleFilled(c, rad, IM_COL32(0x2b, 0x2b, 0x2b, 255), 20);
+                    dl->AddCircle(c, rad, C_PINK, 20, 1.0f);
+                    dl->AddLine(ImVec2(c.x - arm, c.y), ImVec2(c.x + arm, c.y), C_PINK, 1.5f);
+                    dl->AddLine(ImVec2(c.x, c.y - arm), ImVec2(c.x, c.y + arm), C_PINK, 1.5f);
+                }
+            const Rect r = live ? artboardPreview(dragStart, dragNow, ImGui::GetIO().KeyShift) : doc.artboards[sel].rect;
+            const int mx = (r.x0 + r.x1) / 2, my = (r.y0 + r.y1) / 2;
+            const int hp[8][2] = {{r.x0, r.y0}, {mx, r.y0}, {r.x1, r.y0}, {r.x1, my}, {r.x1, r.y1}, {mx, r.y1}, {r.x0, r.y1}, {r.x0, my}};
+            for (const auto& h : hp) {
+                const ImVec2 c = toScreen((float)h[0], (float)h[1]);
+                dl->AddRectFilled(ImVec2(c.x - 3.5f, c.y - 3.5f), ImVec2(c.x + 3.5f, c.y + 3.5f), IM_COL32_WHITE);
+                dl->AddRect(ImVec2(c.x - 3.5f, c.y - 3.5f), ImVec2(c.x + 3.5f, c.y + 3.5f), C_PINK);
+            }
+        }
+        // the pointer: a resize arrow on a handle (turned with the view), a hand on a "+" button
+        if (ImGui::IsWindowHovered() || live) {
+            const ImVec2 m = toCanvas(ImGui::GetIO().MousePos);
+            int hx = 0, hy = 0;
+            if (artboardDrag == AB_RESIZE && dragging) ImGui::SetMouseCursor(artboardResizeCursor(artboardHX, artboardHY));
+            else if (!dragging && artboardPlusAt(m.x, m.y) >= 0) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            else if (!dragging && artboardHandleAt(m.x, m.y, hx, hy)) ImGui::SetMouseCursor(artboardResizeCursor(hx, hy));
+        }
     }
     if (tool == T_TYPE && typeLayer >= 0 && typeLayer < (int)doc.layers.size() && doc.layers[typeLayer].isText() && doc.layers[typeLayer].text.pathText) {
         const Text& t = doc.layers[typeLayer].text;
@@ -5315,6 +5416,7 @@ static void syncTool() {
     if (t != tool) {
         if (tool == T_TYPE) typeCommit();
         if (tool == T_MAGNETIC) magneticClear();
+        if (t != T_ARTBOARD) { artboardAdding = false; artboardDrag = AB_NONE; }   // another tool: the placing mode ends
         tool = t; poly.clear();
         // after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs): an undismissed Crop starts with a frame.
         if (tool == T_CROP && !cropFrameDismissed) { cropPending=true; cropR[0]=cropR[1]=0; cropR[2]=(float)doc.w; cropR[3]=(float)doc.h; }
@@ -6155,12 +6257,61 @@ static void optionsBar() {
         ImGui::TextDisabled("Drag a rectangle or ellipse; place an image to clip it inside the frame");
         break;
     case T_ARTBOARD: {
-        sliderI("Width", &artboardWidth, 1, 10000);
-        ImGui::SameLine(0, 10); sliderI("Height", &artboardHeight, 1, 10000);
+        // after PhotoCraft artboard_tool.rs options_bar and bar.rs size_group: with a board selected Size, W and H show
+        // and edit it (one undo step per drag); with none they're the size of the next board
+        const int board = noDoc ? -1 : selectedArtboard();
+        int w = artboardWidth, h = artboardHeight;
+        if (board >= 0) { const Rect r = doc.artboards[board].rect; w = r.x1 - r.x0; h = r.y1 - r.y0; }
+        int preset = -1;
+        for (int i = 0; i < ARTBOARD_PRESET_COUNT; ++i) if (ARTBOARD_PRESETS[i].w == w && ARTBOARD_PRESETS[i].h == h) { preset = i; break; }
+        if (board < 0 && preset < 0) preset = artboardPreset;
+        auto resizeBoard = [&](int nw, int nh, bool step) {
+            if (board < 0) { artboardWidth = nw; artboardHeight = nh; return; }
+            const Rect r = doc.artboards[board].rect;
+            if (step) { editArtboardRect(board, {r.x0, r.y0, r.x0 + nw, r.y0 + nh}, false); return; }
+            if (setArtboardRect(doc, board, {r.x0, r.y0, r.x0 + nw, r.y0 + nh}, false)) changed();
+        };
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Size"); ImGui::SameLine(0, 5);
+        ImGui::SetNextItemWidth(150);
+        if (ImGui::BeginCombo("##artboardPreset", preset >= 0 ? ARTBOARD_PRESETS[preset].name : "Custom")) {
+            for (int i = 0; i < ARTBOARD_PRESET_COUNT; ++i)
+                if (ImGui::Selectable(ARTBOARD_PRESETS[i].name, i == preset)) { artboardPreset = i; resizeBoard(ARTBOARD_PRESETS[i].w, ARTBOARD_PRESETS[i].h, true); }
+            ImGui::EndCombo();
+        }
         ImGui::SameLine(0, 10);
-        const char* backgrounds[] = {"White", "Black", "Atelier Blue"};
-        ImGui::SetNextItemWidth(120); ImGui::Combo("Background", &artboardBackground, backgrounds, IM_ARRAYSIZE(backgrounds));
-        ImGui::SameLine(0, 12); ImGui::TextDisabled("Drag to draw; click to place a board at this size");
+        int nw = w, nh = h;
+        const bool cw = sliderI("W", &nw, 1, ARTBOARD_MAX_SIDE);
+        if (board >= 0 && ImGui::IsItemActivated()) remember("Edit Artboard");
+        ImGui::SameLine(0, 10);
+        const bool ch = sliderI("H", &nh, 1, ARTBOARD_MAX_SIDE);
+        if (board >= 0 && ImGui::IsItemActivated()) remember("Edit Artboard");
+        if (cw || ch) { artboardPreset = -1; resizeBoard(std::max(1, nw), std::max(1, nh), false); }
+        ImGui::SameLine(0, 10);
+        ImGui::BeginDisabled(board < 0);
+        if (ImGui::Button("Make Portrait") && w > h) resizeBoard(h, w, true);
+        ImGui::SameLine(0, 6);
+        if (ImGui::Button("Make Landscape") && h > w) resizeBoard(h, w, true);
+        ImGui::EndDisabled();
+        ImGui::SameLine(0, 10);
+        // the background: the selected board's (a change recolours it in one step), and the next board's
+        const char* backgrounds[] = {"White", "Black", "Atelier Blue", "Transparent"};
+        int background = board >= 0 ? doc.artboards[board].background : artboardBackground;
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Background"); ImGui::SameLine(0, 5);
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::Combo("##artboardBackground", &background, backgrounds, IM_ARRAYSIZE(backgrounds))) {
+            artboardBackground = background;
+            if (board >= 0) { remember("Edit Artboard"); setArtboardBackground(doc, board, background); changed(); }
+        }
+        ImGui::SameLine(0, 12);
+        // Add New Artboard: the placing mode, drawn highlighted while it's on
+        const bool on = artboardAdding;
+        if (on) ImGui::PushStyleColor(ImGuiCol_Button, col4(C_PINK));
+        ImGui::BeginDisabled(noDoc);
+        if (ImGui::Button("Add New Artboard")) artboardAdding = !artboardAdding;
+        ImGui::EndDisabled();
+        if (on) ImGui::PopStyleColor();
+        ImGui::SameLine(0, 12);
+        ImGui::TextDisabled(artboardAdding ? "Click to place a board at this size" : "Drag to draw; drag a board to move it, its handles to resize; + adds one beside (Alt: a copy)");
         break;
     }
     case T_ZOOM: ImGui::TextDisabled("Click zooms in, Alt+click zooms out; the wheel zooms too"); break;
@@ -8155,6 +8306,38 @@ void script(const std::string& what) {
                         nested != roundTrip.groups.end() && nestedRendered && nestedPixel && nestedPixel[0] > 180 && nestedPixel[1] < 100 && nestedPixel[2] < 100 && movedAsAUnit;
         fprintf(stderr, "artboard: %s; nested group contents, group movement, board render and project round trip=%d\n", ok ? "passed" : err.c_str(), saved);
         changed();
+        return;
+    }
+    if (what == "artboard-tool") {
+        // after PhotoCraft artboard_tool.rs: a board with a red square, Alt + right (a copy beside it, the canvas
+        // grows), a Shift corner resize, undo and redo; the first board stays selected with its handles and + buttons
+        Toolbar::select(Toolbar::ARTBOARD); syncTool();
+        createArtboard({100, 120, 500, 820});
+        Fill red; red.kind = FILL_SOLID; red.colour[0] = 0.9f; red.colour[1] = 0.15f; red.colour[2] = 0.2f;
+        Shape square; square.kind = SHAPE_RECT; square.x0 = 180; square.y0 = 260; square.x1 = 420; square.y1 = 500;
+        addShapeLayer(doc, square, red);
+        doc.cur().groupId = doc.artboards[0].groupId;
+        artboardActive = 0;
+        const int width = doc.w;
+        artboardPlus(ARTBOARD_RIGHT, true);
+        const bool copied = doc.artboards.size() == 2 && doc.artboards[1].rect.x0 == 600 && doc.artboards[1].name == "Artboard 1 copy" && doc.w == std::max(width, 1000);
+        artboardActive = 0;
+        const Rect before = doc.artboards[0].rect;
+        const Rect grown = artboardResizedKeep(before, 1, 1, 40, 10);
+        const bool resized = editArtboardRect(0, grown, false) && sameRect(doc.artboards[0].rect, {100, 120, 540, 890});
+        hist.doUndo(doc);
+        const bool undone = sameRect(doc.artboards[0].rect, before);
+        hist.doRedo(doc);
+        const bool redone = sameRect(doc.artboards[0].rect, grown);
+        artboardActive = 0;
+        int hx = 0, hy = 0;
+        const bool handle = artboardHandleAt((float)grown.x1, (float)grown.y1, hx, hy) && hx == 1 && hy == 1;
+        ImVec2 plus[4];
+        const bool buttons = artboardPlusButtons(plus) && artboardPlusAt(plus[ARTBOARD_RIGHT].x, plus[ARTBOARD_RIGHT].y) == ARTBOARD_RIGHT;
+        const bool ok = copied && resized && undone && redone && handle && buttons;
+        fprintf(stderr, "artboard-tool: %s; copy=%d resize=%d undo=%d redo=%d handle=%d plus=%d canvas %dx%d\n", ok ? "passed" : "failed",
+                copied, resized, undone, redone, handle, buttons, doc.w, doc.h);
+        changed(); fitNext = true;
         return;
     }
     if (what == "layer-groups") {

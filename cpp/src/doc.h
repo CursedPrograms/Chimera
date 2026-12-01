@@ -143,6 +143,36 @@ bool layerShown(const Doc& d, int layerIndex); // the layer and each containing 
 int maxGroupDepth(const Doc& d);
 bool groupLocked(const Doc& d, int groupId);
 void moveGroupContents(Doc& d, int groupId, int dx, int dy);
+
+// ---- artboards, after PhotoCraft (crates/engine/src/cmd/artboard_cmds.rs and ui-egui/src/tools/artboard_tool.rs).
+// A board is a group (Doc::artboards[i].groupId) masked to its rect, with a "Background" rectangle at its base.
+// The canvas only ever grows to hold every board; a board past the origin shifts the whole document instead.
+struct ArtboardPreset { const char* name; int w, h; };
+extern const ArtboardPreset ARTBOARD_PRESETS[];
+extern const int ARTBOARD_PRESET_COUNT;
+constexpr int ARTBOARD_GAP = 100;          // between a board and the one a "+" button adds beside it
+constexpr int ARTBOARD_MAX_SIDE = 16384;   // the canvas never grows past this
+enum { ARTBOARD_WHITE, ARTBOARD_BLACK, ARTBOARD_BLUE, ARTBOARD_TRANSPARENT, ARTBOARD_BACKGROUND_COUNT };
+enum { ARTBOARD_TOP, ARTBOARD_RIGHT, ARTBOARD_BOTTOM, ARTBOARD_LEFT };
+// r with handle (hx, hy) dragged by (dx, dy): -1 the left/top edge, 1 the right/bottom, 0 neither. An edge dragged
+// past the opposite one flips the board, which never gets narrower than a pixel. Keep: a corner keeps proportions.
+Rect artboardResized(Rect r, int hx, int hy, int dx, int dy);
+Rect artboardResizedKeep(Rect r, int hx, int hy, int dx, int dy);
+std::string nextArtboardName(const Doc& d);                 // the first free "Artboard n"
+int artboardAt(const Doc& d, float x, float y);             // the topmost board under a point, -1 none
+int artboardOfLayer(const Doc& d, int layerIndex);          // the board a layer sits in (any depth), -1 none
+int artboardBackgroundLayer(const Doc& d, int board);       // its "Background" rectangle layer, -1 none
+// a bigger canvas (w x h) with everything (layers, masks, boards, slices, marks, the selection) moved by (dx, dy)
+bool growCanvas(Doc& d, int w, int h, int dx, int dy);
+// grow the canvas to hold every board (and extra, when given); sx, sy: how far everything moved right/down
+bool fitCanvasToArtboards(Doc& d, const Rect* extra, int& sx, int& sy);
+void setArtboardMask(Doc& d, int board);                    // the group's mask from the board's rect
+int newArtboard(Doc& d, Rect r, int background);            // its index (the canvas grows to hold it), -1 refused
+void setArtboardBackground(Doc& d, int board, int background);
+bool setArtboardRect(Doc& d, int board, Rect r, bool moveContents);
+Rect artboardBesideRect(const Doc& d, int board, int side); // same size, a gap away, past any board in the way
+int addArtboardBeside(Doc& d, int board, int side, bool duplicate);   // the new board's index, -1 refused
+int duplicateGroupTree(Doc& d, int groupId);                // a copy of the group and everything in it, on top
 bool renderArtboard(const Doc& d, int groupId, Image& out);
 void mergeDown(Doc& d);
 void mergeVisible(Doc& d);

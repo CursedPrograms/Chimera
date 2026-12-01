@@ -2171,6 +2171,163 @@ static bool typeHoverCursorFollowsPhotoCraftRules() {
     return true;
 }
 
+
+// ---- artboards, after PhotoCraft (crates/engine/src/cmd/artboard_cmds/tests.rs and ui-egui/src/tools/artboard_tool.rs)
+static bool sameBoardRect(const Rect& a, const Rect& b) { return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1; }
+static bool redAt(const Doc& d, int x, int y) {
+    if (x < 0 || y < 0 || x >= d.w || y >= d.h) return false;
+    Image out(d.w, d.h);
+    composite(d, out, {x, y, x + 1, y + 1}, false);
+    const uint8_t* p = out.at(x, y);
+    return p[0] > 250 && p[1] < 5 && p[3] > 250;
+}
+static void paintRedSquare(Layer& l, int from, int to) {
+    for (int y = from; y < to; ++y) for (int x = from; x < to; ++x) { uint8_t* p = l.img.at(x, y); p[0] = 255; p[1] = 0; p[2] = 0; p[3] = 255; }
+}
+// a 100 x 80 document; board "Board" at (10, 10)-(50, 50), transparent, holding a red square at (10..30)^2
+static Doc boardWithSquare() {
+    Doc d = newDoc(100, 80, false);
+    const int b = newArtboard(d, {10, 10, 50, 50}, ARTBOARD_TRANSPARENT);
+    d.artboards[b].name = "Board";
+    for (LayerGroup& g : d.groups) if (g.id == d.artboards[b].groupId) g.name = "Board";
+    Layer sq = emptyLayer(d, "Layer 1");
+    paintRedSquare(sq, 10, 30);
+    sq.groupId = d.artboards[b].groupId;
+    d.layers.push_back(std::move(sq));
+    return d;
+}
+
+// artboard_tool.rs: an edge handle resizes, an edge dragged past the opposite one flips the board (never under a
+// pixel), and Shift on a corner keeps the proportions from the opposite corner
+static bool artboardHandlesResizeFlipAndKeepProportions() {
+    return sameBoardRect(artboardResized({20, 30, 120, 110}, 1, 0, 40, 5), {20, 30, 160, 110}) &&
+           sameBoardRect(artboardResized({20, 30, 120, 110}, -1, 0, 150, 0), {120, 30, 170, 110}) &&
+           sameBoardRect(artboardResized({20, 30, 120, 110}, -1, 0, 100, 0), {120, 30, 121, 110}) &&
+           sameBoardRect(artboardResized({20, 30, 120, 110}, 0, -1, 7, -10), {20, 20, 120, 110}) &&
+           sameBoardRect(artboardResizedKeep({20, 30, 120, 80}, 1, 1, 40, 5), {20, 30, 160, 100}) &&
+           sameBoardRect(artboardResizedKeep({20, 30, 120, 80}, 1, 1, -150, 0), {-80, 30, 20, 80}) &&
+           sameBoardRect(artboardResizedKeep({20, 30, 120, 80}, -1, -1, -10, 0), {10, 25, 120, 80});
+}
+
+// new_artboards_place_and_grow_canvas: numbered boards, the canvas grows right and down, and past the origin
+// everything shifts; a board too big for the canvas is refused and changes nothing
+static bool artboardsPlaceAndGrowTheCanvas() {
+    Doc d = newDoc(100, 80, false);
+    const int a = newArtboard(d, {0, 0, 100, 80}, ARTBOARD_WHITE);
+    const int b = newArtboard(d, {200, 0, 300, 80}, ARTBOARD_BLACK);
+    if (a != 0 || b != 1 || d.artboards[0].name != "Artboard 1" || d.artboards[1].name != "Artboard 2" || d.w != 300 || d.h != 80) return false;
+    Image out(d.w, d.h);
+    composite(d, out, {0, 0, d.w, d.h}, false);
+    const bool painted = out.at(50, 40)[0] > 250 && out.at(50, 40)[3] > 250 && out.at(250, 40)[0] < 5 && out.at(250, 40)[3] > 250 && out.at(150, 40)[3] == 0;
+    // the newest board is on top of the layer stack
+    int topGroup = 0;
+    for (const LayerTreeEntry& e : layerTreeWalk(d)) if (e.depth == 0) topGroup = e.group ? e.id : 0;
+    const bool onTop = topGroup == d.artboards[1].groupId;
+    const int c = newArtboard(d, {-50, -20, 0, 20}, ARTBOARD_WHITE);
+    const bool shifted = c == 2 && d.w == 350 && d.h == 100 && sameBoardRect(d.artboards[0].rect, {50, 20, 150, 100}) &&
+                         sameBoardRect(d.artboards[2].rect, {0, 0, 50, 40}) && d.artboards[2].name == "Artboard 3";
+    const bool refused = newArtboard(d, {0, 0, ARTBOARD_MAX_SIDE + 1, 10}, ARTBOARD_WHITE) < 0 &&
+                         newArtboard(d, {ARTBOARD_MAX_SIDE, 0, ARTBOARD_MAX_SIDE + 10, 10}, ARTBOARD_WHITE) < 0 && d.w == 350 && d.artboards.size() == 3;
+    d.artboards[1].name = "Artboard 5";
+    return painted && onTop && shifted && refused && nextArtboardName(d) == "Artboard 2";
+}
+
+// add_beside_places_a_board_on_each_side_and_alt_duplicates_contents (#3033)
+static bool artboardPlusButtonsAddBesideAndAltDuplicates() {
+    Doc d = boardWithSquare();
+    const int right = addArtboardBeside(d, 0, ARTBOARD_RIGHT, false);
+    if (right < 0 || !sameBoardRect(d.artboards[right].rect, {150, 10, 190, 50}) || redAt(d, 155, 15)) return false;
+    const int below = addArtboardBeside(d, 0, ARTBOARD_BOTTOM, true);
+    if (below < 0 || !sameBoardRect(d.artboards[below].rect, {10, 150, 50, 190}) || !redAt(d, 15, 155) || d.artboards[below].name != "Board copy") return false;
+    // again on the right: that spot is taken, so the next free one
+    const int again = addArtboardBeside(d, 0, ARTBOARD_RIGHT, false);
+    if (again < 0 || !sameBoardRect(d.artboards[again].rect, {290, 10, 330, 50})) return false;
+    // left of x = 10 is past the canvas origin: everything shifts right by 130 to make room
+    const int before = d.w;
+    const int left = addArtboardBeside(d, 0, ARTBOARD_LEFT, false);
+    return left >= 0 && sameBoardRect(d.artboards[left].rect, {0, 10, 40, 50}) && sameBoardRect(d.artboards[0].rect, {140, 10, 180, 50}) &&
+           redAt(d, 145, 15) && redAt(d, 145, 155) && d.w == before + 130 && addArtboardBeside(d, 0, 7, false) < 0;
+}
+
+// moving_an_artboard_past_the_canvas_grows_it, moving_an_artboard_left_of_or_above_the_origin_grows_the_canvas_there
+static bool artboardMovesGrowTheCanvasEveryWay() {
+    Doc d = boardWithSquare();
+    if (!setArtboardRect(d, 0, {210, 70, 250, 110}, true) || d.w != 250 || d.h != 110 || !redAt(d, 215, 75) || redAt(d, 15, 15)) return false;
+    Doc e = boardWithSquare();
+    const int other = newArtboard(e, {60, 10, 90, 40}, ARTBOARD_WHITE);
+    e.samplers.push_back({70, 20, ""});
+    if (!setArtboardRect(e, 0, {-50, -20, -10, 20}, true)) return false;
+    return sameBoardRect(e.artboards[0].rect, {0, 0, 40, 40}) && sameBoardRect(e.artboards[other].rect, {110, 30, 140, 60}) &&
+           e.w == 150 && e.h == 100 && e.samplers[0].x == 120 && e.samplers[0].y == 40 &&
+           redAt(e, 0, 0) && redAt(e, 19, 19) && !redAt(e, 20, 20);
+}
+
+// resizing leaves the contents where they are (Photoshop); the background follows the board; a shape on a board
+// moved partly past the edge comes along whole (#2389)
+static bool artboardResizeKeepsContentsAndShapesStayWhole() {
+    Doc d = newDoc(100, 80, false);
+    newArtboard(d, {10, 10, 50, 50}, ARTBOARD_WHITE);
+    Layer sq = emptyLayer(d, "Layer 1");
+    paintRedSquare(sq, 10, 30);
+    sq.groupId = d.artboards[0].groupId;
+    d.layers.push_back(std::move(sq));
+    if (!setArtboardRect(d, 0, {10, 10, 80, 50}, false) || !redAt(d, 15, 15)) return false;
+    Image out(d.w, d.h);
+    composite(d, out, {0, 0, d.w, d.h}, false);
+    const bool background = out.at(70, 20)[0] > 250 && out.at(70, 20)[1] > 250 && out.at(70, 20)[3] > 250 && out.at(85, 20)[3] == 0;
+    // a red rectangle shape on the board, moved with it to x = 90: the canvas grows and the whole shape comes along
+    Doc s = newDoc(100, 100, false);
+    newArtboard(s, {10, 10, 50, 50}, ARTBOARD_TRANSPARENT);
+    Layer shape = emptyLayer(s, "Rectangle 1");
+    shape.fill.kind = FILL_SOLID; shape.fill.colour[0] = 1; shape.fill.colour[1] = shape.fill.colour[2] = 0;
+    shape.shape.kind = SHAPE_RECT; shape.shape.x0 = 10; shape.shape.y0 = 20; shape.shape.x1 = 30; shape.shape.y1 = 30;
+    shape.groupId = s.artboards[0].groupId;
+    renderFill(s, shape);
+    s.layers.push_back(std::move(shape));
+    if (!setArtboardRect(s, 0, {90, 10, 130, 50}, true)) return false;
+    return background && s.w == 130 && redAt(s, 91, 21) && redAt(s, 109, 29) && !redAt(s, 15, 25) && !redAt(s, 111, 25);
+}
+
+// a duplicated board brings nested groups along in the same order, as independent copies
+static bool artboardDuplicateCopiesNestedGroups() {
+    Doc d = boardWithSquare();
+    const int last = (int)d.layers.size() - 1;
+    if (!groupLayers(d, {last})) return false;
+    const int inner = d.layers[last].groupId;
+    const size_t groups = d.groups.size(), layers = d.layers.size();
+    const int copy = addArtboardBeside(d, 0, ARTBOARD_RIGHT, true);
+    if (copy < 0 || d.groups.size() != groups + 2 || d.layers.size() != layers + 2) return false;
+    const int copyGroup = d.artboards[copy].groupId;
+    int copiedInner = 0;
+    for (const LayerGroup& g : d.groups) if (g.parentId == copyGroup) copiedInner = g.id;
+    const Layer& copiedSquare = d.layers.back();
+    if (!copiedInner || copiedInner == inner || copiedSquare.groupId != copiedInner || copiedSquare.x != 140) return false;
+    // the copy's paint doesn't touch the original
+    d.layers.back().img.at(10, 10)[1] = 255;
+    const bool independent = d.layers[last].img.at(10, 10)[1] == 0;
+    // the same tree shape twice: board > background, group > square
+    int depthTwo = 0;
+    for (const LayerTreeEntry& e : layerTreeWalk(d)) if (e.depth == 2) ++depthTwo;
+    return independent && depthTwo == 2 && redAt(d, 155, 25) && redAt(d, 15, 25) &&
+           artboardOfLayer(d, (int)d.layers.size() - 1) == copy && artboardOfLayer(d, last) == 0;
+}
+
+// a grown canvas keeps the selection, slices, marks, the ruler and the layers on their pixels
+static bool artboardGrowCanvasKeepsEverythingAligned() {
+    Doc d = newDoc(100, 80, false);
+    d.sel.assign((size_t)d.w * d.h, 0);
+    d.sel[(size_t)20 * d.w + 30] = 255;
+    Slice slice; slice.rect = {5, 6, 25, 26}; d.slices.push_back(slice);
+    d.counts.push_back({40, 50, ""});
+    d.hasRuler = true; d.ruler[0] = 1; d.ruler[1] = 2; d.ruler[2] = 3; d.ruler[3] = 4;
+    Layer l = emptyLayer(d, "Layer 1"); l.x = 3; d.layers.push_back(std::move(l));
+    if (growCanvas(d, 90, 80, 0, 0) || growCanvas(d, 120, 90, 25, 0)) return false;   // smaller, or it doesn't fit
+    if (!growCanvas(d, 150, 100, 30, 10)) return false;
+    return d.w == 150 && d.h == 100 && d.sel.size() == (size_t)150 * 100 && d.sel[(size_t)30 * 150 + 60] == 255 && d.sel[(size_t)20 * 150 + 30] == 0 &&
+           sameBoardRect(d.slices[0].rect, {35, 16, 55, 36}) && d.counts[0].x == 70 && d.counts[0].y == 60 &&
+           d.ruler[0] == 31 && d.ruler[3] == 14 && d.layers.back().x == 33 && d.layers.back().y == 10;
+}
+
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -2291,6 +2448,13 @@ int runSelfTests() {
         {"IME external edit invalidation, reversed selection and empty snapshot", typeImeExternalEditAndReversedSelectionAndEmptySnapshot},
         {"Type Mask Escape commit/cancel and IME rules match PhotoCraft", typeMaskEscapeAndPlaceholderRulesMatchPhotoCraft},
         {"Type hover cursor distinguishes area, path, editing, mask, drag and existing text", typeHoverCursorFollowsPhotoCraftRules},
+        {"artboard handles resize, flip and keep proportions", artboardHandlesResizeFlipAndKeepProportions},
+        {"artboards place, number and grow the canvas", artboardsPlaceAndGrowTheCanvas},
+        {"artboard + buttons add beside and Alt duplicates contents", artboardPlusButtonsAddBesideAndAltDuplicates},
+        {"artboard moves grow the canvas every way", artboardMovesGrowTheCanvasEveryWay},
+        {"artboard resize keeps contents and shapes stay whole", artboardResizeKeepsContentsAndShapesStayWhole},
+        {"artboard duplicate copies nested groups", artboardDuplicateCopiesNestedGroups},
+        {"artboard canvas growth keeps everything aligned", artboardGrowCanvasKeepsEverythingAligned},
     };
     int failed = 0;
     for (const Test& test : tests) {
