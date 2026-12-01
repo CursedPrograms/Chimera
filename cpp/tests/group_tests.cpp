@@ -571,6 +571,66 @@ static bool pathTransformQuadMapsBezierControlsAndRejectsFolds() {
            !App::transformPathQuad({}, scaled, affine);
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen_resume.rs pen_resume_on_undo, pen_finish_on_redo)
+static bool penFinishUndoRedoKeepsItsPathTarget() {
+    auto verify = [](Doc d, const std::string& target) {
+        History history;
+        std::vector<App::PenFinishRecord> records;
+        if (!App::recordPenFinish(d, history, records, target, 0, 27, "Finish Path", true)) return false;
+        const int targetLayer = d.active;
+        if (records.back().layer >= 0 && d.layers.size() > 1)
+            d.active = targetLayer == 0 ? 1 : 0;
+        std::string activeTarget;
+        int subpath = -1, toolbar = -1;
+        if (!App::stepPenFinishHistory(d, history, records, activeTarget, false, subpath, toolbar) ||
+            activeTarget != target || subpath != 0 || toolbar != 27 || history.canUndo() ||
+            (records.back().layer >= 0 && d.active != targetLayer)) {
+            std::fprintf(stderr, "pen resume undo failed for %s: target=%s subpath=%d toolbar=%d undo=%d\n",
+                         target.c_str(), activeTarget.c_str(), subpath, toolbar, history.canUndo());
+            return false;
+        }
+        if (!App::stepPenFinishHistory(d, history, records, activeTarget, true, subpath, toolbar) ||
+            subpath != -1 || history.canRedo()) {
+            std::fprintf(stderr, "pen resume redo failed for %s: target=%s subpath=%d redo=%d\n",
+                         target.c_str(), activeTarget.c_str(), subpath, history.canRedo());
+            return false;
+        }
+        activeTarget = "other path";
+        return !App::stepPenFinishHistory(d, history, records, activeTarget, false, subpath, toolbar);
+    };
+    Doc saved = newDoc(40, 40, false);
+    Subpath open; open.knots = rectangularPath(5, 5, 20, 20)[0].knots;
+    saved.paths.push_back({"Saved", {open}});
+    if (!verify(saved, "Saved")) return false;
+    Doc vectorMask = newDoc(40, 40, false);
+    vectorMask.cur().hasVectorMask = true;
+    vectorMask.cur().vectorMaskPath = {open};
+    vectorMask.layers.push_back(emptyLayer(vectorMask, "Other"));
+    if (!verify(vectorMask, App::PATH_VECTOR_MASK_TARGET)) return false;
+    Doc shape = newDoc(40, 40, false);
+    Layer layer = emptyLayer(shape, "Shape");
+    layer.shape.kind = SHAPE_PATH; layer.shape.path = {open};
+    shape.layers.push_back(std::move(layer)); shape.active = 1;
+    if (!verify(shape, App::PATH_SHAPE_LAYER_TARGET)) return false;
+
+    Doc closed = newDoc(40, 40, false);
+    closed.workPath = {open};
+    History history;
+    history.push(closed, "Close Path");
+    closed.workPath[0].closed = true;
+    std::vector<App::PenFinishRecord> records;
+    std::string activeTarget;
+    if (!App::recordPenFinish(closed, history, records, "work", 0, 27, "Close Path", false)) return false;
+    int subpath = -1, toolbar = -1;
+    const bool undoClose = App::stepPenFinishHistory(closed, history, records, activeTarget, false, subpath, toolbar);
+    const bool validUndoClose = undoClose && activeTarget == "work" && subpath == 0 && !closed.workPath[0].closed;
+    const bool redoClose = validUndoClose && App::stepPenFinishHistory(closed, history, records, activeTarget, true, subpath, toolbar);
+    if (!redoClose || subpath != -1 || !closed.workPath[0].closed)
+        std::fprintf(stderr, "pen close history failed: undo=%d target=%s subpath=%d closed=%d redo=%d\n",
+                     undoClose, activeTarget.c_str(), subpath, closed.workPath[0].closed, redoClose);
+    return redoClose && subpath == -1 && closed.workPath[0].closed;
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee and anchor drag)
 static bool directSelectionMarqueePicksAndMovesAnchors() {
     BezierPath path = rectangularPath(2, 2, 20, 20);
@@ -3453,6 +3513,7 @@ int runSelfTests() {
         {"Selected path components align and distribute", selectedPathComponentsAlignAndDistribute},
         {"Path transform moves anchors and handles around its center", pathTransformMovesAnchorsAndHandlesAroundItsCenter},
         {"Path transform quad maps Bezier controls and rejects folds", pathTransformQuadMapsBezierControlsAndRejectsFolds},
+        {"Pen finish undo and redo keep their path target", penFinishUndoRedoKeepsItsPathTarget},
         {"Direct Selection marquee picks and moves anchors", directSelectionMarqueePicksAndMovesAnchors},
         {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},

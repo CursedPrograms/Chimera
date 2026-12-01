@@ -3,6 +3,7 @@
 #include "doc.h"
 #include "ops.h"
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -10,7 +11,15 @@
 struct SDL_Window;
 
 namespace App {
+inline constexpr char PATH_VECTOR_MASK_TARGET[] = "\x1fvector-mask";
+inline constexpr char PATH_SHAPE_LAYER_TARGET[] = "\x1fshape-layer-path";
 struct CustomShapePreset { std::string name; BezierPath path; };
+struct PenFinishRecord {
+    std::string target, historyName;
+    int subpath = -1, toolbar = -1, layer = -1;
+    std::uint64_t finishedSignature = 0, resumedSignature = 0;
+    bool resumed = false;
+};
 // status: told each loading step (what, 0..1) for the splash; nullptr: no splash
 void init(SDL_Window* win, const std::string& prefDir, void (*status)(const char* what, float progress) = nullptr);
 bool open(const std::string& path);               // a picture or a .chimera project
@@ -37,6 +46,10 @@ bool distributePathComponents(BezierPath& path, const std::vector<int>& componen
 bool mergePathComponents(const BezierPath& path, double tolerance, BezierPath& merged, std::string& error);
 bool transformPath(BezierPath& path, float scaleX, float scaleY, float degrees);
 bool transformPathQuad(const BezierPath& path, const std::array<std::array<float, 2>, 4>& quad, BezierPath& result);
+bool recordPenFinish(Doc& doc, History& history, std::vector<PenFinishRecord>& records, const std::string& target,
+                     int subpath, int toolbar, const std::string& historyName, bool pushSnapshot);
+bool stepPenFinishHistory(Doc& doc, History& history, std::vector<PenFinishRecord>& records, std::string& target,
+                          bool redo, int& penSubpath, int& toolbar);
 bool fitFreeformPenPath(const std::vector<std::array<double, 2>>& points, float zoom, double tolerance, Subpath& result);
 bool penPreviewLineVisible(bool standardPen, bool rubberBandEnabled);
 bool dragPenOutHandle(Knot& knot, float x, float y, bool standardPen, bool altHeld, bool alreadyBroken, bool forceLinked);
