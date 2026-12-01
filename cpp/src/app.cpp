@@ -257,6 +257,19 @@ static BezierPath& penTargetPath();
 static float pathPanelStrokeWidth = 4.0f;
 static float pathTraceTolerance = 2.0f;
 static float pathFillColor[3] = {0, 0.482f, 0.718f};
+struct PathTransformState {
+    bool active = false;
+    bool dragging = false;
+    bool changed = false;
+    int handle = -1;
+    std::string target;
+    BezierPath original;
+    std::array<std::array<float, 2>, 4> quad{};
+    std::array<std::array<float, 2>, 4> dragQuad{};
+    std::array<float, 2> start{};
+    std::array<float, 2> pivot{};
+};
+static PathTransformState pathTransform;
 enum PathStrokeTool { PST_BRUSH, PST_PENCIL, PST_ERASER, PST_BG_ERASER, PST_CLONE, PST_PATTERN, PST_HISTORY,
                       PST_BLUR, PST_SHARPEN, PST_SMUDGE, PST_DODGE, PST_BURN, PST_SPONGE, PST_REPLACE, PST_MIXER, PST_COUNT };
 static int pathStrokeTool = PST_BRUSH;
@@ -4486,6 +4499,250 @@ static BezierPath* mutablePathDocumentTarget(Doc& source, const std::string& nam
                                     [&](const NamedPath& path) { return path.name == name; });
     return found == source.paths.end() ? nullptr : &found->path;
 }
+// after PhotoCraft (crates/ui-egui/src/tools/transform_tool/commit.rs path.transform quad): map every
+// path anchor and handle through Free Transform Path's projective box.
+bool transformPathQuad(const BezierPath& path, const std::array<std::array<float, 2>, 4>& quad, BezierPath& result) {
+    if (path.empty()) return false;
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool hasPoint = false;
+    for (const Subpath& subpath : path)
+        for (const Knot& knot : subpath.knots)
+            for (const auto point : {std::array<float, 2>{knot.ax, knot.ay}, {knot.ix, knot.iy}, {knot.ox, knot.oy}}) {
+                if (!std::isfinite(point[0]) || !std::isfinite(point[1]) ||
+                    std::fabs((double)point[0]) > 1e9 || std::fabs((double)point[1]) > 1e9) return false;
+                if (!hasPoint) { x0 = x1 = point[0]; y0 = y1 = point[1]; hasPoint = true; }
+                else {
+                    x0 = std::min(x0, (double)point[0]); y0 = std::min(y0, (double)point[1]);
+                    x1 = std::max(x1, (double)point[0]); y1 = std::max(y1, (double)point[1]);
+                }
+            }
+    if (!hasPoint) return false;
+    x1 = std::max(x1, x0 + 1.0); y1 = std::max(y1, y0 + 1.0);
+    for (const auto& point : quad)
+        if (!std::isfinite(point[0]) || !std::isfinite(point[1]) ||
+            std::fabs((double)point[0]) > 1e9 || std::fabs((double)point[1]) > 1e9) return false;
+    double orientation = 0;
+    for (int i = 0; i < 4; ++i) {
+        const auto& a = quad[i]; const auto& b = quad[(i + 1) % 4]; const auto& c = quad[(i + 2) % 4];
+        const double cross = ((double)b[0] - a[0]) * ((double)c[1] - b[1]) -
+                             ((double)b[1] - a[1]) * ((double)c[0] - b[0]);
+        if (std::fabs(cross) < 1e-8) return false;
+        if (orientation == 0) orientation = cross;
+        else if (cross * orientation <= 0) return false;
+    }
+
+    double matrix[8][9]{};
+    const std::array<std::array<double, 2>, 4> source = {{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}};
+    for (int i = 0; i < 4; ++i) {
+        const double x = source[i][0], y = source[i][1], u = quad[i][0], v = quad[i][1];
+        matrix[i * 2][0] = x; matrix[i * 2][1] = y; matrix[i * 2][2] = 1;
+        matrix[i * 2][6] = -u * x; matrix[i * 2][7] = -u * y; matrix[i * 2][8] = u;
+        matrix[i * 2 + 1][3] = x; matrix[i * 2 + 1][4] = y; matrix[i * 2 + 1][5] = 1;
+        matrix[i * 2 + 1][6] = -v * x; matrix[i * 2 + 1][7] = -v * y; matrix[i * 2 + 1][8] = v;
+    }
+    for (int column = 0; column < 8; ++column) {
+        int pivot = column;
+        for (int row = column + 1; row < 8; ++row)
+            if (std::fabs(matrix[row][column]) > std::fabs(matrix[pivot][column])) pivot = row;
+        if (std::fabs(matrix[pivot][column]) < 1e-12) return false;
+        if (pivot != column) for (int j = column; j < 9; ++j) std::swap(matrix[column][j], matrix[pivot][j]);
+        const double divisor = matrix[column][column];
+        for (int j = column; j < 9; ++j) matrix[column][j] /= divisor;
+        for (int row = 0; row < 8; ++row) {
+            if (row == column) continue;
+            const double factor = matrix[row][column];
+            for (int j = column; j < 9; ++j) matrix[row][j] -= factor * matrix[column][j];
+        }
+    }
+    double h[8];
+    for (int i = 0; i < 8; ++i) h[i] = matrix[i][8];
+    BezierPath transformed = path;
+    for (Subpath& subpath : transformed)
+        for (Knot& knot : subpath.knots) {
+            auto map = [&](float& px, float& py) {
+                const double denominator = h[6] * px + h[7] * py + 1;
+                if (!std::isfinite(denominator) || std::fabs(denominator) < 1e-12) return false;
+                const double nx = (h[0] * px + h[1] * py + h[2]) / denominator;
+                const double ny = (h[3] * px + h[4] * py + h[5]) / denominator;
+                if (!std::isfinite(nx) || !std::isfinite(ny) || std::fabs(nx) > 1e9 || std::fabs(ny) > 1e9) return false;
+                px = (float)nx; py = (float)ny;
+                return true;
+            };
+            if (!map(knot.ax, knot.ay) || !map(knot.ix, knot.iy) || !map(knot.ox, knot.oy)) return false;
+        }
+    result = std::move(transformed);
+    return true;
+}
+
+static void pathTransformBegin() {
+    const BezierPath* source = pathDocumentTarget(doc, selectedPath);
+    if (!source || source->empty()) {
+        selectedPath = "work";
+        source = pathDocumentTarget(doc, selectedPath);
+    }
+    if (!source || source->empty()) { say("Select a path to transform"); return; }
+    const auto firstSubpath = std::find_if(source->begin(), source->end(), [](const Subpath& subpath) { return !subpath.knots.empty(); });
+    if (firstSubpath == source->end()) { say("The path has no anchors to transform"); return; }
+    double x0 = firstSubpath->knots.front().ax, y0 = firstSubpath->knots.front().ay;
+    double x1 = x0, y1 = y0;
+    for (const Subpath& subpath : *source)
+        for (const Knot& knot : subpath.knots)
+            for (const auto point : {std::array<float, 2>{knot.ax, knot.ay}, {knot.ix, knot.iy}, {knot.ox, knot.oy}}) {
+                x0 = std::min(x0, (double)point[0]); y0 = std::min(y0, (double)point[1]);
+                x1 = std::max(x1, (double)point[0]); y1 = std::max(y1, (double)point[1]);
+            }
+    x1 = std::max(x1, x0 + 1.0); y1 = std::max(y1, y0 + 1.0);
+    pathTransform = PathTransformState{};
+    pathTransform.active = true;
+    pathTransform.target = selectedPath;
+    pathTransform.original = *source;
+    pathTransform.quad = {{{(float)x0, (float)y0}, {(float)x1, (float)y0}, {(float)x1, (float)y1}, {(float)x0, (float)y1}}};
+    say("Transform Path: drag a handle; Enter commits, Escape cancels");
+}
+
+static void pathTransformFinish(bool commit) {
+    if (!pathTransform.active) return;
+    if (!commit && pathTransform.changed) {
+        hist.doUndo(doc);
+        changed();
+        selChanged();
+    }
+    pathTransform = PathTransformState{};
+    say(commit ? "Path transform committed" : "Path transform cancelled");
+}
+
+static bool pathTransformApply(const std::array<std::array<float, 2>, 4>& quad) {
+    BezierPath transformed;
+    if (!transformPathQuad(pathTransform.original, quad, transformed)) return false;
+    BezierPath* target = mutablePathDocumentTarget(doc, pathTransform.target);
+    if (!target) { pathTransformFinish(false); say("The path no longer exists"); return false; }
+    if (!pathTransform.changed) remember("Transform Path");
+    *target = std::move(transformed);
+    pathTransform.quad = quad;
+    pathTransform.changed = true;
+    changed();
+    return true;
+}
+
+static void pathTransformPointer(const ImVec2& mouse, const ImVec2& canvasPoint, bool hovered) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) { pathTransformFinish(false); return; }
+    if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) {
+        pathTransformFinish(true); return;
+    }
+    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        float best = 9.0f;
+        int hit = -1;
+        std::array<ImVec2, 4> points;
+        for (int i = 0; i < 4; ++i) points[i] = toScreen(pathTransform.quad[i][0], pathTransform.quad[i][1]);
+        for (int i = 0; i < 4; ++i) {
+            const float distance = std::hypot(mouse.x - points[i].x, mouse.y - points[i].y);
+            if (distance <= best) { best = distance; hit = i; }
+        }
+        for (int i = 0; i < 4; ++i) {
+            const ImVec2 midpoint((points[i].x + points[(i + 1) % 4].x) * 0.5f,
+                                  (points[i].y + points[(i + 1) % 4].y) * 0.5f);
+            const float distance = std::hypot(mouse.x - midpoint.x, mouse.y - midpoint.y);
+            if (distance <= best) { best = distance; hit = 4 + i; }
+        }
+        if (hit < 0) {
+            bool inside = false;
+            for (int i = 0, j = 3; i < 4; j = i++) {
+                if (((points[i].y > mouse.y) != (points[j].y > mouse.y)) &&
+                    mouse.x < (points[j].x - points[i].x) * (mouse.y - points[i].y) /
+                                  (points[j].y - points[i].y) + points[i].x) inside = !inside;
+            }
+            hit = inside ? 8 : 9;
+        }
+        pathTransform.dragging = true;
+        pathTransform.handle = hit;
+        pathTransform.start = {canvasPoint.x, canvasPoint.y};
+        pathTransform.dragQuad = pathTransform.quad;
+        pathTransform.pivot = {};
+        for (const auto& point : pathTransform.quad) {
+            pathTransform.pivot[0] += point[0] * 0.25f;
+            pathTransform.pivot[1] += point[1] * 0.25f;
+        }
+    }
+    if (!pathTransform.dragging) return;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) { pathTransform.dragging = false; return; }
+    const float dx = canvasPoint.x - pathTransform.start[0], dy = canvasPoint.y - pathTransform.start[1];
+    auto next = pathTransform.dragQuad;
+    const int hit = pathTransform.handle;
+    if (hit == 8) {
+        for (auto& point : next) { point[0] += dx; point[1] += dy; }
+    } else if (hit == 9) {
+        const float ax = pathTransform.start[0] - pathTransform.pivot[0], ay = pathTransform.start[1] - pathTransform.pivot[1];
+        const float bx = canvasPoint.x - pathTransform.pivot[0], by = canvasPoint.y - pathTransform.pivot[1];
+        const float angle = std::atan2(by, bx) - std::atan2(ay, ax);
+        const float cs = std::cos(angle), sn = std::sin(angle);
+        for (auto& point : next) {
+            const float x = point[0] - pathTransform.pivot[0], y = point[1] - pathTransform.pivot[1];
+            point = {pathTransform.pivot[0] + x * cs - y * sn, pathTransform.pivot[1] + x * sn + y * cs};
+        }
+    } else if (hit < 4 && ImGui::GetIO().KeyCtrl) {
+        next[hit][0] += dx; next[hit][1] += dy;
+    } else if (hit < 4 && ImGui::GetIO().KeyAlt) {
+        const auto& q = pathTransform.dragQuad;
+        const double cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) * 0.25;
+        const double cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) * 0.25;
+        const double ux = (q[1][0] - q[0][0]) * 0.5, uy = (q[1][1] - q[0][1]) * 0.5;
+        const double vx = (q[3][0] - q[0][0]) * 0.5, vy = (q[3][1] - q[0][1]) * 0.5;
+        const double determinant = ux * vy - uy * vx;
+        if (std::fabs(determinant) > 1e-8) {
+            const double sxSign = hit == 0 || hit == 3 ? -1.0 : 1.0;
+            const double sySign = hit < 2 ? -1.0 : 1.0;
+            const double px = canvasPoint.x - cx, py = canvasPoint.y - cy;
+            double sx = (px * vy - py * vx) / determinant / sxSign;
+            double sy = (ux * py - uy * px) / determinant / sySign;
+            if (ImGui::GetIO().KeyShift) sx = sy = std::max(0.01, std::max(std::fabs(sx), std::fabs(sy)));
+            sx = std::max(0.01, sx); sy = std::max(0.01, sy);
+            const std::array<std::array<float, 2>, 4> signs = {{{-1, -1}, {1, -1}, {1, 1}, {-1, 1}}};
+            for (int i = 0; i < 4; ++i) {
+                next[i][0] = (float)(cx + signs[i][0] * ux * sx + signs[i][1] * vx * sy);
+                next[i][1] = (float)(cy + signs[i][0] * uy * sx + signs[i][1] * vy * sy);
+            }
+        }
+    } else if (hit < 4) {
+        const int opposite = (hit + 2) % 4;
+        const auto& anchor = pathTransform.dragQuad[opposite];
+        const auto& u0 = pathTransform.dragQuad[(hit + 1) % 4];
+        const auto& v0 = pathTransform.dragQuad[(hit + 3) % 4];
+        const double ux = u0[0] - anchor[0], uy = u0[1] - anchor[1];
+        const double vx = v0[0] - anchor[0], vy = v0[1] - anchor[1];
+        const double px = canvasPoint.x - anchor[0], py = canvasPoint.y - anchor[1];
+        const double determinant = ux * vy - uy * vx;
+        if (std::fabs(determinant) > 1e-8) {
+            double su = (px * vy - py * vx) / determinant, sv = (ux * py - uy * px) / determinant;
+            if (ImGui::GetIO().KeyShift) su = sv = std::max(0.01, std::max(std::fabs(su), std::fabs(sv)));
+            su = std::max(0.01, su); sv = std::max(0.01, sv);
+            next[opposite] = pathTransform.dragQuad[opposite];
+            next[(hit + 1) % 4] = {(float)(anchor[0] + ux * su), (float)(anchor[1] + uy * su)};
+            next[(hit + 3) % 4] = {(float)(anchor[0] + vx * sv), (float)(anchor[1] + vy * sv)};
+            next[hit] = {canvasPoint.x, canvasPoint.y};
+        }
+    } else {
+        const int edge = hit - 4;
+        const auto& a = pathTransform.dragQuad[edge];
+        const auto& b = pathTransform.dragQuad[(edge + 1) % 4];
+        const float tx = b[0] - a[0], ty = b[1] - a[1];
+        const float length = std::hypot(tx, ty);
+        if (length > 1e-8f) {
+            const float nx = -ty / length, ny = tx / length;
+            const float amount = ImGui::GetIO().KeyCtrl ? dx * tx / length + dy * ty / length : dx * nx + dy * ny;
+            const float mx = (ImGui::GetIO().KeyCtrl ? tx / length : nx) * amount;
+            const float my = (ImGui::GetIO().KeyCtrl ? ty / length : ny) * amount;
+            next[edge][0] += mx; next[edge][1] += my;
+            next[(edge + 1) % 4][0] += mx; next[(edge + 1) % 4][1] += my;
+            if (ImGui::GetIO().KeyAlt) {
+                const int opposite = (edge + 2) % 4;
+                next[opposite][0] -= mx; next[opposite][1] -= my;
+                const int other = (edge + 3) % 4;
+                next[other][0] -= mx; next[other][1] -= my;
+            }
+        }
+    }
+    pathTransformApply(next);
+}
 static BezierPath& penTargetPath() {
     if (BezierPath* path = mutablePathDocumentTarget(doc, selectedPath)) return *path;
     return doc.workPath;
@@ -6601,6 +6858,10 @@ static void canvasInput() {
     const bool hovered = ImGui::IsItemHovered();
     const ImVec2 m = io.MousePos;
     const ImVec2 c = toCanvas(m);
+    if (pathTransform.active) {
+        pathTransformPointer(m, c, hovered);
+        return;
+    }
     const bool space = ImGui::IsKeyDown(ImGuiKey_Space) && !io.WantTextInput;
     const bool cropDrawing = tool == T_CROP && dragging && cropDragPart == 9;
     cropState.space = space;
@@ -8074,6 +8335,20 @@ static void drawCanvas() {
         dl->AddCircle(io.MousePos, r + 1, IM_COL32(0, 0, 0, 160), 48, 1.0f);
         if (h < 0.98f) dl->AddCircle(io.MousePos, std::max(1.0f, r * h), IM_COL32(255, 255, 255, 90), 48, 1.0f);   // the solid core
     }
+    if (pathTransform.active) {
+        ImVec2 points[4];
+        for (int i = 0; i < 4; ++i) points[i] = toScreen(pathTransform.quad[i][0], pathTransform.quad[i][1]);
+        dl->AddPolyline(points, 4, C_PINK, ImDrawFlags_Closed, 1.5f);
+        for (int i = 0; i < 4; ++i) {
+            const ImVec2 edge((points[i].x + points[(i + 1) % 4].x) * 0.5f,
+                              (points[i].y + points[(i + 1) % 4].y) * 0.5f);
+            const ImVec2 handles[2] = {points[i], edge};
+            for (const ImVec2& at : handles) {
+                dl->AddRectFilled(ImVec2(at.x - 3.5f, at.y - 3.5f), ImVec2(at.x + 3.5f, at.y + 3.5f), IM_COL32(255, 255, 255, 255));
+                dl->AddRect(ImVec2(at.x - 3.5f, at.y - 3.5f), ImVec2(at.x + 3.5f, at.y + 3.5f), C_PINK);
+            }
+        }
+    }
     dl->PopClipRect();
 }
 
@@ -9413,6 +9688,16 @@ static void cropPresetDropdown(const char* comboId, float width = 148.0f) {
 
 static void optionsBar() {
     BezierPath& activePenPath = penTargetPath();
+    if (pathTransform.active) {
+        ImGui::TextColored(col4(C_PINK), "Free Transform Path");
+        ImGui::SameLine(0, 14);
+        if (ImGui::Button("Commit")) pathTransformFinish(true);
+        ImGui::SameLine(0, 4);
+        if (ImGui::Button("Cancel")) pathTransformFinish(false);
+        ImGui::SameLine(0, 14);
+        ImGui::TextDisabled("Drag handles to scale, rotate, skew or distort; Shift constrains, Ctrl distorts.");
+        return;
+    }
     ImGui::AlignTextToFramePadding();
     {   // the tool: its icon and name
         const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -11292,7 +11577,10 @@ static void menus() {
             } else say("Select at most 1024 x 1024 pixels to define a pattern");
         }
         ImGui::Separator();
-        if (item("Free Transform...", "Ctrl+T")) openDlg(D_TRANSFORM);
+        if (item("Free Transform...", "Ctrl+T")) {
+            if (tool == T_PEN && (penMode() == PN_PATHSEL || penMode() == PN_DIRECT)) pathTransformBegin();
+            else openDlg(D_TRANSFORM);
+        }
         if (item("Flip Horizontal")) { remember("Flip"); flipLayer(doc, true); changed(); }
         if (item("Flip Vertical")) { remember("Flip"); flipLayer(doc, false); changed(); }
         ImGui::Separator();
@@ -11609,6 +11897,12 @@ static void typePreferencesDialog(){
 // ---------- keys (Photoshop's) ----------
 static void keys() {
     ImGuiIO& io = ImGui::GetIO();
+    if (pathTransform.active) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) pathTransformFinish(false);
+        else if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))
+            pathTransformFinish(true);
+        return;
+    }
     if (io.WantTextInput || dlgOpen) return;
     const bool ctrl = io.KeyCtrl, shift = io.KeyShift, alt = io.KeyAlt;
     auto k = [](ImGuiKey key) { return ImGui::IsKeyPressed(key, false); };
@@ -11632,7 +11926,10 @@ static void keys() {
         else if (k(ImGuiKey_D)) { remember("Deselect"); deselect(); }
         else if (k(ImGuiKey_I)) { if (shift) { remember("Inverse"); invertSel(doc); selChanged(); } else if (alt) openDlg(D_IMGSIZE); else { remember("Invert"); Work o = getWork(doc), r = o; adjInvert(r); putWork(doc, o, r); changed(); } }
         else if (k(ImGuiKey_C) && alt) openDlg(D_CANVAS);
-        else if (k(ImGuiKey_T)) openDlg(D_TRANSFORM);
+        else if (k(ImGuiKey_T)) {
+            if (tool == T_PEN && (penMode() == PN_PATHSEL || penMode() == PN_DIRECT)) pathTransformBegin();
+            else openDlg(D_TRANSFORM);
+        }
         else if (k(ImGuiKey_R) && alt) { if (doc.hasSel() || doc.cur().hasMask) openDlg(D_REFINE); }
         else if (k(ImGuiKey_J)) { remember("Duplicate"); duplicateLayer(doc); changed(); }
         else if (k(ImGuiKey_G) && alt) toggleClip();   // Alt+Ctrl+G: Create / Release Clipping Mask
@@ -12075,7 +12372,7 @@ void script(const std::string& what) {
                 path.knots.size(), path.closed, penCurveFit);
         return;
     }
-    if (what == "paths" || what == "paths-transform" || what == "vector-mask") {
+    if (what == "paths" || what == "paths-transform" || what == "paths-transform-gesture" || what == "vector-mask") {
         noDoc = false;
         doc = newDoc(640, 420, true); hist = History();
         selectPathsPanel = what != "vector-mask";
@@ -12156,6 +12453,27 @@ void script(const std::string& what) {
                 saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), doc.workPath.size(), mergedPath, copiedPath, background.hasVectorMask,
                 Toolbar::label(Toolbar::current()), noDoc ? 0 : 1);
         if (what == "paths-transform") { doc.workPath.clear(); selectedPath = "Path 1"; openDlg(D_TRANSFORM); }
+        if (what == "paths-transform-gesture") {
+            selectedPath = "Path 1";
+            const BezierPath* beforeTarget = pathDocumentTarget(doc, selectedPath);
+            const BezierPath before = beforeTarget ? *beforeTarget : BezierPath{};
+            pathTransformBegin();
+            const std::array<std::array<float, 2>, 4> quad = {{{100, 105}, {535, 85}, {550, 325}, {80, 325}}};
+            const bool previewed = pathTransformApply(quad);
+            const BezierPath* previewTarget = pathDocumentTarget(doc, selectedPath);
+            const BezierPath preview = previewTarget ? *previewTarget : BezierPath{};
+            pathTransformFinish(true);
+            hist.doUndo(doc); changed(); selChanged();
+            const BezierPath* undoTarget = pathDocumentTarget(doc, selectedPath);
+            const bool undone = undoTarget && penPathSignature(*undoTarget) == penPathSignature(before);
+            hist.doRedo(doc); changed(); selChanged();
+            const BezierPath* redoTarget = pathDocumentTarget(doc, selectedPath);
+            const bool redone = redoTarget && penPathSignature(*redoTarget) == penPathSignature(preview);
+            pathTransformBegin();
+            const bool transformed = pathTransformApply(quad);
+            fprintf(stderr, "path-transform: preview=%d; undo=%d; redo=%d; handles=%d\n",
+                    previewed, undone, redone, transformed);
+        }
         return;
     }
     if (what == "area") {

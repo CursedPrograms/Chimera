@@ -550,6 +550,27 @@ static bool pathTransformMovesAnchorsAndHandlesAroundItsCenter() {
            !App::transformPath(empty, 1, 1, 0);
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/transform_tool/commit.rs path.transform quad)
+static bool pathTransformQuadMapsBezierControlsAndRejectsFolds() {
+    BezierPath source = rectangularPath(10, 10, 30, 20);
+    source[0].knots[0].ox = 15; source[0].knots[0].oy = 12;
+    BezierPath affine;
+    const std::array<std::array<float, 2>, 4> scaled = {{{20, 30}, {60, 30}, {60, 50}, {20, 50}}};
+    if (!App::transformPathQuad(source, scaled, affine) ||
+        std::fabs(affine[0].knots[0].ax - 20) > 0.001f || std::fabs(affine[0].knots[0].ay - 30) > 0.001f ||
+        std::fabs(affine[0].knots[0].ox - 30) > 0.001f || std::fabs(affine[0].knots[0].oy - 34) > 0.001f) return false;
+    BezierPath perspective;
+    const std::array<std::array<float, 2>, 4> distorted = {{{10, 10}, {50, 10}, {45, 40}, {15, 40}}};
+    if (!App::transformPathQuad(source, distorted, perspective) ||
+        std::fabs(perspective[0].knots[0].ax - 10) > 0.001f || std::fabs(perspective[0].knots[1].ax - 50) > 0.001f ||
+        std::fabs(perspective[0].knots[2].ay - 40) > 0.001f) return false;
+    const BezierPath before = perspective;
+    const std::array<std::array<float, 2>, 4> folded = {{{10, 10}, {50, 40}, {50, 10}, {10, 40}}};
+    return !App::transformPathQuad(source, folded, perspective) &&
+           perspective[0].knots[0].ax == before[0].knots[0].ax &&
+           !App::transformPathQuad({}, scaled, affine);
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee and anchor drag)
 static bool directSelectionMarqueePicksAndMovesAnchors() {
     BezierPath path = rectangularPath(2, 2, 20, 20);
@@ -3431,6 +3452,7 @@ int runSelfTests() {
         {"Path components can be arranged as units", pathComponentsCanBeArrangedAsUnits},
         {"Selected path components align and distribute", selectedPathComponentsAlignAndDistribute},
         {"Path transform moves anchors and handles around its center", pathTransformMovesAnchorsAndHandlesAroundItsCenter},
+        {"Path transform quad maps Bezier controls and rejects folds", pathTransformQuadMapsBezierControlsAndRejectsFolds},
         {"Direct Selection marquee picks and moves anchors", directSelectionMarqueePicksAndMovesAnchors},
         {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},
