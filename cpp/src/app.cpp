@@ -3428,6 +3428,7 @@ static int penSub = -1;                 // the subpath being drawn (open), -1 no
 static int penGrabSub = -1, penGrabKnot = -1, penGrabPart = 0;   // dragging: 0 anchor, 1 in handle, 2 out handle, 3 the whole subpath
 static std::vector<float> penFree;      // the Freeform Pen's points as it's dragged
 static float penStrokeWidth = 4;
+static int penPathOperation = PATH_COMBINE;
 // a knot's handles made smooth from its neighbours (Catmull-Rom: the Curvature Pen's way)
 static void smoothKnot(Subpath& sp, int i) {
     const int n = (int)sp.knots.size();
@@ -3482,7 +3483,7 @@ static void penSplit(Subpath& sp, int i, float t) {
     sp.knots.insert(sp.knots.begin() + i + 1, m);
 }
 static std::vector<uint8_t> pathSelection(const BezierPath& path, int width, int height) {
-    std::vector<float> cov; polygonsCoverage(flattenPath(path), width, height, cov);
+    std::vector<float> cov; pathCoverage(path, width, height, cov);
     std::vector<uint8_t> m(cov.size()); for (size_t i = 0; i < cov.size(); ++i) m[i] = to8(cov[i]);
     return m;
 }
@@ -5412,7 +5413,12 @@ static void canvasInput() {
                     remember("Move Anchor"); penGrabSub = sb; penGrabKnot = kn; penGrabPart = 0; break;
                 }
                 remember(pm == PN_CURVE ? "Curvature Pen" : "Pen");
-                if (penSub < 0 || penSub >= (int)doc.workPath.size()) { doc.workPath.push_back(Subpath()); penSub = (int)doc.workPath.size() - 1; }
+                if (penSub < 0 || penSub >= (int)doc.workPath.size()) {
+                    Subpath subpath;
+                    subpath.op = doc.workPath.empty() ? PATH_COMBINE : penPathOperation;
+                    doc.workPath.push_back(std::move(subpath));
+                    penSub = (int)doc.workPath.size() - 1;
+                }
                 Subpath& sp = doc.workPath[penSub];
                 Knot k; k.ax = k.ix = k.ox = c.x; k.ay = k.iy = k.oy = c.y;
                 sp.knots.push_back(k);
@@ -8372,6 +8378,11 @@ static void optionsBar() {
         break;
     case T_PEN: {
         const bool any = !doc.workPath.empty();
+        // after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen.rs path_operations_menu)
+        const char* pathOperations[] = {"Combine Shapes", "Subtract Front Shape", "Intersect Shape Areas", "Exclude Overlapping Shapes"};
+        ImGui::SetNextItemWidth(190);
+        ImGui::Combo("Path operation", &penPathOperation, pathOperations, IM_ARRAYSIZE(pathOperations));
+        ImGui::SameLine(0, 14);
         ImGui::BeginDisabled(!any);
         if (ImGui::Button("Make Selection")) openPathSelectionDialog("work");
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Ctrl+Enter");
@@ -10141,20 +10152,29 @@ void script(const std::string& what) {
         std::vector<float> tracedCoverage(doc.sel.size());
         for (size_t i = 0; i < doc.sel.size(); ++i) tracedCoverage[i] = doc.sel[i] / 255.0f;
         const BezierPath traced = VectorTrace::traceMask(tracedCoverage, doc.w, doc.h, 0, 2);
-        if (!traced.empty()) doc.workPath = traced;
-        std::vector<bool> closed = {sp.closed};
+        Subpath accessory; accessory.closed = true; accessory.op = PATH_COMBINE;
+        accessory.knots = {
+            knot(45, 45, 45, 45, 45, 45, false),
+            knot(95, 45, 95, 45, 95, 45, false),
+            knot(95, 95, 95, 95, 95, 95, false),
+            knot(45, 95, 45, 95, 45, 95, false),
+        };
+        doc.workPath = traced.empty() ? BezierPath{sp} : traced;
+        doc.workPath.push_back(std::move(accessory));
+        std::vector<bool> closed;
+        for (const Subpath& subpath : doc.workPath) closed.push_back(subpath.closed);
         std::vector<float> coverage;
-        polylinesStroke(flattenPath(BezierPath{sp}), closed, 5, doc.w, doc.h, coverage);
+        polylinesStroke(flattenPath(doc.workPath), closed, 5, doc.w, doc.h, coverage);
         const std::vector<uint8_t> savedSelection = doc.sel;
         doc.sel.resize(coverage.size());
         for (size_t i = 0; i < coverage.size(); ++i) doc.sel[i] = to8(coverage[i]);
         fillSelection(doc, fg, 1, BM_Normal);
-        doc.sel = pathSelection(BezierPath{sp});
+        doc.sel = pathSelection(doc.workPath);
         fillSelection(doc, fg, 1, BM_Normal);
         doc.sel = savedSelection;
         selChanged(); changed(); fitNext = true;
-        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; fill and stroke rendered; visible=%d\n",
-                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), noDoc ? 0 : 1);
+        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; combined %zu paths; fill and stroke rendered; visible=%d\n",
+                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), doc.workPath.size(), noDoc ? 0 : 1);
         return;
     }
     if (what == "area") {

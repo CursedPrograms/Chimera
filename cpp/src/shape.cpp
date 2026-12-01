@@ -219,6 +219,40 @@ void polygonsCoverage(const std::vector<std::vector<float>>& polys, int w, int h
         }
     for (auto& v : cov) v = std::min(v, 1.0f);
 }
+
+// after PhotoCraft (crates/doc/src/vector.rs PathOp): join subpaths into components, then combine their coverage.
+void pathCoverage(const BezierPath& path, int w, int h, std::vector<float>& cov) {
+    cov.assign(w > 0 && h > 0 ? (size_t)w * h : 0, 0.0f);
+    if (w <= 0 || h <= 0) return;
+
+    bool hasComponent = false;
+    for (size_t start = 0; start < path.size();) {
+        size_t end = start + 1;
+        while (end < path.size() && path[end].op == PATH_JOIN) ++end;
+
+        std::vector<std::vector<float>> polygons;
+        for (size_t i = start; i < end; ++i) {
+            auto flattened = flattenPath(BezierPath{path[i]});
+            if (!flattened.empty()) polygons.push_back(std::move(flattened.front()));
+        }
+        std::vector<float> component;
+        polygonsCoverage(polygons, w, h, component);
+        const int op = path[start].op;
+        for (size_t i = 0; i < cov.size(); ++i) {
+            const float a = cov[i], b = component[i];
+            if (!hasComponent || op == PATH_COMBINE || op < PATH_COMBINE || op > PATH_EXCLUDE || op == PATH_JOIN)
+                cov[i] = a + b - a * b;
+            else if (op == PATH_SUBTRACT)
+                cov[i] = a * (1.0f - b);
+            else if (op == PATH_INTERSECT)
+                cov[i] = a * b;
+            else
+                cov[i] = a * (1.0f - b) + b * (1.0f - a);
+        }
+        hasComponent = true;
+        start = end;
+    }
+}
 static void fillCoverage(const std::vector<float>& p, int w, int h, std::vector<float>& cov) { polygonsCoverage({p}, w, h, cov); }
 
 // the outline's stroke: how close each pixel is to the outline, against half the width (a soft pixel edge)
@@ -254,10 +288,10 @@ void polylinesStroke(const std::vector<std::vector<float>>& lines, const std::ve
 }
 
 void shapeCoverage(const Shape& s, int w, int h, std::vector<float>& fill, std::vector<float>& stroke) {
-    if (s.kind == SHAPE_PATH) {   // every subpath: filled even-odd (holes), stroked as drawn
+    if (s.kind == SHAPE_PATH) {   // components combine by PathOp; each joined component fills even-odd
         const auto polys = flattenPath(s.path);
         std::vector<bool> closed; for (const auto& sp : s.path) closed.push_back(sp.closed);
-        if (s.fillOn) polygonsCoverage(polys, w, h, fill); else fill.assign((size_t)w * h, 0.0f);
+        if (s.fillOn) pathCoverage(s.path, w, h, fill); else fill.assign((size_t)w * h, 0.0f);
         if (s.strokeOn) polylinesStroke(polys, closed, s.strokeWidth, w, h, stroke); else stroke.clear();
         return;
     }

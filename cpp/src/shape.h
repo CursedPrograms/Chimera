@@ -18,6 +18,8 @@ using BezierPath = std::vector<Subpath>;
 std::vector<std::vector<float>> flattenPath(const BezierPath& p);
 // coverage of polygons, even-odd (holes), anti-aliased, over a w x h canvas
 void polygonsCoverage(const std::vector<std::vector<float>>& polys, int w, int h, std::vector<float>& cov);
+// coverage of path components combined by each component's PathOp
+void pathCoverage(const BezierPath& path, int w, int h, std::vector<float>& cov);
 // a stroke along polylines (closed ones round), width centred, over a w x h canvas
 void polylinesStroke(const std::vector<std::vector<float>>& lines, const std::vector<bool>& closed, float width, int w, int h, std::vector<float>& cov);
 const char* shapeName(int k);   // "Rectangle"...

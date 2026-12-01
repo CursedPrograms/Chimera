@@ -242,6 +242,27 @@ static bool canvasPathContextHitUsesOutlineAndScreenTolerance() {
            !App::pathContextHit(open, 5, 0, 0, 2);
 }
 
+// after PhotoCraft (crates/doc/src/vector.rs PathOp): component operations preserve holes and overlap semantics.
+static bool pathComponentsRespectBooleanOperations() {
+    BezierPath base = rectangularPath(2, 2, 20, 20);
+    BezierPath overlap = rectangularPath(10, 10, 28, 28);
+    std::vector<float> coverage;
+    base[0].op = PATH_COMBINE;
+    overlap[0].op = PATH_SUBTRACT;
+    pathCoverage({base[0], overlap[0]}, 32, 32, coverage);
+    if (coverage[5 * 32 + 5] < 0.99f || coverage[15 * 32 + 15] > 0.01f) return false;
+    overlap[0].op = PATH_INTERSECT;
+    pathCoverage({base[0], overlap[0]}, 32, 32, coverage);
+    if (coverage[15 * 32 + 15] < 0.99f || coverage[5 * 32 + 5] > 0.01f) return false;
+    overlap[0].op = PATH_EXCLUDE;
+    pathCoverage({base[0], overlap[0]}, 32, 32, coverage);
+    if (coverage[5 * 32 + 5] < 0.99f || coverage[15 * 32 + 15] > 0.01f || coverage[25 * 32 + 25] < 0.99f) return false;
+    BezierPath ring = {base[0], rectangularPath(6, 6, 16, 16)[0]};
+    ring[1].op = PATH_JOIN;
+    pathCoverage(ring, 32, 32, coverage);
+    return coverage[5 * 32 + 5] > 0.99f && coverage[10 * 32 + 10] < 0.01f;
+}
+
 static bool customShapePresetLibraryPersistsNamedPaths() {
     const std::filesystem::path file = std::filesystem::temp_directory_path() / "chimera-custom-shapes-selftest.chimera";
     const std::vector<App::CustomShapePreset> source = {
@@ -2921,6 +2942,7 @@ int runSelfTests() {
         {"Make Selection dialog rendering and operations", pathSelectionDialogRenderingAndOperations},
         {"Custom shape presets fit and preserve Bezier geometry", customShapePresetsFitAndPreserveBezierGeometry},
         {"Canvas path context hit follows outline and zoom", canvasPathContextHitUsesOutlineAndScreenTolerance},
+        {"Path components respect boolean operations", pathComponentsRespectBooleanOperations},
         {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},
         {"Stroke Path pressure tapers both ends", pathStrokeDialogPressureTapersBothEnds},
