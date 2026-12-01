@@ -42,6 +42,7 @@ bool cropRestoreFrameState(bool& pending, bool& dismissed, std::array<float,4>& 
 bool typeMoveWordCaret(ImGuiInputTextState* state, const std::string& text, int cursor, int anchor, bool hadSelection, bool forward, bool extend);
 bool typeWordNavigationShortcut(bool ctrl, bool alt, bool shift, bool mac, bool super);
 bool typeDocumentNavigationShortcut(bool ctrl, bool alt, bool mac, bool super);
+bool pathSelectionCombine(Doc& target, const BezierPath& path, float feather, bool antiAliased, int mode);
 bool typePrepareModifiedDelete(ImGuiInputTextState* state, const std::string& text, bool backspace, bool ctrl, bool alt, bool mac, bool super);
 bool typeApplyClickSelection(ImGuiInputTextState* state, const std::string& text, unsigned count);
 unsigned typeNextClickCount(unsigned previous, unsigned imguiCount);
@@ -191,6 +192,44 @@ static bool namedPathCommandsFollowPhotoshopRules() {
     if (!deletePath(d, "Cutout", err) || !d.paths.empty() || !d.clippingPath.name.empty()) return false;
     return !deletePath(d, "not there", err) && !saveWorkPath(d, "work", err) &&
            setClippingPath(d, "Cutout", 0, err) == false;
+}
+
+static BezierPath rectangularPath(float x0, float y0, float x1, float y1) {
+    Subpath subpath; subpath.closed = true;
+    const std::array<std::array<float, 2>, 4> points = {{{x0,y0}, {x1,y0}, {x1,y1}, {x0,y1}}};
+    for (const auto& point : points) {
+        Knot knot; knot.ax = knot.ix = knot.ox = point[0]; knot.ay = knot.iy = knot.oy = point[1];
+        subpath.knots.push_back(knot);
+    }
+    return {subpath};
+}
+
+// after PhotoCraft (crates/engine/src/cmd/vector_cmds/paths.rs path_to_selection)
+static bool pathSelectionDialogRenderingAndOperations() {
+    const BezierPath path = rectangularPath(4, 4, 12, 12);
+    Doc d = newDoc(16, 16, false);
+    if (!App::pathSelectionCombine(d, path, 0, false, 0)) return false;
+    const std::vector<uint8_t> fresh = d.sel;
+    if (fresh.empty() || std::any_of(fresh.begin(), fresh.end(), [](uint8_t v) { return v != 0 && v != 255; })) return false;
+    Doc antiAliased = newDoc(16, 16, false);
+    if (!App::pathSelectionCombine(antiAliased, rectangularPath(4.25f, 4.25f, 12.25f, 12.25f), 0, true, 0) ||
+        std::none_of(antiAliased.sel.begin(), antiAliased.sel.end(), [](uint8_t v) { return v > 0 && v < 255; })) return false;
+    d.sel.assign((size_t)d.w * d.h, 0);
+    for (int y = 0; y < d.h; ++y) for (int x = 0; x < 8; ++x) d.sel[(size_t)y * d.w + x] = 255;
+    auto area = [](const std::vector<uint8_t>& selection) {
+        return std::accumulate(selection.begin(), selection.end(), 0);
+    };
+    const int baseArea = area(d.sel);
+    if (!App::pathSelectionCombine(d, path, 0, true, 1) || area(d.sel) <= baseArea) return false;
+    d.sel.assign((size_t)d.w * d.h, 0);
+    for (int y = 0; y < d.h; ++y) for (int x = 0; x < 8; ++x) d.sel[(size_t)y * d.w + x] = 255;
+    if (!App::pathSelectionCombine(d, path, 0, true, 2) || area(d.sel) >= baseArea) return false;
+    d.sel.assign((size_t)d.w * d.h, 0);
+    for (int y = 0; y < d.h; ++y) for (int x = 0; x < 8; ++x) d.sel[(size_t)y * d.w + x] = 255;
+    if (!App::pathSelectionCombine(d, path, 0, true, 3) || area(d.sel) >= area(fresh)) return false;
+    if (!App::pathSelectionCombine(d, path, 2, true, 0) ||
+        std::none_of(d.sel.begin(), d.sel.end(), [](uint8_t v) { return v > 0 && v < 255; })) return false;
+    return !App::pathSelectionCombine(d, path, -1, true, 0);
 }
 
 // A deep knockout replaces the previous stack composite with the Background before drawing its pixels.
@@ -2652,6 +2691,7 @@ int runSelfTests() {
         {"nested group project round trip", nestedGroupRoundTrip},
         {"named paths and work path project round trip", namedPathsAndWorkPathSurviveProjectRoundTrip},
         {"named path save, duplicate, rename, delete and clipping", namedPathCommandsFollowPhotoshopRules},
+        {"Make Selection dialog rendering and operations", pathSelectionDialogRenderingAndOperations},
         {"deep knockout uses the Background floor", deepKnockoutUsesBackgroundFloor},
         {"partial pass-through group isolates adjustments", partialPassThroughGroupIsIsolated},
         {"group knockout uses composite shape", groupKnockoutUsesItsCompositeShape},

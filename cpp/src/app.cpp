@@ -247,6 +247,7 @@ static int selMode = SEL_NEW; static float selFeather = 0;
 static std::string selectedPath = "work";
 static float pathPanelStrokeWidth = 4.0f;
 static bool selectPathsPanel = false;
+static std::string pathDialogName = "work";
 static int tolerance = 32; static bool contiguous = true, sampleAll = false; static float bucketOpacity = 1.0f;
 
 // view: canvas pixel (x, y) is at screen origin + (x, y) * zoom
@@ -850,7 +851,7 @@ static void clearSelection() {
 enum Dlg { D_NONE, D_NEW, D_IMGSIZE, D_CANVAS, D_BC, D_HS, D_BW, D_CURVES, D_LEVELS, D_GAUSS, D_BOX, D_NOISE, D_FEATHER, D_GROW, D_THRESH, D_RENAME, D_ABOUT, D_TRANSFORM, D_REFINE,
           D_UNSHARP, D_HIGHPASS, D_TWIRL, D_PINCH, D_SPHERIZE, D_WAVE, D_RIPPLE, D_POLAR, D_MOSAIC, D_EMBOSS,   // previewed filters
           D_MOTION, D_RADIAL, D_MEDIAN, D_CRYSTAL, D_POINTIL,
-          D_EXPAND, D_CONTRACT, D_SMOOTH, D_BORDER };
+          D_EXPAND, D_CONTRACT, D_SMOOTH, D_BORDER, D_PATHSEL };
 static int dlg = D_NONE; static bool dlgOpen = false;
 static Doc dlgBackup; static Work dlgOrig; static bool dlgPreview = true, dlgDirty = false;
 static float p[8]; static bool pb[3]; static int pi[4];
@@ -863,6 +864,8 @@ static bool dlgOpening = false;                    // a --capture script presses
 static std::vector<float> rfSrc, rfRgb, rfOut; static RefineCache rfCache;
 
 static bool needsTarget(int d) { return (d >= D_BC && d <= D_THRESH && d != D_FEATHER && d != D_GROW) || (d >= D_UNSHARP && d <= D_POINTIL); }
+static const BezierPath* pathDocumentTarget(const Doc& source, const std::string& name);
+bool pathSelectionCombine(Doc& target, const BezierPath& path, float feather, bool antiAliased, int mode);
 
 static void openDlg(int d) {
     if (needsTarget(d) && !doc.cur().visible) { say("The layer is hidden"); }
@@ -896,6 +899,7 @@ static void openDlg(int d) {
     case D_EXPAND: case D_CONTRACT: p[0] = 4; break;
     case D_SMOOTH: pi[0] = 4; break;
     case D_BORDER: p[0] = 8; break;
+    case D_PATHSEL: p[0] = 0; pb[0] = true; pi[0] = SEL_NEW; break;
     case D_LEVELS: p[0] = 0; p[1] = 255; p[2] = 1; p[3] = 0; p[4] = 255; break;
     case D_CURVES: for (int c = 0; c < 4; ++c) { cx[c] = {0, 1}; cy[c] = {0, 1}; } curveCh = 0; break;
     case D_BW: { const float def[6] = {40, 60, 40, 60, 20, 80}; memcpy(bwW, def, sizeof def); break; }
@@ -925,6 +929,12 @@ static void openDlg(int d) {
     }
     if (needsTarget(d)) { dlgBackup = doc; dlgOrig = getWork(doc); }
     dlgOpening = true;                           // opened by drawDialog: a popup opened inside a menu gets the menu's ID and never shows
+}
+
+static void openPathSelectionDialog(const std::string& name) {
+    if (!pathDocumentTarget(doc, name)) { say("Select a path first"); return; }
+    pathDialogName = name;
+    openDlg(D_PATHSEL);
 }
 
 static RefineParams refineParams() { RefineParams r; r.radius = p[0]; r.smart = pb[0]; r.smooth = p[1]; r.feather = p[2]; r.contrast = p[3]; r.shift = p[4]; return r; }
@@ -1105,7 +1115,7 @@ static void drawDialog() {
                             "Levels", "Gaussian Blur", "Box Blur", "Add Noise", "Feather Selection", "Grow / Shrink Selection", "Threshold", "Rename Layer", "About Chimera", "Free Transform", "Select and Mask",
                             "Unsharp Mask", "High Pass", "Twirl", "Pinch", "Spherize", "Wave", "Ripple", "Polar Coordinates", "Mosaic", "Emboss",
                             "Motion Blur", "Radial Blur", "Median", "Crystallize", "Pointillize",
-                            "Expand Selection", "Contract Selection", "Smooth Selection", "Border Selection"};
+                            "Expand Selection", "Contract Selection", "Smooth Selection", "Border Selection", "Make Selection"};
     if (dlg == D_REFINE) {   // beside the canvas, so the edge stays in view
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - 340, vp->Pos.y + 90), ImGuiCond_Appearing, ImVec2(1, 0));
@@ -1244,6 +1254,21 @@ static void drawDialog() {
     case D_CONTRACT: ImGui::SliderFloat("Contract by (px)", &p[0], 1, 500, "%.0f", ImGuiSliderFlags_Logarithmic); break;
     case D_SMOOTH: ImGui::SliderInt("Sample radius (px)", &pi[0], 1, 500); break;
     case D_BORDER: ImGui::SliderFloat("Width (px)", &p[0], 1, 200, "%.0f", ImGuiSliderFlags_Logarithmic); break;
+    case D_PATHSEL: {
+        ImGui::SeparatorText("Rendering");
+        ch |= ImGui::SliderFloat("Feather Radius", &p[0], 0, 250, "%.1f px");
+        ch |= ImGui::Checkbox("Anti-aliased", &pb[0]);
+        ImGui::SeparatorText("Operation");
+        const char* operations[] = {"New Selection", "Add to Selection", "Subtract from Selection", "Intersect with Selection"};
+        const bool hasSelection = doc.hasSel();
+        if (!hasSelection) pi[0] = SEL_NEW;
+        for (int i = 0; i < 4; ++i) {
+            ImGui::BeginDisabled(i != SEL_NEW && !hasSelection);
+            ch |= ImGui::RadioButton(operations[i], &pi[0], i);
+            ImGui::EndDisabled();
+        }
+        break;
+    }
     case D_REFINE: {
         const char* views[] = {"Overlay", "On Black", "On White", "Black & White", "On Layers"};
         ch |= ImGui::Combo("View", &pi[0], views, 5);
@@ -1303,6 +1328,17 @@ static void drawDialog() {
         case D_CONTRACT: remember("Contract"); selContract(doc, p[0]); selChanged(); break;
         case D_SMOOTH: remember("Smooth"); selSmooth(doc, pi[0]); selChanged(); break;
         case D_BORDER: remember("Border"); selBorder(doc, p[0]); selChanged(); break;
+        case D_PATHSEL: {
+            const BezierPath* target = pathDocumentTarget(doc, pathDialogName);
+            if (!target) { say("The path no longer exists"); closeDlg(false); ImGui::PopItemWidth(); ImGui::EndPopup(); return; }
+            remember("Make Selection");
+            if (!pathSelectionCombine(doc, *target, p[0], pb[0], pi[0])) {
+                say("Could not make a selection from this path");
+                closeDlg(false); ImGui::PopItemWidth(); ImGui::EndPopup(); return;
+            }
+            selChanged();
+            break;
+        }
         case D_RENAME: remember("Rename"); doc.cur().name = renameBuf; break;
         case D_REFINE: refineApply(); break;
         }
@@ -3297,10 +3333,33 @@ static void penSplit(Subpath& sp, int i, float t) {
     a.ox = p01x; a.oy = p01y; b.ix = p23x; b.iy = p23y;
     sp.knots.insert(sp.knots.begin() + i + 1, m);
 }
-static std::vector<uint8_t> pathSelection(const BezierPath& path) {
-    std::vector<float> cov; polygonsCoverage(flattenPath(path), doc.w, doc.h, cov);
+static std::vector<uint8_t> pathSelection(const BezierPath& path, int width, int height) {
+    std::vector<float> cov; polygonsCoverage(flattenPath(path), width, height, cov);
     std::vector<uint8_t> m(cov.size()); for (size_t i = 0; i < cov.size(); ++i) m[i] = to8(cov[i]);
     return m;
+}
+static std::vector<uint8_t> pathSelection(const BezierPath& path) { return pathSelection(path, doc.w, doc.h); }
+static const BezierPath* pathDocumentTarget(const Doc& source, const std::string& name) {
+    if (name == "work") return source.workPath.empty() ? nullptr : &source.workPath;
+    const auto found = std::find_if(source.paths.begin(), source.paths.end(),
+                                    [&](const NamedPath& path) { return path.name == name; });
+    return found == source.paths.end() ? nullptr : &found->path;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/vector_cmds/paths.rs path_to_selection)
+bool pathSelectionCombine(Doc& target, const BezierPath& path, float feather, bool antiAliased, int mode) {
+    if (path.empty() || !std::isfinite(feather) || feather < 0 || feather > 250 ||
+        mode < SEL_NEW || mode > SEL_AND || target.w <= 0 || target.h <= 0) return false;
+    std::vector<uint8_t> shape = pathSelection(path, target.w, target.h);
+    if (shape.size() != (size_t)target.w * target.h) return false;
+    if (!antiAliased) for (uint8_t& value : shape) value = value >= 128 ? 255 : 0;
+    const std::vector<uint8_t> oldSelection = std::move(target.sel);
+    target.sel = std::move(shape);
+    if (feather > 0) featherSel(target, feather);
+    shape = std::move(target.sel);
+    target.sel = oldSelection;
+    combineSel(target, std::move(shape), mode);
+    return true;
 }
 static std::vector<uint8_t> pathSelection() { return pathSelection(doc.workPath); }
 static void penFinishSubpath() { penSub = -1; }
@@ -7875,7 +7934,7 @@ static void optionsBar() {
     case T_PEN: {
         const bool any = !doc.workPath.empty();
         ImGui::BeginDisabled(!any);
-        if (ImGui::Button("Make Selection")) { combineSel(doc, pathSelection(), SEL_NEW); selChanged(); say("The path made a selection"); }
+        if (ImGui::Button("Make Selection")) openPathSelectionDialog("work");
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Ctrl+Enter");
         ImGui::SameLine(); if (ImGui::Button("Fill Path")) {
             if (!pixelLayer()) say("Fill Path paints a layer's pixels");
@@ -8681,10 +8740,15 @@ static void pathsPanel(float height) {
             const ImVec2 at = ImGui::GetCursorScreenPos();
             const float width = ImGui::GetContentRegionAvail().x;
             const bool active = selectedPath == (isWork ? "work" : name);
-            if (ImGui::InvisibleButton("row", ImVec2(width, 42))) selectedPath = isWork ? "work" : name;
+            const bool rowClicked = ImGui::InvisibleButton("row", ImVec2(width, 42));
             const bool doubleClick = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
             if (active) ImGui::GetWindowDrawList()->AddRectFilled(at, ImVec2(at.x + width, at.y + 42), IM_COL32(0x16, 0x30, 0x40, 255));
             const ImVec2 thumb0(at.x + 7, at.y + 6), thumb1(at.x + 44, at.y + 36);
+            const std::string pathKey = isWork ? "work" : name;
+            const bool controlClickOnThumbnail = rowClicked && ImGui::GetIO().KeyCtrl &&
+                ImRect(thumb0, thumb1).Contains(ImGui::GetIO().MousePos);
+            if (controlClickOnThumbnail) openPathSelectionDialog(pathKey);
+            else if (rowClicked) selectedPath = pathKey;
             ImGui::GetWindowDrawList()->AddRectFilled(thumb0, thumb1, C_WELL);
             const float scale = std::min((thumb1.x - thumb0.x - 4) / std::max(1, doc.w),
                                          (thumb1.y - thumb0.y - 4) / std::max(1, doc.h));
@@ -9255,7 +9319,7 @@ static void keys() {
     }
     if (k(ImGuiKey_Delete) || k(ImGuiKey_Backspace)) { clearSelection(); return; }
     if (tool == T_PEN && (k(ImGuiKey_Enter) || k(ImGuiKey_KeypadEnter))) {
-        if (ctrl && !doc.workPath.empty()) { combineSel(doc, pathSelection(), SEL_NEW); selChanged(); } else penFinishSubpath();
+        if (ctrl && !doc.workPath.empty()) openPathSelectionDialog("work"); else penFinishSubpath();
         return;
     }
     if (k(ImGuiKey_Enter) && poly.size() >= 6) { finishShape(shapePolygon(doc, poly), selMode, "Polygonal Lasso"); poly.clear(); return; }
