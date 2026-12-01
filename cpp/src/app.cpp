@@ -3580,6 +3580,39 @@ static void smoothAll(Subpath& sp) {
     for (Knot& knot : sp.knots) knot.smooth = true;
     refreshCurvaturePath(sp);
 }
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/curvature.rs curvature_hit)
+bool hitCurvatureAnchor(const BezierPath& path, float x, float y, float viewZoom, int& subpath, int& knot) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(viewZoom) || viewZoom <= 0) return false;
+    float best = 6.0f / viewZoom;
+    bool found = false;
+    for (int s = 0; s < (int)path.size(); ++s)
+        for (int k = 0; k < (int)path[s].knots.size(); ++k) {
+            const Knot& anchor = path[s].knots[k];
+            const float distance = std::hypot(anchor.ax - x, anchor.ay - y);
+            if (distance < best) {
+                best = distance;
+                subpath = s;
+                knot = k;
+                found = true;
+            }
+        }
+    return found;
+}
+
+// after PhotoCraft (crates/vector/src/edit.rs toggle_curvature_point)
+bool toggleCurvaturePathPoint(Subpath& sp, int index) {
+    if (index < 0 || index >= (int)sp.knots.size()) return false;
+    Knot& knot = sp.knots[index];
+    if (knot.smooth) {
+        knot.ix = knot.ox = knot.ax;
+        knot.iy = knot.oy = knot.ay;
+        knot.smooth = false;
+    } else {
+        knot.smooth = true;
+    }
+    refreshCurvaturePath(sp);
+    return true;
+}
 // what's under the mouse: an anchor or a handle (part 0/1/2), within px screen pixels
 static bool penHit(const BezierPath& path, ImVec2 c, float px, float viewZoom, int& sub, int& knot, int& part, bool handles) {
     for (int s2 = (int)path.size() - 1; s2 >= 0; --s2)
@@ -6045,6 +6078,14 @@ static void canvasInput() {
                     if (sp.knots.size() >= 2 && std::hypot(sp.knots[0].ax - c.x, sp.knots[0].ay - c.y) * zoom <= 8) {   // on the first: closed
                         remember("Close Path"); sp.closed = true; if (pm == PN_CURVE) refreshCurvaturePath(sp); penSub = -1; dragging = false; changed(); break;
                     }
+                }
+                if (pm == PN_CURVE && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                    App::hitCurvatureAnchor(doc.workPath, c.x, c.y, zoom, sb, kn)) {
+                    remember("Curvature Pen");
+                    App::toggleCurvaturePathPoint(doc.workPath[sb], kn);
+                    changed();
+                    dragging = false;
+                    break;
                 }
                 if (pm == PN_PEN && (penSub < 0 || penSub >= (int)doc.workPath.size()) && selectedPath == "work") {
                     int resumeSubpath = -1;

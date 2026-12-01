@@ -779,6 +779,28 @@ static bool curvaturePenCoincidentAnchorsKeepFiniteHandles() {
     });
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/curvature.rs curvature_toggle)
+static bool curvaturePenDoubleClickTogglesCornerAndSmoothPoints() {
+    BezierPath path = rectangularPath(0, 0, 100, 100);
+    int sub = -1, knot = -1;
+    if (!App::hitCurvatureAnchor(path, 101, 0, 1, sub, knot) || sub != 0 || knot != 1 ||
+        !App::toggleCurvaturePathPoint(path[sub], knot) || !path[0].knots[1].smooth) return false;
+    const float handleLength = 100.0f / (3.0f * std::sqrt(2.0f));
+    if (std::fabs(path[0].knots[1].ix - (100.0f - handleLength)) > 0.001f ||
+        std::fabs(path[0].knots[1].iy + handleLength) > 0.001f ||
+        !App::toggleCurvaturePathPoint(path[0], 1) || path[0].knots[1].smooth ||
+        path[0].knots[1].ix != path[0].knots[1].ax || path[0].knots[1].ox != path[0].knots[1].ax ||
+        App::toggleCurvaturePathPoint(path[0], 8)) return false;
+    BezierPath nearby;
+    for (float x : {0.0f, 5.0f}) {
+        Subpath one;
+        Knot anchor; anchor.ax = anchor.ix = anchor.ox = x; one.knots.push_back(anchor);
+        nearby.push_back(one);
+    }
+    return App::hitCurvatureAnchor(nearby, 4, 0, 1, sub, knot) && sub == 1 && knot == 0 &&
+           !App::hitCurvatureAnchor(nearby, 12, 0, 1, sub, knot);
+}
+
 // after PhotoCraft (crates/vector/src/trace.rs corners_have_bounded_work_for_many_tiny_segments)
 static bool pathCornerDetectionWorkIsBounded() {
     std::vector<VectorTrace::Point> points;
@@ -3291,6 +3313,7 @@ int runSelfTests() {
         {"Curvature Pen uses chordal handles and reflows", curvaturePenUsesChordalHandlesAndReflowsTheLoop},
         {"Curvature Pen honors corners and open endpoints", curvaturePenHonorsCornersAndOpenEndpoints},
         {"Curvature Pen keeps coincident anchors finite", curvaturePenCoincidentAnchorsKeepFiniteHandles},
+        {"Curvature Pen double-click toggles corner and smooth points", curvaturePenDoubleClickTogglesCornerAndSmoothPoints},
         {"path corner detection has bounded work", pathCornerDetectionWorkIsBounded},
         {"path tracing rejects invalid masks", pathContoursRejectInvalidMasks},
         {"deep knockout uses the Background floor", deepKnockoutUsesBackgroundFloor},

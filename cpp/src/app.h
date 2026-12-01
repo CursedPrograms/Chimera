@@ -45,6 +45,8 @@ AutoAnchorEdit autoAddDeletePathAnchor(BezierPath& path, float x, float y, float
 bool findOpenPathEndpoint(const BezierPath& path, float x, float y, float zoom, int& subpath, bool& reverse);
 void reversePathSubpath(Subpath& subpath);
 void refreshCurvaturePath(Subpath& subpath);
+bool hitCurvatureAnchor(const BezierPath& path, float x, float y, float zoom, int& subpath, int& knot);
+bool toggleCurvaturePathPoint(Subpath& subpath, int knot);
 std::vector<std::array<int, 2>> pathAnchorsInRect(const BezierPath& path, float x0, float y0, float x1, float y1);
 bool movePathAnchors(BezierPath& path, const std::vector<std::array<int, 2>>& anchors, float dx, float dy);
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs): SDL2 IME composition events.
