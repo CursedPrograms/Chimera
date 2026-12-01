@@ -28,6 +28,7 @@ bool pathContextHit(const BezierPath& path, float x, float y, float zoom, float 
 int pathComponentAt(const BezierPath& path, float x, float y, float zoom, float tolerancePixels);
 bool movePathComponents(BezierPath& path, const std::vector<int>& componentHeads, float dx, float dy);
 bool copyPathComponents(BezierPath& path, const std::vector<int>& componentHeads, std::vector<int>& copiedHeads);
+bool mergePathComponents(const BezierPath& path, double tolerance, BezierPath& merged, std::string& error);
 std::vector<std::array<int, 2>> pathAnchorsInRect(const BezierPath& path, float x0, float y0, float x1, float y1);
 bool movePathAnchors(BezierPath& path, const std::vector<std::array<int, 2>>& anchors, float dx, float dy);
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs): SDL2 IME composition events.

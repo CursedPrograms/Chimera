@@ -310,6 +310,32 @@ static bool pathComponentsCanBeCopiedForAltDrag() {
     return !App::copyPathComponents(path, {1, 0}, copies) && path.size() == size && copies.empty();
 }
 
+// after PhotoCraft (crates/engine/src/cmd/vector_cmds/shape.rs bake_path)
+static bool pathComponentsMergeTheirCoverage() {
+    BezierPath path = rectangularPath(10, 10, 60, 60);
+    BezierPath hole = rectangularPath(25, 25, 45, 45);
+    hole[0].op = PATH_SUBTRACT;
+    path.push_back(hole[0]);
+    BezierPath island = rectangularPath(65, 10, 75, 20);
+    path.push_back(island[0]);
+    BezierPath merged;
+    std::string error;
+    if (!App::mergePathComponents(path, 0.1, merged, error) || !error.empty() || merged.size() < 2 ||
+        merged.front().op != PATH_COMBINE) return false;
+    std::vector<float> originalCoverage, mergedCoverage;
+    pathCoverage(path, 80, 80, originalCoverage);
+    pathCoverage(merged, 80, 80, mergedCoverage);
+    if (originalCoverage.size() != mergedCoverage.size()) return false;
+    for (const auto& point : {std::array<int, 2>{15, 15}, {35, 35}, {55, 55}, {70, 15}, {5, 5}}) {
+        const size_t index = (size_t)point[1] * 80 + point[0];
+        if (std::fabs(originalCoverage[index] - mergedCoverage[index]) > 0.1f) return false;
+    }
+    BezierPath open = path;
+    open[1].closed = false;
+    if (App::mergePathComponents(open, 0.1, merged, error) || error.empty()) return false;
+    return App::mergePathComponents({}, 0.1, merged, error) && merged.empty() && error.empty();
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee and anchor drag)
 static bool directSelectionMarqueePicksAndMovesAnchors() {
     BezierPath path = rectangularPath(2, 2, 20, 20);
@@ -3009,6 +3035,7 @@ int runSelfTests() {
         {"Path components respect boolean operations", pathComponentsRespectBooleanOperations},
         {"Path components can be picked and moved", pathComponentsCanBePickedAndMoved},
         {"Path components can be copied for Alt-drag", pathComponentsCanBeCopiedForAltDrag},
+        {"Path components merge their coverage", pathComponentsMergeTheirCoverage},
         {"Direct Selection marquee picks and moves anchors", directSelectionMarqueePicksAndMovesAnchors},
         {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},

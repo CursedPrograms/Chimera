@@ -40,6 +40,7 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -3430,6 +3431,7 @@ static int penGrabSub = -1, penGrabKnot = -1, penGrabPart = 0;   // dragging: 0 
 static std::vector<float> penFree;      // the Freeform Pen's points as it's dragged
 static float penStrokeWidth = 4;
 static int penPathOperation = PATH_COMBINE;
+static float penMergeTolerance = 0.1f;
 static std::vector<int> penPathSelectedComponents;
 static std::uint64_t penPathSelectionSignature = 0;
 static bool penPathCopyPending = false;
@@ -3633,6 +3635,70 @@ bool copyPathComponents(BezierPath& path, const std::vector<int>& componentHeads
         copiedHeads.push_back((int)path.size());
         path.insert(path.end(), component.begin(), component.end());
     }
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/vector_cmds/shape.rs bake_path)
+bool mergePathComponents(const BezierPath& path, double tolerance, BezierPath& merged, std::string& error) {
+    merged.clear();
+    error.clear();
+    if (!std::isfinite(tolerance)) {
+        error = "Merge Shape Components needs a finite tolerance";
+        return false;
+    }
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool hasPoint = false;
+    for (const Subpath& subpath : path) {
+        if (!subpath.closed && !subpath.knots.empty()) {
+            error = "Merge Shape Components needs closed paths: close or delete the open subpaths first";
+            return false;
+        }
+        for (const Knot& knot : subpath.knots) {
+            for (const float value : {knot.ax, knot.ay, knot.ix, knot.iy, knot.ox, knot.oy}) {
+                if (!std::isfinite(value) || std::fabs((double)value) > 1e9) {
+                    error = "The path has invalid or out-of-range coordinates";
+                    return false;
+                }
+            }
+            for (const auto& point : {std::array<double, 2>{knot.ax, knot.ay}, {knot.ix, knot.iy}, {knot.ox, knot.oy}}) {
+                if (!hasPoint) { x0 = x1 = point[0]; y0 = y1 = point[1]; hasPoint = true; }
+                else {
+                    x0 = std::min(x0, point[0]); y0 = std::min(y0, point[1]);
+                    x1 = std::max(x1, point[0]); y1 = std::max(y1, point[1]);
+                }
+            }
+        }
+    }
+    if (!hasPoint) return true;
+
+    constexpr double scale = 4.0;
+    const double originX = std::floor(x0 * scale) - 2, originY = std::floor(y0 * scale) - 2;
+    const double endX = std::ceil(x1 * scale) + 2, endY = std::ceil(y1 * scale) + 2;
+    const double width = endX - originX, height = endY - originY;
+    if (!std::isfinite(width) || !std::isfinite(height) || width < 1 || height < 1 ||
+        width > std::numeric_limits<int>::max() || height > std::numeric_limits<int>::max() ||
+        width * height > 400000000.0) {
+        error = "The path is too large to merge";
+        return false;
+    }
+    const int rasterWidth = (int)width, rasterHeight = (int)height;
+    BezierPath scaled = path;
+    for (Subpath& subpath : scaled)
+        for (Knot& knot : subpath.knots) {
+            knot.ax = (float)(knot.ax * scale - originX); knot.ay = (float)(knot.ay * scale - originY);
+            knot.ix = (float)(knot.ix * scale - originX); knot.iy = (float)(knot.iy * scale - originY);
+            knot.ox = (float)(knot.ox * scale - originX); knot.oy = (float)(knot.oy * scale - originY);
+        }
+    std::vector<float> coverage;
+    pathCoverage(scaled, rasterWidth, rasterHeight, coverage);
+    merged = VectorTrace::traceMask(coverage, rasterWidth, rasterHeight, 0,
+                                    std::clamp(tolerance, 0.05, 10.0) * scale);
+    for (Subpath& subpath : merged)
+        for (Knot& knot : subpath.knots) {
+            knot.ax = (float)((knot.ax + originX) / scale); knot.ay = (float)((knot.ay + originY) / scale);
+            knot.ix = (float)((knot.ix + originX) / scale); knot.iy = (float)((knot.iy + originY) / scale);
+            knot.ox = (float)((knot.ox + originX) / scale); knot.oy = (float)((knot.oy + originY) / scale);
+        }
     return true;
 }
 
@@ -8654,6 +8720,34 @@ static void optionsBar() {
                 penPathSelectionSignature = penPathSignature(doc.workPath);
             }
         }
+        size_t componentCount = 0;
+        bool closedComponents = true;
+        for (size_t i = 0; i < doc.workPath.size(); ++i) {
+            if (i == 0 || doc.workPath[i].op != PATH_JOIN) ++componentCount;
+            if (!doc.workPath[i].closed && !doc.workPath[i].knots.empty()) closedComponents = false;
+        }
+        const bool canMerge = componentCount > 1 && closedComponents;
+        ImGui::SameLine(0, 6);
+        ImGui::BeginDisabled(!canMerge);
+        if (ImGui::Button("Merge Shape Components")) {
+            BezierPath merged;
+            std::string error;
+            if (!App::mergePathComponents(doc.workPath, penMergeTolerance, merged, error)) say(error.c_str());
+            else {
+                remember("Merge Shape Components");
+                doc.workPath = std::move(merged);
+                penSub = -1;
+                penPathSelectedComponents.clear();
+                penPathSelectionSignature = 0;
+                changed();
+            }
+        }
+        ImGui::EndDisabled();
+        if (!canMerge && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip(componentCount < 2 ? "At least two path components are required" : "Close or delete open subpaths first");
+        ImGui::SameLine(0, 6);
+        ImGui::SetNextItemWidth(125);
+        ImGui::SliderFloat("##mergeTolerance", &penMergeTolerance, 0.05f, 10.0f, "Tolerance %.2f px");
         ImGui::SameLine(0, 14);
         ImGui::BeginDisabled(!any);
         if (ImGui::Button("Make Selection")) openPathSelectionDialog("work");
@@ -8686,7 +8780,7 @@ static void optionsBar() {
         const char* tips[] = {"Click for corners, drag for curves; click the first point to close it, Enter ends it open",
                               "Drag to draw a path freehand", "Click points: the curve runs smoothly through them; click the first to close",
                               "Click on the path to add a point", "Click a point to take it away", "Click a point: smooth <-> corner; drag a handle to break it",
-                              "Drag a path to move it", "Drag a point or a handle to change the curve"};
+                              "Drag a path to move it; Alt-drag to copy", "Drag a point or a handle to change the curve"};
         ImGui::TextDisabled("%s", tips[penMode()]);
         break;
     }
@@ -10444,6 +10538,11 @@ void script(const std::string& what) {
         doc.sel = pathSelection(doc.workPath);
         fillSelection(doc, fg, 1, BM_Normal);
         doc.sel = savedSelection;
+        BezierPath mergedPathData;
+        std::string mergeError;
+        const bool mergedPath = App::mergePathComponents(doc.workPath, penMergeTolerance, mergedPathData, mergeError);
+        if (mergedPath) doc.workPath = std::move(mergedPathData);
+        else fprintf(stderr, "paths merge: %s\n", mergeError.c_str());
         const int accessoryHead = App::pathComponentAt(doc.workPath, 70, 70, 1, 0);
         std::vector<int> copiedHeads;
         const bool copiedPath = accessoryHead >= 0 &&
@@ -10453,8 +10552,8 @@ void script(const std::string& what) {
         penPathSelectedComponents = copiedPath ? copiedHeads : std::vector<int>{};
         penPathSelectionSignature = penPathSelectedComponents.empty() ? 0 : penPathSignature(doc.workPath);
         selChanged(); changed(); fitNext = true;
-        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; combined %zu paths; copied component=%d; tool=%s; fill and stroke rendered; visible=%d\n",
-                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), doc.workPath.size(), copiedPath,
+        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; combined %zu paths; merged=%d; copied component=%d; tool=%s; fill and stroke rendered; visible=%d\n",
+                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), doc.workPath.size(), mergedPath, copiedPath,
                 Toolbar::label(Toolbar::current()), noDoc ? 0 : 1);
         return;
     }
