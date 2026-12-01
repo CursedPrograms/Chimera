@@ -2314,10 +2314,191 @@ static void drawPhotomerge() {
     ImGui::EndPopup();
 }
 
+// ---------- File > Automate > Merge to HDR Pro (after PhotoCraft crates/engine/src/cmd/photo_cmds.rs) ----------
+static bool hdrAsk = false;
+static std::vector<MergeSourceItem> hdrSources;
+static std::vector<float> hdrEvs;
+static int hdrSelected = -1;
+static bool hdrUseCustomEv = false;
+static bool hdrAlign = true;
+static bool hdrRemoveGhosts = false;
+static int hdrGhostBase = 0; // 0 = Auto, 1..N = source index
+static int hdrMethod = 0;    // 0 Local Adaptation, 1 Exposure and Gamma, 2 Highlight Compression, 3 Equalize Histogram
+static Merge::HdrToning hdrLocal = [] {
+    Merge::HdrToning t;
+    t.radius = 7.0f;
+    t.strength = 0.52f;
+    return t;
+}();
+static float hdrEgExposure = 0.0f;
+static float hdrEgGamma = 1.0f;
+static std::string hdrErr;
+
+static void openMergeToHdr() {
+    hdrAsk = true;
+    hdrErr.clear();
+    if (hdrSources.empty()) {
+        auto openItems = collectOpenDocItems();
+        if (openItems.size() >= 2) hdrSources = std::move(openItems);
+    }
+    hdrEvs.resize(hdrSources.size(), 0.0f);
+    hdrSelected = hdrSources.empty() ? -1 : 0;
+}
+
+static void drawMergeToHdr() {
+    if (hdrAsk) { hdrAsk = false; ImGui::OpenPopup("Merge to HDR Pro"); }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Merge to HDR Pro", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    if (hdrEvs.size() != hdrSources.size()) hdrEvs.resize(hdrSources.size(), 0.0f);
+
+    ImGui::TextUnformatted("Source Exposures");
+    ImGui::BeginChild("##hdr_files", ImVec2(320, 125), true);
+    for (int i = 0; i < (int)hdrSources.size(); ++i) {
+        const std::string rowLabel = hdrSources[i].label + (hdrSources[i].openDoc ? " [open]" : "") + "##hdr" + std::to_string(i);
+        if (ImGui::Selectable(rowLabel.c_str(), hdrSelected == i)) hdrSelected = i;
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    if (ImGui::Button("Browse...", ImVec2(118, 0))) {
+        for (const auto& path : fileDialogMulti(OPEN_FILTER)) {
+            bool dup = false;
+            for (const auto& s : hdrSources) if (!s.openDoc && s.path == path) { dup = true; break; }
+            if (!dup) {
+                MergeSourceItem it;
+                it.openDoc = false;
+                it.path = path;
+                it.label = u8path(path).filename().u8string();
+                hdrSources.push_back(std::move(it));
+                hdrEvs.push_back(0.0f);
+            }
+        }
+    }
+    const auto openDocs = collectOpenDocItems();
+    ImGui::BeginDisabled(openDocs.empty());
+    if (ImGui::Button("Add Open Files", ImVec2(118, 0))) {
+        for (const auto& od : openDocs) {
+            bool dup = false;
+            for (const auto& s : hdrSources) if (s.openDoc && s.tabId == od.tabId) { dup = true; break; }
+            if (!dup) { hdrSources.push_back(od); hdrEvs.push_back(0.0f); }
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(hdrSelected < 0 || hdrSelected >= (int)hdrSources.size());
+    if (ImGui::Button("Remove", ImVec2(118, 0))) {
+        hdrSources.erase(hdrSources.begin() + hdrSelected);
+        hdrEvs.erase(hdrEvs.begin() + hdrSelected);
+        if (hdrSelected >= (int)hdrSources.size()) hdrSelected = (int)hdrSources.size() - 1;
+    }
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(hdrSources.empty());
+    if (ImGui::Button("Clear", ImVec2(118, 0))) { hdrSources.clear(); hdrEvs.clear(); hdrSelected = -1; }
+    ImGui::EndDisabled();
+    ImGui::EndGroup();
+
+    ImGui::Checkbox("Attempt to Automatically Align Source Images", &hdrAlign);
+    ImGui::Checkbox("Remove Ghosts", &hdrRemoveGhosts);
+    if (hdrRemoveGhosts && !hdrSources.empty()) {
+        ImGui::SameLine();
+        ImGui::PushItemWidth(160);
+        std::vector<std::string> baseLabels;
+        baseLabels.push_back("Auto");
+        for (const auto& s : hdrSources) baseLabels.push_back(s.label);
+        if (hdrGhostBase >= (int)baseLabels.size()) hdrGhostBase = 0;
+        if (ImGui::BeginCombo("Base##hdrbase", baseLabels[hdrGhostBase].c_str())) {
+            for (int i = 0; i < (int)baseLabels.size(); ++i) {
+                if (ImGui::Selectable(baseLabels[i].c_str(), hdrGhostBase == i)) hdrGhostBase = i;
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::PopItemWidth();
+    }
+    ImGui::Checkbox("Custom EV Offsets", &hdrUseCustomEv);
+    if (hdrUseCustomEv && !hdrSources.empty()) {
+        ImGui::PushItemWidth(200);
+        for (int i = 0; i < (int)hdrSources.size(); ++i) {
+            std::string lbl = hdrSources[i].label + " (EV)##ev" + std::to_string(i);
+            ImGui::SliderFloat(lbl.c_str(), &hdrEvs[i], -6.0f, 6.0f, "%+.2f EV");
+        }
+        ImGui::PopItemWidth();
+    }
+
+    ImGui::Separator();
+    ImGui::PushItemWidth(240);
+    const char* methodNames[4] = {"Local Adaptation", "Exposure and Gamma", "Highlight Compression", "Equalize Histogram"};
+    ImGui::Combo("Tone Mapping", &hdrMethod, methodNames, 4);
+    if (hdrMethod == 0) {
+        ImGui::SliderFloat("Edge Glow Radius", &hdrLocal.radius, 1.0f, 500.0f, "%.0f px");
+        ImGui::SliderFloat("Edge Glow Strength", &hdrLocal.strength, 0.1f, 4.0f, "%.2f");
+        ImGui::SliderFloat("Gamma", &hdrLocal.gamma, 0.1f, 2.0f, "%.2f");
+        ImGui::SliderFloat("Exposure", &hdrLocal.exposure, -5.0f, 5.0f, "%+.2f");
+        ImGui::SliderFloat("Detail", &hdrLocal.detail, -100.0f, 300.0f, "%.0f%%");
+        ImGui::SliderFloat("Shadow", &hdrLocal.shadow, -100.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Highlight", &hdrLocal.highlight, -100.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Vibrance", &hdrLocal.vibrance, -100.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Saturation", &hdrLocal.saturation, -100.0f, 100.0f, "%.0f%%");
+    } else if (hdrMethod == 1) {
+        ImGui::SliderFloat("Exposure", &hdrEgExposure, -5.0f, 5.0f, "%+.2f");
+        ImGui::SliderFloat("Gamma", &hdrEgGamma, 0.1f, 10.0f, "%.2f");
+    }
+    ImGui::PopItemWidth();
+
+    if (!hdrErr.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", hdrErr.c_str());
+    }
+    ImGui::Separator();
+    ImGui::BeginDisabled(hdrSources.size() < 2);
+    if (ImGui::Button("OK", ImVec2(110, 0))) {
+        std::vector<Merge::PhotoSource> loaded;
+        std::string err;
+        if (!loadMergeSources(hdrSources, loaded, err)) {
+            hdrErr = err;
+        } else {
+            Merge::MergeToHdrOpts opts;
+            opts.align = hdrAlign;
+            opts.removeGhosts = hdrRemoveGhosts;
+            opts.ghostBase = hdrGhostBase > 0 ? (hdrGhostBase - 1) : -1;
+            if (hdrUseCustomEv) {
+                for (float ev : hdrEvs) opts.exposuresEv.push_back(double(ev));
+            }
+            const Merge::ToneMethodKind kinds[4] = {
+                Merge::ToneMethodKind::LocalAdaptation, Merge::ToneMethodKind::ExposureGamma,
+                Merge::ToneMethodKind::HighlightCompression, Merge::ToneMethodKind::EqualizeHistogram
+            };
+            opts.tone.kind = kinds[std::clamp(hdrMethod, 0, 3)];
+            opts.tone.local = hdrLocal;
+            opts.tone.exposure = hdrEgExposure;
+            opts.tone.gamma = hdrEgGamma;
+            Doc outDoc;
+            Merge::MergeToHdrResult res;
+            if (Merge::mergeToHdrPro(loaded, opts, outDoc, res, err)) {
+                newTab();
+                doc = std::move(outDoc);
+                fresh();
+                doc.dirty = true;
+                setTitle();
+                char msg[128];
+                snprintf(msg, sizeof msg, "Merged %zu exposures to HDR (%.1f stops)", loaded.size(), res.stops);
+                say(msg);
+                hdrErr.clear();
+                ImGui::CloseCurrentPopup();
+            } else {
+                hdrErr = err;
+            }
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) { hdrErr.clear(); ImGui::CloseCurrentPopup(); }
+    ImGui::EndPopup();
+}
+
 static void drawMergeDialogs() {
     drawAutoAlign();
     drawAutoBlend();
     drawPhotomerge();
+    drawMergeToHdr();
 }
 // ---------- Filter > Style Transfer: repainted in a painting's style (four ready styles, or any picture's) ----------
 static bool stAsk = false;
@@ -10741,6 +10922,7 @@ static void menus() {
         if (item("Place as Layer...", "Ctrl+Shift+O", !noDoc)) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) placeAsLayer(p); }
         if (ImGui::BeginMenu("Automate")) {
             if (item("Photomerge...")) openPhotomerge();
+            if (item("Merge to HDR Pro...")) openMergeToHdr();
             ImGui::EndMenu();
         }
         ImGui::Separator();

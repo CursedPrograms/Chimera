@@ -1568,6 +1568,271 @@ bool testPhotomergeMemoryBudgetAndEstimates() {
     return d.layers.size() == 2;
 }
 
+// ---------- HDR tests (after PhotoCraft crates/algo/src/hdr.rs, tone/checked_hdr.rs, photo_cmds/tests.rs) ----------
+
+static std::vector<std::array<float, 3>> hdrScene(size_t w, size_t h) {
+    std::vector<std::array<float, 3>> out(w * h);
+    for (size_t i = 0; i < w * h; ++i) {
+        const float x = float(i % w) / float(w);
+        const float y = float(i / w) / float(h);
+        const float base = 0.002f * std::pow(2.0f, x * 12.0f);
+        const float tex = 1.0f + 0.3f * std::sin(y * 40.0f);
+        out[i] = {base * tex, base * tex * 0.8f, base * tex * 0.6f};
+    }
+    return out;
+}
+
+static float hdrCamera(float e) {
+    return (std::min)(std::pow((std::max)(e, 0.0f), 0.45f), 1.0f);
+}
+
+static std::vector<std::array<float, 4>> hdrShoot(const std::vector<std::array<float, 3>>& sc, float dt) {
+    std::vector<std::array<float, 4>> out(sc.size());
+    for (size_t i = 0; i < sc.size(); ++i) {
+        auto q = [](float v) { return std::round(v * 255.0f) / 255.0f; };
+        out[i] = {q(hdrCamera(sc[i][0] * dt)), q(hdrCamera(sc[i][1] * dt)), q(hdrCamera(sc[i][2] * dt)), 1.0f};
+    }
+    return out;
+}
+
+// after PhotoCraft (crates/algo/src/hdr.rs exposure_estimation_and_merge_recover_radiance)
+bool testHdrExposureMergeAndRecovery() {
+    const size_t w = 192, h = 64;
+    const auto sc = hdrScene(w, h);
+    const float dts[4] = {0.25f, 1.0f, 4.0f, 16.0f};
+    std::vector<std::vector<std::array<float, 4>>> shots;
+    for (float d : dts) shots.push_back(hdrShoot(sc, d));
+    std::vector<const std::array<float, 4>*> refs;
+    for (const auto& s : shots) refs.push_back(s.data());
+
+    const auto est = estimateExposures(refs, w * h);
+    if (est.size() != 4) return false;
+    for (size_t k = 1; k < 4; ++k) {
+        const double r = est[k] / est[k - 1];
+        if (!(r >= 2.0 && r <= 8.0)) return false;
+    }
+
+    HdrMergeOpts opts;
+    opts.exposures = {0.25, 1.0, 4.0, 16.0};
+    opts.removeGhosts = false;
+    const auto m = hdrMerge(w, h, refs, opts);
+    auto probe = [&](size_t x) {
+        return double(m.px[(h / 2) * w + x][1]) / double(sc[(h / 2) * w + x][1]);
+    };
+    const double k0 = probe(w / 2);
+    for (size_t x : {size_t(10), size_t(50), size_t(100), size_t(150), size_t(170)}) {
+        const double r = probe(x) / k0;
+        if (std::fabs(std::log(r)) >= 0.25) return false;
+    }
+    if (m.stops <= 9.0f) return false;
+    for (size_t i = 0; i + 1 < 256; ++i) {
+        if (!(m.response[0][i + 1] > m.response[0][i])) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/hdr.rs ghosts_come_from_the_base_exposure & mtb_finds_shifts)
+bool testHdrGhostRemovalAndMtbShift() {
+    {
+        const size_t w = 64, h = 64;
+        std::vector<std::array<float, 3>> sc(w * h, {0.2f, 0.2f, 0.2f});
+        const float dts[3] = {0.5f, 1.0f, 2.0f};
+        std::vector<std::vector<std::array<float, 4>>> shots;
+        for (float d : dts) shots.push_back(hdrShoot(sc, d));
+        for (size_t y = 20; y < 40; ++y) {
+            for (size_t x = 20; x < 40; ++x) {
+                shots[2][y * w + x] = {0.2f, 0.2f, 0.2f, 1.0f};
+            }
+        }
+        std::vector<const std::array<float, 4>*> refs = {shots[0].data(), shots[1].data(), shots[2].data()};
+        HdrMergeOpts pOpts;
+        pOpts.exposures = {0.5, 1.0, 2.0};
+        pOpts.removeGhosts = false;
+        pOpts.ghostBase = 1;
+        const auto plain = hdrMerge(w, h, refs, pOpts);
+        HdrMergeOpts cOpts = pOpts;
+        cOpts.removeGhosts = true;
+        const auto clean = hdrMerge(w, h, refs, cOpts);
+        const float bg = clean.px[5 * w + 5][1];
+        if (std::fabs(clean.px[30 * w + 30][1] / bg - 1.0f) >= 0.15f) return false;
+        if (std::fabs(plain.px[30 * w + 30][1] / plain.px[5 * w + 5][1] - 1.0f) <= 0.2f) return false;
+        if (!(clean.ghostFraction > 0.05f && clean.ghostBase == 1)) return false;
+    }
+    {
+        const size_t w = 128, h = 96;
+        std::vector<float> img(w * h);
+        for (size_t i = 0; i < w * h; ++i) {
+            const float x = float(i % w), y = float(i / w);
+            img[i] = 0.5f + 0.4f * (std::sin(x * 0.21f) * std::cos(y * 0.17f));
+        }
+        const int dx = 5, dy = -3;
+        std::vector<float> shifted(w * h);
+        for (size_t i = 0; i < w * h; ++i) {
+            const int x = std::clamp(int(i % w) - dx, 0, int(w) - 1);
+            const int y = std::clamp(int(i / w) - dy, 0, int(h) - 1);
+            shifted[i] = img[size_t(y) * w + size_t(x)] * 0.6f;
+        }
+        const auto [ox, oy] = mtbOffset(w, h, shifted.data(), img.data(), 4);
+        if (ox != dx || oy != dy) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/hdr.rs tone_mapping_methods_produce_display_range,
+// crates/algo/src/tone/checked_hdr.rs tests, crates/engine/tests/it/hdr_gamma_direction.rs)
+bool testHdrToneMappingAndCheckedToning() {
+    const size_t w = 96, h = 32;
+    const auto sc = hdrScene(w, h);
+    HdrToning localP;
+    localP.radius = 7.0f;
+    localP.strength = 0.52f;
+    const ToneMethod methods[4] = {
+        {ToneMethodKind::LocalAdaptation, localP, 0.0f, 1.0f},
+        {ToneMethodKind::ExposureGamma, HdrToning{}, 0.0f, 1.0f},
+        {ToneMethodKind::HighlightCompression, HdrToning{}, 0.0f, 1.0f},
+        {ToneMethodKind::EqualizeHistogram, HdrToning{}, 0.0f, 1.0f},
+    };
+    for (const auto& method : methods) {
+        std::vector<std::array<float, 4>> px(w * h);
+        for (size_t i = 0; i < w * h; ++i) px[i] = {sc[i][0], sc[i][1], sc[i][2], 1.0f};
+        hdrToneMap(px, w, h, method);
+        for (const auto& q : px) {
+            for (int c = 0; c < 3; ++c) {
+                if (!(q[c] >= 0.0f && q[c] <= 1.0f)) return false;
+            }
+        }
+        const float left = px[(h / 2) * w + 2][1];
+        const float right = px[(h / 2) * w + (w - 2)][1];
+        if (!(right > left)) return false;
+        if (method.kind != ToneMethodKind::ExposureGamma) {
+            const float lo = px[(h / 2) * w + 4][1];
+            const float hi = px[(h / 2) * w + (w - 4)][1];
+            if (!(lo > 0.01f && hi < 0.999f)) return false;
+        }
+    }
+
+    // checked_hdr validation & hostile input rejection.
+    {
+        std::vector<std::array<float, 4>> px(4, {0.5f, 0.5f, 0.5f, 1.0f});
+        if (hdrToningChecked(px, 3, 2, HdrToning{}) != HdrError::InvalidGeometry) return false;
+        px[0][0] = std::numeric_limits<float>::quiet_NaN();
+        if (hdrToningChecked(px, 2, 2, HdrToning{}) != HdrError::NonFiniteSample) return false;
+        HdrToning bad;
+        bad.radius = std::numeric_limits<float>::infinity();
+        if (validateHdrToning(bad) != HdrError::InvalidParameter) return false;
+        HdrToning badGamma;
+        badGamma.gamma = 0.0f;
+        if (validateHdrToning(badGamma) != HdrError::InvalidParameter) return false;
+    }
+
+    // Uniform scene matches 1x1 reference (f64 log-mean stability) and skips transparent pixels.
+    {
+        HdrToning p;
+        p.radius = 1.0f; p.detail = 0.0f; p.saturation = 0.0f;
+        std::vector<std::array<float, 4>> ref = {{0.18f, 0.18f, 0.18f, 1.0f}};
+        if (hdrToningChecked(ref, 1, 1, p) != HdrError::Ok) return false;
+        std::vector<std::array<float, 4>> big(10000, {0.18f, 0.18f, 0.18f, 1.0f});
+        if (hdrToningChecked(big, 100, 100, p) != HdrError::Ok) return false;
+        for (int c = 0; c < 4; ++c) {
+            if (std::fabs(big[5050][c] - ref[0][c]) >= 2e-6f) return false;
+        }
+        std::vector<std::array<float, 4>> transp = {{0.75f, 0.25f, 0.1f, 0.0f}, {0.5f, 0.5f, 0.5f, 1.0f}};
+        if (hdrToningChecked(transp, 2, 1, p) != HdrError::Ok) return false;
+        if (transp[0][0] != 0.75f || transp[0][1] != 0.25f || transp[0][2] != 0.1f || transp[0][3] != 0.0f) return false;
+    }
+
+    // #710 regression: gamma < 1 darkens midtones, gamma > 1 lightens midtones.
+    auto midtoneLuma = [](float gamma) {
+        std::vector<std::array<float, 4>> px(64, {128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, 1.0f});
+        HdrToning p;
+        p.gamma = gamma; p.strength = 0.1f; p.detail = 0.0f; p.saturation = 0.0f; p.radius = 30.0f;
+        hdrToningChecked(px, 8, 8, p);
+        const auto& q = px[4 * 8 + 4];
+        return 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
+    };
+    const double base = midtoneLuma(1.0f);
+    const double low = midtoneLuma(0.5f);
+    const double high = midtoneLuma(2.0f);
+    return low < base && high > base;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/photo_cmds/tests.rs hdr_merge_from_synthetic_exposures)
+bool testMergeToHdrProEndToEnd() {
+    const size_t w = 128, h = 64;
+    std::vector<std::array<float, 3>> radiance(w * h);
+    for (size_t i = 0; i < w * h; ++i) {
+        const float x = float(i % w) / float(w);
+        const float y = float(i / w) / float(h);
+        const float base = 0.004f * std::pow(2.0f, x * 10.0f);
+        const float t = 1.0f + 0.25f * std::sin(y * 30.0f);
+        radiance[i] = {base * t, base * t * 0.9f, base * t * 0.7f};
+    }
+    const double dts[3] = {0.25, 1.0, 4.0};
+    std::vector<PhotoSource> srcs;
+    for (int k = 0; k < 3; ++k) {
+        PhotoSource s;
+        s.name = "exp" + std::to_string(k);
+        s.img = Image(int(w), int(h));
+        s.exposureFactor = (dts[k] / 100.0) * 100.0 / (8.0 * 8.0);
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < w; ++x) {
+                uint8_t* p = s.img.at(int(x), int(y));
+                for (int c = 0; c < 3; ++c) {
+                    const float lin = std::clamp(radiance[y * w + x][c] * float(dts[k]), 0.0f, 1.0f);
+                    p[c] = to8(linearToSrgb(lin));
+                }
+                p[3] = 255;
+            }
+        }
+        srcs.push_back(std::move(s));
+    }
+
+    // EXIF exposure source, linear radiance check + stops > 7.0.
+    {
+        MergeToHdrOpts opts;
+        opts.outputLinear32 = true;
+        Doc outDoc;
+        MergeToHdrResult res;
+        std::string err;
+        if (!mergeToHdrPro(srcs, opts, outDoc, res, err)) return false;
+        if (res.exposureSource != "exif" || res.ev.size() != 3) return false;
+        if (std::fabs(res.ev[1] - 2.0) >= 1e-6 || std::fabs(res.ev[2] - 4.0) >= 1e-6) return false;
+        if (res.stops <= 7.0) return false;
+        if (outDoc.layers.size() != 1 || outDoc.layers[0].name != "Background") return false;
+        const double a = res.linearRadiance[30 * w + 20][1];
+        const double b = res.linearRadiance[30 * w + 80][1];
+        const double expect = double(radiance[30 * w + 80][1]) / double(radiance[30 * w + 20][1]);
+        if (std::fabs(std::log((b / a) / expect)) >= 0.3) return false;
+    }
+
+    // Explicit EVs across all 4 tone mapping methods.
+    for (ToneMethodKind kind : {ToneMethodKind::LocalAdaptation, ToneMethodKind::ExposureGamma,
+                                ToneMethodKind::HighlightCompression, ToneMethodKind::EqualizeHistogram}) {
+        MergeToHdrOpts opts;
+        opts.exposuresEv = {0.0, 2.0, 4.0};
+        opts.outputLinear32 = false;
+        opts.tone.kind = kind;
+        Doc outDoc;
+        MergeToHdrResult res;
+        std::string err;
+        if (!mergeToHdrPro(srcs, opts, outDoc, res, err)) return false;
+        if (res.exposureSource != "params") return false;
+        if (outDoc.w != int(w) || outDoc.h != int(h) || outDoc.layers.size() != 1) return false;
+    }
+
+    // Mismatched EV count and fewer than 2 exposures rejected.
+    {
+        MergeToHdrOpts bad;
+        bad.exposuresEv = {0.0, 1.0};
+        Doc outDoc;
+        MergeToHdrResult res;
+        std::string err;
+        if (mergeToHdrPro(srcs, bad, outDoc, res, err)) return false;
+        if (mergeToHdrPro({srcs[0]}, MergeToHdrOpts{}, outDoc, res, err)) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runMergeSelfTests(int& totalOut) {
@@ -1601,6 +1866,10 @@ int runMergeSelfTests(int& totalOut) {
         {"Merge Photomerge Reposition gain-compensated partition masks and unblended Perspective", testPhotomergeRepositionAndPerspective},
         {"Merge Photomerge Cylindrical layout with Content-Aware Fill corners", testPhotomergeCylindricalWithFill},
         {"Merge Photomerge memory estimation phases and budget enforcement", testPhotomergeMemoryBudgetAndEstimates},
+        {"Merge HDR exposure estimation, Debevec-Malik response recovery and 12-stop radiance merge", testHdrExposureMergeAndRecovery},
+        {"Merge HDR ghost removal from base exposure and Ward MTB alignment", testHdrGhostRemovalAndMtbShift},
+        {"Merge HDR tone mapping methods, checked HDR validation, alpha preservation and #710 gamma direction", testHdrToneMappingAndCheckedToning},
+        {"Merge to HDR Pro end-to-end EXIF, explicit EVs, 4 tone mappers and validation", testMergeToHdrProEndToEnd},
     };
     int failed = 0;
     for (const auto& t : tests) {

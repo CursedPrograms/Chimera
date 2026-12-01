@@ -479,4 +479,97 @@ bool photomerge(
     PhotomergeResult& outRes,
     std::string& err);
 
+// ---------- File > Automate > Merge to HDR Pro (after PhotoCraft crates/algo/src/hdr.rs & tone/checked_hdr.rs) ----------
+
+float srgbToLinear(float v);
+float linearToSrgb(float v);
+
+struct HdrToning {
+    float radius = 30.0f;     // 1..500 px (Merge to HDR Pro default: 7)
+    float strength = 0.5f;    // 0.1..4 (Merge to HDR Pro default: 0.52)
+    float gamma = 1.0f;       // 0.1..2 (1 = neutral; lower = more contrast)
+    float exposure = 0.0f;    // -5..5 stops
+    float detail = 30.0f;     // -100..300 %
+    float shadow = 0.0f;      // -100..100
+    float highlight = 0.0f;   // -100..100
+    float vibrance = 0.0f;    // -100..100
+    float saturation = 20.0f; // -100..100
+    std::vector<std::pair<float, float>> curve;
+};
+
+enum class HdrError {
+    Ok,
+    InvalidGeometry,
+    InvalidParameter,
+    NonFiniteSample,
+    WorkspaceLimit,
+};
+
+HdrError validateHdrToning(const HdrToning& p);
+HdrError hdrToningChecked(std::vector<std::array<float, 4>>& px, size_t w, size_t h, const HdrToning& p);
+
+enum class ToneMethodKind { LocalAdaptation, ExposureGamma, HighlightCompression, EqualizeHistogram };
+
+struct ToneMethod {
+    ToneMethodKind kind = ToneMethodKind::LocalAdaptation;
+    HdrToning local;
+    float exposure = 0.0f;
+    float gamma = 1.0f;
+};
+
+std::vector<double> estimateExposures(const std::vector<const std::array<float, 4>*>& imgs, size_t count);
+std::pair<int, int> mtbOffset(size_t w, size_t h, const float* reference, const float* img, size_t levels);
+std::vector<size_t> sampleHdrPixels(size_t w, size_t h, const std::array<float, 4>* middle, size_t count);
+std::vector<double> responseCurve(const std::vector<std::vector<uint8_t>>& z, const std::vector<double>& logDt, double lambda);
+
+struct HdrMergeOpts {
+    std::vector<double> exposures;
+    bool removeGhosts = false;
+    std::optional<size_t> ghostBase;
+    std::optional<std::array<std::vector<double>, 3>> response;
+};
+
+struct HdrMerged {
+    std::vector<std::array<float, 4>> px; // linear radiance RGBA
+    std::array<std::vector<double>, 3> response;
+    size_t ghostBase = 0;
+    double ghostFraction = 0.0;
+    double stops = 0.0;
+};
+
+HdrMerged hdrMerge(size_t w, size_t h, const std::vector<const std::array<float, 4>*>& imgs, const HdrMergeOpts& opts);
+void hdrToneMap(std::vector<std::array<float, 4>>& px, size_t w, size_t h, const ToneMethod& method);
+
+struct MergeToHdrOpts {
+    std::vector<double> exposuresEv; // empty = EXIF or estimated; otherwise 1 EV per source
+    bool align = true;
+    bool removeGhosts = false;
+    int ghostBase = -1; // -1 = auto
+    bool outputLinear32 = false;
+    ToneMethod tone;
+    MergeToHdrOpts() {
+        tone.kind = ToneMethodKind::LocalAdaptation;
+        tone.local.radius = 7.0f;
+        tone.local.strength = 0.52f;
+    }
+};
+
+struct MergeToHdrResult {
+    std::string exposureSource; // "params", "exif", or "estimated"
+    std::vector<double> ev;
+    std::vector<std::pair<int, int>> offsets;
+    size_t ghostBase = 0;
+    double ghostFraction = 0.0;
+    double stops = 0.0;
+    std::vector<std::array<float, 4>> linearRadiance; // full 32-bit float radiance
+};
+
+// File > Automate > Merge to HDR Pro (after PhotoCraft crates/engine/src/cmd/photo_cmds.rs merge_to_hdr).
+bool mergeToHdrPro(
+    const std::vector<PhotoSource>& sources,
+    const MergeToHdrOpts& opts,
+    Doc& outDoc,
+    MergeToHdrResult& outRes,
+    std::string& err);
+
 } // namespace Merge
