@@ -44,6 +44,7 @@ bool typeMoveWordCaret(ImGuiInputTextState* state, const std::string& text, int 
 bool typeWordNavigationShortcut(bool ctrl, bool alt, bool shift, bool mac, bool super);
 bool typeDocumentNavigationShortcut(bool ctrl, bool alt, bool mac, bool super);
 bool pathSelectionCombine(Doc& target, const BezierPath& path, float feather, bool antiAliased, int mode);
+bool pathFillApply(Doc& target, const BezierPath& path, const uint8_t rgba[4], float opacity, int blend, float feather, bool antiAliased);
 bool typePrepareModifiedDelete(ImGuiInputTextState* state, const std::string& text, bool backspace, bool ctrl, bool alt, bool mac, bool super);
 bool typeApplyClickSelection(ImGuiInputTextState* state, const std::string& text, unsigned count);
 unsigned typeNextClickCount(unsigned previous, unsigned imguiCount);
@@ -231,6 +232,20 @@ static bool pathSelectionDialogRenderingAndOperations() {
     if (!App::pathSelectionCombine(d, path, 2, true, 0) ||
         std::none_of(d.sel.begin(), d.sel.end(), [](uint8_t v) { return v > 0 && v < 255; })) return false;
     return !App::pathSelectionCombine(d, path, -1, true, 0);
+}
+
+// after PhotoCraft (crates/engine/src/cmd/vector_cmds/paths.rs path_fill)
+static bool pathFillHonoursDialogContentsAndSelection() {
+    Doc d = newDoc(20, 20, false);
+    d.sel.assign((size_t)d.w * d.h, 0);
+    for (int y = 0; y < d.h; ++y) for (int x = 0; x < 10; ++x) d.sel[(size_t)y * d.w + x] = 255;
+    const uint8_t red[4] = {255, 0, 0, 255};
+    if (!App::pathFillApply(d, rectangularPath(2, 2, 18, 18), red, 0.5f, BM_Normal, 0, true)) return false;
+    const uint8_t* inside = d.cur().img.at(5, 10);
+    const uint8_t* outsideSelection = d.cur().img.at(15, 10);
+    if (inside[0] != 255 || inside[1] != 0 || inside[3] < 127 || inside[3] > 128 ||
+        outsideSelection[3] != 0 || d.cur().img.at(0, 0)[3] != 0) return false;
+    return !App::pathFillApply(d, rectangularPath(2, 2, 18, 18), red, 1, BM_Normal, 251, true);
 }
 
 static double traceMaxDeviation(const Subpath& path, const std::vector<VectorTrace::Point>& samples) {
@@ -2828,6 +2843,7 @@ int runSelfTests() {
         {"named paths and work path project round trip", namedPathsAndWorkPathSurviveProjectRoundTrip},
         {"named path save, duplicate, rename, delete and clipping", namedPathCommandsFollowPhotoshopRules},
         {"Make Selection dialog rendering and operations", pathSelectionDialogRenderingAndOperations},
+        {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},
         {"vector trace contour orientation and bounds", traceContourOrientationAndCount},
         {"selection tracing preserves rectangle corners", tracedRectangleHasCorners},
         {"freehand path fitting follows curve fixtures", freehandTraceFitsFixtures},

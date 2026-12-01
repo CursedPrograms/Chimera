@@ -248,6 +248,7 @@ static int selMode = SEL_NEW; static float selFeather = 0;
 static std::string selectedPath = "work";
 static float pathPanelStrokeWidth = 4.0f;
 static float pathTraceTolerance = 2.0f;
+static float pathFillColor[3] = {0, 0.482f, 0.718f};
 static bool selectPathsPanel = false;
 static std::string pathDialogName = "work";
 static int tolerance = 32; static bool contiguous = true, sampleAll = false; static float bucketOpacity = 1.0f;
@@ -853,7 +854,7 @@ static void clearSelection() {
 enum Dlg { D_NONE, D_NEW, D_IMGSIZE, D_CANVAS, D_BC, D_HS, D_BW, D_CURVES, D_LEVELS, D_GAUSS, D_BOX, D_NOISE, D_FEATHER, D_GROW, D_THRESH, D_RENAME, D_ABOUT, D_TRANSFORM, D_REFINE,
           D_UNSHARP, D_HIGHPASS, D_TWIRL, D_PINCH, D_SPHERIZE, D_WAVE, D_RIPPLE, D_POLAR, D_MOSAIC, D_EMBOSS,   // previewed filters
           D_MOTION, D_RADIAL, D_MEDIAN, D_CRYSTAL, D_POINTIL,
-          D_EXPAND, D_CONTRACT, D_SMOOTH, D_BORDER, D_PATHSEL };
+          D_EXPAND, D_CONTRACT, D_SMOOTH, D_BORDER, D_PATHSEL, D_PATHFILL };
 static int dlg = D_NONE; static bool dlgOpen = false;
 static Doc dlgBackup; static Work dlgOrig; static bool dlgPreview = true, dlgDirty = false;
 static float p[8]; static bool pb[3]; static int pi[4];
@@ -866,8 +867,11 @@ static bool dlgOpening = false;                    // a --capture script presses
 static std::vector<float> rfSrc, rfRgb, rfOut; static RefineCache rfCache;
 
 static bool needsTarget(int d) { return (d >= D_BC && d <= D_THRESH && d != D_FEATHER && d != D_GROW) || (d >= D_UNSHARP && d <= D_POINTIL); }
+static bool pixelLayer();
+static bool lsBlend(const char* label, int* mode);
 static const BezierPath* pathDocumentTarget(const Doc& source, const std::string& name);
 bool pathSelectionCombine(Doc& target, const BezierPath& path, float feather, bool antiAliased, int mode);
+bool pathFillApply(Doc& target, const BezierPath& path, const uint8_t rgba[4], float opacity, int blend, float feather, bool antiAliased);
 
 static void openDlg(int d) {
     if (needsTarget(d) && !doc.cur().visible) { say("The layer is hidden"); }
@@ -902,6 +906,10 @@ static void openDlg(int d) {
     case D_SMOOTH: pi[0] = 4; break;
     case D_BORDER: p[0] = 8; break;
     case D_PATHSEL: p[0] = 0; pb[0] = true; pi[0] = SEL_NEW; break;
+    case D_PATHFILL:
+        p[0] = 100; p[1] = 0; pb[0] = true; pi[0] = 0; pi[1] = BM_Normal;
+        for (int c = 0; c < 3; ++c) pathFillColor[c] = fg[c] / 255.0f;
+        break;
     case D_LEVELS: p[0] = 0; p[1] = 255; p[2] = 1; p[3] = 0; p[4] = 255; break;
     case D_CURVES: for (int c = 0; c < 4; ++c) { cx[c] = {0, 1}; cy[c] = {0, 1}; } curveCh = 0; break;
     case D_BW: { const float def[6] = {40, 60, 40, 60, 20, 80}; memcpy(bwW, def, sizeof def); break; }
@@ -934,9 +942,18 @@ static void openDlg(int d) {
 }
 
 static void openPathSelectionDialog(const std::string& name) {
-    if (!pathDocumentTarget(doc, name)) { say("Select a path first"); return; }
+    const BezierPath* path = pathDocumentTarget(doc, name);
+    if (!path || path->empty()) { say("Select a path first"); return; }
     pathDialogName = name;
     openDlg(D_PATHSEL);
+}
+
+static void openPathFillDialog(const std::string& name) {
+    const BezierPath* path = pathDocumentTarget(doc, name);
+    if (!path || path->empty()) { say("Select a path first"); return; }
+    if (!pixelLayer()) { say("Fill Path needs a paintable pixel layer"); return; }
+    pathDialogName = name;
+    openDlg(D_PATHFILL);
 }
 
 static RefineParams refineParams() { RefineParams r; r.radius = p[0]; r.smart = pb[0]; r.smooth = p[1]; r.feather = p[2]; r.contrast = p[3]; r.shift = p[4]; return r; }
@@ -1117,7 +1134,7 @@ static void drawDialog() {
                             "Levels", "Gaussian Blur", "Box Blur", "Add Noise", "Feather Selection", "Grow / Shrink Selection", "Threshold", "Rename Layer", "About Chimera", "Free Transform", "Select and Mask",
                             "Unsharp Mask", "High Pass", "Twirl", "Pinch", "Spherize", "Wave", "Ripple", "Polar Coordinates", "Mosaic", "Emboss",
                             "Motion Blur", "Radial Blur", "Median", "Crystallize", "Pointillize",
-                            "Expand Selection", "Contract Selection", "Smooth Selection", "Border Selection", "Make Selection"};
+                            "Expand Selection", "Contract Selection", "Smooth Selection", "Border Selection", "Make Selection", "Fill Path"};
     if (dlg == D_REFINE) {   // beside the canvas, so the edge stays in view
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - 340, vp->Pos.y + 90), ImGuiCond_Appearing, ImVec2(1, 0));
@@ -1271,6 +1288,16 @@ static void drawDialog() {
         }
         break;
     }
+    case D_PATHFILL: {
+        const char* contents[] = {"Foreground Color", "Background Color", "Black", "50% Gray", "White", "Custom Color"};
+        ch |= ImGui::Combo("Contents", &pi[0], contents, 6);
+        if (pi[0] == 5) ch |= ImGui::ColorEdit3("Color", pathFillColor);
+        ch |= ImGui::SliderFloat("Opacity", &p[0], 0, 100, "%.0f%%");
+        ch |= lsBlend("Blending Mode", &pi[1]);
+        ch |= ImGui::SliderFloat("Feather", &p[1], 0, 250, "%.1f px");
+        ch |= ImGui::Checkbox("Anti-aliased", &pb[0]);
+        break;
+    }
     case D_REFINE: {
         const char* views[] = {"Overlay", "On Black", "On White", "Black & White", "On Layers"};
         ch |= ImGui::Combo("View", &pi[0], views, 5);
@@ -1339,6 +1366,28 @@ static void drawDialog() {
                 closeDlg(false); ImGui::PopItemWidth(); ImGui::EndPopup(); return;
             }
             selChanged();
+            break;
+        }
+        case D_PATHFILL: {
+            const BezierPath* target = pathDocumentTarget(doc, pathDialogName);
+            if (!target || !pixelLayer()) {
+                say(target ? "Fill Path needs a paintable pixel layer" : "The path no longer exists");
+                closeDlg(false); ImGui::PopItemWidth(); ImGui::EndPopup(); return;
+            }
+            uint8_t rgba[4] = {fg[0], fg[1], fg[2], 255};
+            switch (pi[0]) {
+            case 1: memcpy(rgba, bgc, sizeof rgba); break;
+            case 2: rgba[0] = rgba[1] = rgba[2] = 0; break;
+            case 3: rgba[0] = rgba[1] = rgba[2] = 128; break;
+            case 4: rgba[0] = rgba[1] = rgba[2] = 255; break;
+            case 5: for (int c = 0; c < 3; ++c) rgba[c] = to8(pathFillColor[c]); break;
+            }
+            remember("Fill Path");
+            if (!pathFillApply(doc, *target, rgba, p[0] / 100.0f, pi[1], p[1], pb[0])) {
+                say("Could not fill this path");
+                closeDlg(false); ImGui::PopItemWidth(); ImGui::EndPopup(); return;
+            }
+            changed(); selChanged();
             break;
         }
         case D_RENAME: remember("Rename"); doc.cur().name = renameBuf; break;
@@ -3361,6 +3410,27 @@ bool pathSelectionCombine(Doc& target, const BezierPath& path, float feather, bo
     shape = std::move(target.sel);
     target.sel = oldSelection;
     combineSel(target, std::move(shape), mode);
+    return true;
+}
+// after PhotoCraft (crates/engine/src/cmd/vector_cmds/paths.rs path_fill)
+bool pathFillApply(Doc& target, const BezierPath& path, const uint8_t rgba[4], float opacity, int blend, float feather, bool antiAliased) {
+    if (path.empty() || !rgba || !std::isfinite(opacity) || opacity < 0 || opacity > 1 ||
+        blend < 0 || blend >= BM_Count || !std::isfinite(feather) || feather < 0 || feather > 250 ||
+        target.w <= 0 || target.h <= 0 || target.active < 0 || target.active >= (int)target.layers.size()) return false;
+    const Layer& layer = target.cur();
+    if (layer.isAdjust() || layer.isFill() || target.editMask || groupLocked(target, layer.groupId)) return false;
+    std::vector<uint8_t> coverage = pathSelection(path, target.w, target.h);
+    if (coverage.size() != (size_t)target.w * target.h) return false;
+    if (!antiAliased) for (uint8_t& value : coverage) value = value >= 128 ? 255 : 0;
+    const std::vector<uint8_t> oldSelection = target.sel;
+    target.sel = std::move(coverage);
+    if (feather > 0) featherSel(target, feather);
+    if (!oldSelection.empty()) {
+        for (size_t i = 0; i < target.sel.size(); ++i)
+            target.sel[i] = to8(target.sel[i] / 255.0f * oldSelection[i] / 255.0f);
+    }
+    fillSelection(target, rgba, opacity, blend);
+    target.sel = oldSelection;
     return true;
 }
 static std::vector<uint8_t> pathSelection() { return pathSelection(doc.workPath); }
@@ -8775,9 +8845,11 @@ static void pathsPanel(float height) {
             if (ImGui::BeginPopupContextItem("path-context")) {
                 if (isWork) {
                     if (ImGui::MenuItem("Save Path")) { action = "save"; actionName = name; }
+                    if (ImGui::MenuItem("Fill Path...")) openPathFillDialog(pathKey);
                     if (ImGui::MenuItem("Delete Path")) { action = "delete"; actionName = "work"; }
                 } else {
                     if (ImGui::MenuItem("Duplicate Path")) { action = "duplicate"; actionName = name; }
+                    if (ImGui::MenuItem("Fill Path...")) openPathFillDialog(pathKey);
                     if (ImGui::MenuItem("Rename Path...")) {
                         renameSource = name; snprintf(renameText, sizeof renameText, "%s", name.c_str()); renameOpen = true;
                     }
