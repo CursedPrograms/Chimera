@@ -286,6 +286,30 @@ static bool pathComponentsCanBePickedAndMoved() {
            !App::movePathComponents(path, {0, 99}, 1, 1);
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/move_mods.rs alt-drag duplicate gesture)
+static bool pathComponentsCanBeCopiedForAltDrag() {
+    BezierPath path = rectangularPath(2, 2, 20, 20);
+    BezierPath inner = rectangularPath(6, 6, 16, 16);
+    inner[0].op = PATH_JOIN;
+    path.push_back(inner[0]);
+    BezierPath front = rectangularPath(10, 10, 28, 28);
+    front[0].op = PATH_SUBTRACT;
+    path.push_back(front[0]);
+    const BezierPath before = path;
+    std::vector<int> copies;
+    if (!App::copyPathComponents(path, {2, 0}, copies) || copies != std::vector<int>{3, 5} || path.size() != 6 ||
+        path[3].op != PATH_COMBINE || path[4].op != PATH_JOIN || path[5].op != PATH_SUBTRACT ||
+        path[3].knots[0].ax != before[0].knots[0].ax || path[4].knots[0].ay != before[1].knots[0].ay ||
+        path[5].knots[0].ax != before[2].knots[0].ax) return false;
+    if (!App::movePathComponents(path, copies, 7, 9) ||
+        path[0].knots[0].ax != before[0].knots[0].ax ||
+        path[3].knots[0].ax != before[0].knots[0].ax + 7 ||
+        path[4].knots[0].ay != before[1].knots[0].ay + 9 ||
+        path[5].knots[0].ax != before[2].knots[0].ax + 7) return false;
+    const size_t size = path.size();
+    return !App::copyPathComponents(path, {1, 0}, copies) && path.size() == size && copies.empty();
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee and anchor drag)
 static bool directSelectionMarqueePicksAndMovesAnchors() {
     BezierPath path = rectangularPath(2, 2, 20, 20);
@@ -2984,6 +3008,7 @@ int runSelfTests() {
         {"Canvas path context hit follows outline and zoom", canvasPathContextHitUsesOutlineAndScreenTolerance},
         {"Path components respect boolean operations", pathComponentsRespectBooleanOperations},
         {"Path components can be picked and moved", pathComponentsCanBePickedAndMoved},
+        {"Path components can be copied for Alt-drag", pathComponentsCanBeCopiedForAltDrag},
         {"Direct Selection marquee picks and moves anchors", directSelectionMarqueePicksAndMovesAnchors},
         {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},

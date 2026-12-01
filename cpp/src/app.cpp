@@ -3432,6 +3432,7 @@ static float penStrokeWidth = 4;
 static int penPathOperation = PATH_COMBINE;
 static std::vector<int> penPathSelectedComponents;
 static std::uint64_t penPathSelectionSignature = 0;
+static bool penPathCopyPending = false;
 static std::vector<std::array<int, 2>> penSelectedAnchors;
 static std::uint64_t penAnchorSelectionSignature = 0;
 static bool penAnchorMarquee = false, penAnchorMarqueeAdd = false;
@@ -3604,6 +3605,33 @@ bool movePathComponents(BezierPath& path, const std::vector<int>& componentHeads
                 knot.ax += dx; knot.ix += dx; knot.ox += dx;
                 knot.ay += dy; knot.iy += dy; knot.oy += dy;
             }
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/move_mods.rs duplicate)
+bool copyPathComponents(BezierPath& path, const std::vector<int>& componentHeads, std::vector<int>& copiedHeads) {
+    copiedHeads.clear();
+    if (componentHeads.empty()) return false;
+    std::vector<int> heads = componentHeads;
+    std::sort(heads.begin(), heads.end());
+    heads.erase(std::unique(heads.begin(), heads.end()), heads.end());
+    for (int head : heads)
+        if (head < 0 || head >= (int)path.size() || (head > 0 && path[head].op == PATH_JOIN)) return false;
+
+    std::vector<std::vector<Subpath>> components;
+    components.reserve(heads.size());
+    for (int head : heads) {
+        std::vector<Subpath> component;
+        size_t end = (size_t)head + 1;
+        while (end < path.size() && path[end].op == PATH_JOIN) ++end;
+        component.insert(component.end(), path.begin() + head, path.begin() + end);
+        components.push_back(std::move(component));
+    }
+    copiedHeads.reserve(components.size());
+    for (const auto& component : components) {
+        copiedHeads.push_back((int)path.size());
+        path.insert(path.end(), component.begin(), component.end());
     }
     return true;
 }
@@ -5527,7 +5555,7 @@ static void canvasInput() {
             const int pm = penMode();
             int sb, kn, part;
             penAnchorMarquee = false;
-            penGrabSub = penGrabKnot = -1; penGrabPart = 0;
+            penGrabSub = penGrabKnot = -1; penGrabPart = 0; penPathCopyPending = false;
             if (pm == PN_PEN || pm == PN_CURVE) {
                 if (penSub >= 0 && penSub < (int)doc.workPath.size()) {
                     Subpath& sp = doc.workPath[penSub];
@@ -5612,7 +5640,7 @@ static void canvasInput() {
                     break;
                 }
                 auto selected = std::find(penPathSelectedComponents.begin(), penPathSelectedComponents.end(), head);
-                if (io.KeyShift && selected != penPathSelectedComponents.end()) {
+                if (io.KeyShift && !io.KeyAlt && selected != penPathSelectedComponents.end()) {
                     penPathSelectedComponents.erase(selected);
                     penPathSelectionSignature = penPathSelectedComponents.empty() ? 0 : penPathSignature(doc.workPath);
                     break;
@@ -5622,7 +5650,8 @@ static void canvasInput() {
                 else if (io.KeyShift && selected == penPathSelectedComponents.end())
                     penPathSelectedComponents.push_back(head);
                 penPathSelectionSignature = penPathSignature(doc.workPath);
-                remember("Move Path");
+                penPathCopyPending = io.KeyAlt;
+                remember(io.KeyAlt ? "Copy Path" : "Move Path");
                 penGrabSub = head; penGrabPart = 3;
                 break;
             }
@@ -5799,6 +5828,17 @@ static void canvasInput() {
             const float dx = c.x - penLast.x, dy = c.y - penLast.y;
             if (penGrabPart == 3) {
                 if (penMode() == PN_PATHSEL) {
+                    if (penPathCopyPending) {
+                        std::vector<int> copies;
+                        if (!App::copyPathComponents(doc.workPath, penPathSelectedComponents, copies)) {
+                            penPathCopyPending = false;
+                            say("The selected path components could not be copied");
+                            break;
+                        }
+                        penPathSelectedComponents = std::move(copies);
+                        penPathSelectionSignature = penPathSignature(doc.workPath);
+                        penPathCopyPending = false;
+                    }
                     const std::vector<int> heads = penPathSelectedComponents.empty()
                         ? std::vector<int>{penGrabSub} : penPathSelectedComponents;
                     if (!App::movePathComponents(doc.workPath, heads, dx, dy)) { say("The selected path component could not be moved"); break; }
@@ -5977,6 +6017,7 @@ static void canvasInput() {
             }
             penFree.clear();
             penGrabSub = penGrabKnot = -1;
+            penPathCopyPending = false;
             break;
         case T_MARK:
             markDrag = -1;
@@ -10403,17 +10444,17 @@ void script(const std::string& what) {
         doc.sel = pathSelection(doc.workPath);
         fillSelection(doc, fg, 1, BM_Normal);
         doc.sel = savedSelection;
-        Toolbar::select(Toolbar::DIRECT_SELECTION); syncTool();
-        penSelectedAnchors.clear();
-        if (!doc.workPath.empty() && !doc.workPath.front().knots.empty()) {
-            const Knot& firstAnchor = doc.workPath.front().knots.front();
-            penSelectedAnchors = App::pathAnchorsInRect(doc.workPath, firstAnchor.ax - 2, firstAnchor.ay - 2,
-                                                        firstAnchor.ax + 2, firstAnchor.ay + 2);
-        }
-        penAnchorSelectionSignature = penSelectedAnchors.empty() ? 0 : penPathSignature(doc.workPath);
+        const int accessoryHead = App::pathComponentAt(doc.workPath, 70, 70, 1, 0);
+        std::vector<int> copiedHeads;
+        const bool copiedPath = accessoryHead >= 0 &&
+            App::copyPathComponents(doc.workPath, {accessoryHead}, copiedHeads) &&
+            App::movePathComponents(doc.workPath, copiedHeads, 70, 0);
+        Toolbar::select(Toolbar::PATH_SELECTION); syncTool();
+        penPathSelectedComponents = copiedPath ? copiedHeads : std::vector<int>{};
+        penPathSelectionSignature = penPathSelectedComponents.empty() ? 0 : penPathSignature(doc.workPath);
         selChanged(); changed(); fitNext = true;
-        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; combined %zu paths; marquee anchors=%zu; tool=%s; fill and stroke rendered; visible=%d\n",
-                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), doc.workPath.size(), penSelectedAnchors.size(),
+        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; combined %zu paths; copied component=%d; tool=%s; fill and stroke rendered; visible=%d\n",
+                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), doc.workPath.size(), copiedPath,
                 Toolbar::label(Toolbar::current()), noDoc ? 0 : 1);
         return;
     }
