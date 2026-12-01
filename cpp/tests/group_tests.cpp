@@ -653,6 +653,12 @@ static bool freeformPenFitsCurvesAndUsesPhotoShopCloseTolerance() {
            traceMaxDeviation(tight, sine) < traceMaxDeviation(loose, sine);
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen_rubber_band_tests.rs off_by_default_the_pen_draws_no_line_to_the_pointer)
+static bool penRubberBandPreviewDefaultsOffAndLeavesOtherPensOn() {
+    return !App::penPreviewLineVisible(true, false) && App::penPreviewLineVisible(true, true) &&
+           App::penPreviewLineVisible(false, false) && App::penPreviewLineVisible(false, true);
+}
+
 // after PhotoCraft (crates/vector/src/trace.rs corners_have_bounded_work_for_many_tiny_segments)
 static bool pathCornerDetectionWorkIsBounded() {
     std::vector<VectorTrace::Point> points;
@@ -3158,6 +3164,7 @@ int runSelfTests() {
         {"freehand path fitting follows curve fixtures", freehandTraceFitsFixtures},
         {"freehand path fitting rejects hostile input", freehandTraceRejectsHostileInput},
         {"Freeform Pen fits curves and applies close tolerance", freeformPenFitsCurvesAndUsesPhotoShopCloseTolerance},
+        {"Pen Rubber Band preview defaults off without hiding other pens", penRubberBandPreviewDefaultsOffAndLeavesOtherPensOn},
         {"path corner detection has bounded work", pathCornerDetectionWorkIsBounded},
         {"path tracing rejects invalid masks", pathContoursRejectInvalidMasks},
         {"deep knockout uses the Background floor", deepKnockoutUsesBackgroundFloor},

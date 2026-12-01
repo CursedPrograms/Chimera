@@ -3467,6 +3467,8 @@ static int penGrabSub = -1, penGrabKnot = -1, penGrabPart = 0;   // dragging: 0 
 static std::vector<float> penFree;      // the Freeform Pen's points as it's dragged
 static float penStrokeWidth = 4;
 static float penCurveFit = 2;
+static bool penRubberBand = false;
+static bool penOptionsScriptOpen = false;
 static int penPathOperation = PATH_COMBINE;
 static float penMergeTolerance = 0.1f;
 static std::vector<int> penPathSelectedComponents;
@@ -3975,6 +3977,11 @@ bool fitFreeformPenPath(const std::vector<std::array<double, 2>>& points, float 
                         std::fabs(first[0] - last[0]) <= reach && std::fabs(first[1] - last[1]) <= reach &&
                         length > 24.0 / zoom;
     return VectorTrace::fitTrace(points, tolerance, closed, result);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/overlay.rs rubber_band_shown)
+bool penPreviewLineVisible(bool standardPen, bool rubberBandEnabled) {
+    return !standardPen || rubberBandEnabled;
 }
 
 // after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee)
@@ -6577,7 +6584,10 @@ static void drawCanvas() {
         }
         if (penFree.size() >= 4) { std::vector<ImVec2> pts; for (size_t k = 0; k + 1 < penFree.size(); k += 2) pts.push_back(toScreen(penFree[k], penFree[k + 1])); dl->AddPolyline(pts.data(), (int)pts.size(), C_PINK, 0, 1.5f); }
         // the Pen's next segment, to the mouse
-        if ((penMode() == PN_PEN || penMode() == PN_CURVE) && penSub >= 0 && penSub < (int)doc.workPath.size() && !doc.workPath[penSub].knots.empty() && ImGui::IsWindowHovered() && !dragging) {
+        if ((penMode() == PN_PEN || penMode() == PN_CURVE) &&
+            App::penPreviewLineVisible(penMode() == PN_PEN, penRubberBand) && penSub >= 0 &&
+            penSub < (int)doc.workPath.size() && !doc.workPath[penSub].knots.empty() &&
+            ImGui::IsWindowHovered() && !dragging) {
             const Knot& l = doc.workPath[penSub].knots.back();
             dl->AddLine(toScreen(l.ax, l.ay), io.MousePos, IM_COL32(255, 255, 255, 120), 1);
         }
@@ -8999,6 +9009,16 @@ static void optionsBar() {
             ImGui::SameLine(0, 8);
             sliderF("Curve Fit", &penCurveFit, 0.5f, 10.0f, "%.1f px");
         }
+        if (penMode() == PN_PEN) {
+            ImGui::SameLine(0, 6);
+            if (Toolbar::iconButton("##penOptions", "settings", "Set additional pen and path options"))
+                ImGui::OpenPopup("##penOptions");
+            if (penOptionsScriptOpen) { ImGui::OpenPopup("##penOptions"); penOptionsScriptOpen = false; }
+            if (ImGui::BeginPopup("##penOptions")) {
+                ImGui::Checkbox("Rubber Band", &penRubberBand);
+                ImGui::EndPopup();
+            }
+        }
         size_t componentCount = 0;
         bool closedComponents = true;
         for (size_t i = 0; i < doc.workPath.size(); ++i) {
@@ -10853,6 +10873,22 @@ static bool jobRunning() { return !clOut.empty() || !btOut.empty() || !mmRun.out
 bool busy() { return jobRunning() || Changeling::stepsLoading(); }
 
 void script(const std::string& what) {
+    if (what == "pen-rubber-band") {
+        noDoc = false;
+        doc = newDoc(640, 420, true); hist = History();
+        addLayer(doc, emptyLayer(doc, "Path artwork"));
+        Subpath path; path.knots.resize(2);
+        path.knots[0].ax = path.knots[0].ix = path.knots[0].ox = 160;
+        path.knots[0].ay = path.knots[0].iy = path.knots[0].oy = 180;
+        path.knots[1].ax = path.knots[1].ix = path.knots[1].ox = 460;
+        path.knots[1].ay = path.knots[1].iy = path.knots[1].oy = 240;
+        doc.workPath = {path}; selectedPath = "work"; penSub = 0;
+        penRubberBand = false; penOptionsScriptOpen = true;
+        Toolbar::select(Toolbar::PEN); syncTool();
+        selChanged(); changed(); fitNext = true;
+        fprintf(stderr, "pen-rubber-band: Pen options open; Rubber Band is off by default\n");
+        return;
+    }
     if (what == "freeform-pen") {
         noDoc = false;
         doc = newDoc(640, 420, true); hist = History();
