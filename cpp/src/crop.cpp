@@ -2316,3 +2316,566 @@ bool taskBarEligible(bool isCropTool, bool taskBarEnabled, bool dialogOpen, bool
 }
 
 } // namespace Crop
+
+// ---------- Perspective Crop (after PhotoCraft perspective_crop_ui.rs & algo/transform.rs) ----------
+
+namespace PCrop {
+
+static bool quadFinite(const Quad& q) {
+    for (const auto& pt : q) {
+        if (!std::isfinite(pt[0]) || !std::isfinite(pt[1])) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/transform.rs convex_quad)
+bool convexQuad(const Quad& q) {
+    if (!quadFinite(q)) return false;
+    double area2 = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const auto& a = q[i];
+        const auto& b = q[(i + 1) % 4];
+        const auto& c = q[(i + 2) % 4];
+        const double e1x = b[0] - a[0], e1y = b[1] - a[1];
+        const double e2x = c[0] - b[0], e2y = c[1] - b[1];
+        const double cross = e1x * e2y - e1y * e2x;
+        if (std::isnan(cross) || cross <= 1e-3 * std::hypot(e1x, e1y) * std::hypot(e2x, e2y)) {
+            return false;
+        }
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    return std::isfinite(area2) && area2 >= 2.0;
+}
+
+// after PhotoCraft (crates/algo/src/transform.rs Homography::rect_to_quad — Heckbert §2.2.3)
+std::optional<Homography> rectToQuad(const std::array<double, 4>& r, const Quad& q) {
+    if (!quadFinite(q)) return std::nullopt;
+    const double rw = r[2] - r[0], rh = r[3] - r[1];
+    if (!std::isfinite(rw) || !std::isfinite(rh) || std::fabs(rw) < 1e-12 || std::fabs(rh) < 1e-12) {
+        return std::nullopt;
+    }
+    const auto& p0 = q[0];
+    const auto& p1 = q[1];
+    const auto& p2 = q[2];
+    const auto& p3 = q[3];
+    const double dx1 = p1[0] - p2[0], dx2 = p3[0] - p2[0];
+    const double sx = p0[0] - p1[0] + p2[0] - p3[0];
+    const double dy1 = p1[1] - p2[1], dy2 = p3[1] - p2[1];
+    const double sy = p0[1] - p1[1] + p2[1] - p3[1];
+    const double det = dx1 * dy2 - dx2 * dy1;
+    if (!std::isfinite(det) || std::fabs(det) < 1e-12) return std::nullopt;
+    const double g = (sx * dy2 - sy * dx2) / det;
+    const double h = (dx1 * sy - dy1 * sx) / det;
+    const double a = p1[0] - p0[0] + g * p1[0];
+    const double b = p3[0] - p0[0] + h * p3[0];
+    const double c = p0[0];
+    const double d = p1[1] - p0[1] + g * p1[1];
+    const double e = p3[1] - p0[1] + h * p3[1];
+    const double f = p0[1];
+    // Compose unit-square-to-quad with rect-to-unit-square: u = (x - rx0)/rw, v = (y - ry0)/rh.
+    const double iw = 1.0 / rw, ih = 1.0 / rh;
+    const double ox = -r[0] * iw, oy = -r[1] * ih;
+    const double den = g * ox + h * oy + 1.0;
+    if (!std::isfinite(den) || std::fabs(den) < 1e-12) return std::nullopt;
+    Homography out = {
+        (a * iw) / den, (b * ih) / den, (a * ox + b * oy + c) / den,
+        (d * iw) / den, (e * ih) / den, (d * ox + e * oy + f) / den,
+        (g * iw) / den, (h * ih) / den, 1.0
+    };
+    for (double v : out) {
+        if (!std::isfinite(v)) return std::nullopt;
+    }
+    return out;
+}
+
+std::array<double, 2> applyHomography(const Homography& h, double u, double v) {
+    const double w = h[6] * u + h[7] * v + h[8];
+    if (!std::isfinite(w) || std::fabs(w) < 1e-15) return {0.0, 0.0};
+    return {(h[0] * u + h[1] * v + h[2]) / w, (h[3] * u + h[4] * v + h[5]) / w};
+}
+
+// after PhotoCraft (crates/algo/src/transform.rs quad_size)
+std::pair<double, double> quadSize(const Quad& q) {
+    auto len = [](const std::array<double, 2>& a, const std::array<double, 2>& b) {
+        return std::hypot(b[0] - a[0], b[1] - a[1]);
+    };
+    return {(len(q[0], q[1]) + len(q[3], q[2])) * 0.5, (len(q[0], q[3]) + len(q[1], q[2])) * 0.5};
+}
+
+// after PhotoCraft (crates/algo/src/transform.rs perspective_estimate)
+static std::optional<std::pair<double, double>> perspectiveEstimate(const Quad& q, const std::array<double, 2>& center) {
+    const auto H = rectToQuad({0.0, 0.0, 1.0, 1.0}, q);
+    if (!H) return std::nullopt;
+    const double a = (*H)[0], b = (*H)[1], d = (*H)[3], e = (*H)[4], g = (*H)[6], h = (*H)[7];
+    if ((std::min)(std::fabs(g), std::fabs(h)) < MIN_FORESHORTENING) return std::nullopt;
+    const double cx = center[0], cy = center[1];
+    const double ux = a - g * cx, uy = d - g * cy;
+    const double vx = b - h * cx, vy = e - h * cy;
+    const double focal2 = -(ux * vx + uy * vy) / (g * h);
+    if (!std::isfinite(focal2) || focal2 <= 0.0) return std::nullopt;
+    const double focal = std::sqrt(focal2);
+    const double num = std::hypot(std::hypot(ux, uy), g * focal);
+    const double den = std::hypot(std::hypot(vx, vy), h * focal);
+    if (!std::isfinite(num) || !std::isfinite(den) || den <= 0.0) return std::nullopt;
+    const double aspect = num / den;
+    if (!std::isfinite(aspect) || aspect <= 0.0) return std::nullopt;
+    auto scaleAt = [&](double s, double t, const std::array<double, 2>& pt) {
+        return std::hypot(a - pt[0] * g, d - pt[1] * g) / (1.0 + g * s + h * t);
+    };
+    const double s0 = scaleAt(0.0, 0.0, q[0]);
+    const double s1 = scaleAt(1.0, 0.0, q[1]);
+    const double s2 = scaleAt(1.0, 1.0, q[2]);
+    const double s3 = scaleAt(0.0, 1.0, q[3]);
+    const double width = (std::max)({0.0, s0, s1, s2, s3});
+    if (!std::isfinite(width) || width <= 0.0) return std::nullopt;
+    return std::make_pair(width, aspect);
+}
+
+// after PhotoCraft (crates/algo/src/transform.rs perspective_size)
+static std::optional<std::pair<double, double>> perspectiveSize(const Quad& q, const std::array<double, 2>& center) {
+    const auto base = perspectiveEstimate(q, center);
+    if (!base) return std::nullopt;
+    const double width = base->first, aspect = base->second;
+    for (int corner = 0; corner < 4; ++corner) {
+        for (int axis = 0; axis < 2; ++axis) {
+            for (double step : {-1.0, 1.0}) {
+                Quad nudged = q;
+                nudged[corner][axis] += step;
+                const auto other = perspectiveEstimate(nudged, center);
+                if (!other) return std::nullopt;
+                if (std::fabs(other->second / aspect - 1.0) > MAX_ASPECT_SWING) return std::nullopt;
+            }
+        }
+    }
+    return std::make_pair(width, width / aspect);
+}
+
+// after PhotoCraft (crates/algo/src/transform.rs quad_free_size)
+std::pair<double, double> quadFreeSize(const Quad& q, const std::array<double, 2>& center) {
+    auto len = [](const std::array<double, 2>& a, const std::array<double, 2>& b) {
+        return std::hypot(b[0] - a[0], b[1] - a[1]);
+    };
+    const double edgeW = (std::max)(len(q[0], q[1]), len(q[3], q[2]));
+    const double edgeH = (std::max)(len(q[0], q[3]), len(q[1], q[2]));
+    auto nearEdge = [](double v, double edge) {
+        return std::isfinite(v) && v >= edge / MAX_ESTIMATE_RATIO && v <= edge * MAX_ESTIMATE_RATIO;
+    };
+    if (const auto est = perspectiveSize(q, center)) {
+        if (nearEdge(est->first, edgeW) && nearEdge(est->second, edgeH)) return *est;
+    }
+    return {edgeW, edgeH};
+}
+
+// after PhotoCraft (crates/engine/src/cmd/perspective_crop_cmds.rs out_size)
+std::optional<std::pair<uint32_t, uint32_t>> outSize(const Quad& q, const std::array<double, 2>& center,
+                                                     std::optional<double> widthPx, std::optional<double> heightPx) {
+    auto validSide = [](std::optional<double> v) -> std::optional<double> {
+        if (!v) return std::nullopt;
+        const double r = std::round(*v);
+        if (!std::isfinite(r) || r < 1.0 || r > static_cast<double>(MAX_SIDE)) return std::nullopt;
+        return r;
+    };
+    if (widthPx && !validSide(widthPx)) return std::nullopt;
+    if (heightPx && !validSide(heightPx)) return std::nullopt;
+    const auto ws = validSide(widthPx);
+    const auto hs = validSide(heightPx);
+    const auto [qw, qh] = quadSize(q);
+    double w = 0.0, h = 0.0;
+    if (ws && hs) {
+        w = *ws; h = *hs;
+    } else if (ws) {
+        if (qw <= 0.0) return std::nullopt;
+        w = *ws; h = *ws * qh / qw;
+    } else if (hs) {
+        if (qh <= 0.0) return std::nullopt;
+        w = *hs * qw / qh; h = *hs;
+    } else {
+        const auto free = quadFreeSize(q, center);
+        w = free.first; h = free.second;
+    }
+    const double rw = (std::max)(1.0, std::round(w));
+    const double rh = (std::max)(1.0, std::round(h));
+    if (!std::isfinite(rw) || !std::isfinite(rh) || rw > static_cast<double>(MAX_SIDE) || rh > static_cast<double>(MAX_SIDE)) {
+        return std::nullopt;
+    }
+    return std::make_pair(static_cast<uint32_t>(rw), static_cast<uint32_t>(rh));
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs size_params)
+OutSizeParams sizeParams(const Crop::SizeOptions& o, double docDpi, double ptPerIn) {
+    OutSizeParams out;
+    const auto res = Crop::resolutionPpi(o);
+    const double dpi = res.value_or(docDpi > 0.0 ? docDpi : 72.0);
+    auto toPx = [&](const std::string& text) -> std::optional<double> {
+        const auto p = Crop::parseLength(text, Crop::LengthUnit::Pixels);
+        if (!p) return std::nullopt;
+        const double px = std::round(Crop::unitToPx(p->first, p->second, dpi, ptPerIn));
+        return (std::isfinite(px) && px >= 1.0) ? std::optional<double>(px) : std::nullopt;
+    };
+    out.widthPx = toPx(o.width);
+    out.heightPx = toPx(o.height);
+    if (res && *res >= 1.0 && *res <= MAX_RESOLUTION) out.resolutionPpi = *res;
+    return out;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs pending)
+bool pending(const State& st) {
+    return st.hasQuad || !st.clicks.empty() || st.drag.kind != DragKind::None;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs is_click)
+bool isClick(double zoom, const std::array<double, 2>& start, const std::array<double, 2>& cur) {
+    const double click = Crop::tolerance(zoom) * CLICK_PX / 8.0;
+    return std::fabs(cur[0] - start[0]) <= click && std::fabs(cur[1] - start[1]) <= click;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs dragging)
+bool dragging(const State& st, bool isPCropTool, double zoom) {
+    if (!isPCropTool) return false;
+    switch (st.drag.kind) {
+    case DragKind::New: return !isClick(zoom, st.drag.start, st.drag.cur);
+    case DragKind::Corner:
+    case DragKind::Move: return true;
+    default: return false;
+    }
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs cancel)
+void cancel(State& st) {
+    st.hasQuad = false;
+    st.drag = Drag{};
+    st.clicks.clear();
+    st.hasHover = false;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs cancel_stale)
+bool cancelStale(State& st, std::optional<int> activeDocId) {
+    bool cancelled = false;
+    if (pending(st) && st.hasDoc && (!activeDocId || st.docId != *activeDocId)) {
+        cancel(st);
+        cancelled = true;
+    }
+    if (activeDocId) {
+        st.hasDoc = true;
+        st.docId = *activeDocId;
+    } else {
+        st.hasDoc = false;
+        st.docId = -1;
+    }
+    return cancelled;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs ordered)
+Quad ordered(const Quad& points) {
+    double cx = 0.0, cy = 0.0;
+    for (const auto& p : points) { cx += p[0]; cy += p[1]; }
+    cx *= 0.25; cy *= 0.25;
+    Quad v = points;
+    std::sort(v.begin(), v.end(), [&](const std::array<double, 2>& a, const std::array<double, 2>& b) {
+        return std::atan2(a[1] - cy, a[0] - cx) < std::atan2(b[1] - cy, b[0] - cx);
+    });
+    size_t first = 0;
+    for (size_t i = 1; i < 4; ++i) {
+        if (v[i][0] + v[i][1] < v[first][0] + v[first][1]) first = i;
+    }
+    std::rotate(v.begin(), v.begin() + static_cast<ptrdiff_t>(first), v.end());
+    return v;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs inside)
+bool inside(const Quad& q, const std::array<double, 2>& p) {
+    for (int i = 0; i < 4; ++i) {
+        const auto& a = q[i];
+        const auto& b = q[(i + 1) % 4];
+        if ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) < 0.0) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs new_box)
+std::optional<Quad> newBox(const std::array<double, 2>& start, const std::array<double, 2>& cur, bool square, bool centred) {
+    if (!std::isfinite(start[0]) || !std::isfinite(start[1]) || !std::isfinite(cur[0]) || !std::isfinite(cur[1])) {
+        return std::nullopt;
+    }
+    double dx = cur[0] - start[0], dy = cur[1] - start[1];
+    if (square) {
+        const double side = (std::min)(std::fabs(dx), std::fabs(dy));
+        dx = std::copysign(side, dx);
+        dy = std::copysign(side, dy);
+    }
+    const std::array<double, 2> a = centred ? std::array<double, 2>{start[0] - dx, start[1] - dy} : start;
+    const std::array<double, 2> b = {start[0] + dx, start[1] + dy};
+    const double x0 = (std::min)(a[0], b[0]), y0 = (std::min)(a[1], b[1]);
+    const double x1 = (std::max)(a[0], b[0]), y1 = (std::max)(a[1], b[1]);
+    if (!(x1 > x0 && y1 > y0)) return std::nullopt;
+    return Quad{{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}};
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs axis_rect)
+bool axisRect(const Quad& q) {
+    for (int i = 0; i < 4; ++i) {
+        const auto& a = q[i];
+        const auto& b = q[(i + 1) % 4];
+        if ((a[0] == b[0]) == (a[1] == b[1])) return false;
+    }
+    return true;
+}
+
+std::optional<Quad> activeQuad(const State& st) {
+    if (st.drag.kind == DragKind::New) {
+        return newBox(st.drag.start, st.drag.cur, st.drag.square, st.drag.centred);
+    }
+    if (st.hasQuad && quadFinite(st.quad)) return st.quad;
+    return std::nullopt;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs click_preview)
+std::optional<Quad> clickPreview(const State& st) {
+    if (!st.hasHover || !std::isfinite(st.hover[0]) || !std::isfinite(st.hover[1])) return std::nullopt;
+    if (st.clicks.size() == 2) return Quad{{st.clicks[0], st.clicks[1], st.hover, st.hover}};
+    if (st.clicks.size() == 3) return Quad{{st.clicks[0], st.clicks[1], st.clicks[2], st.hover}};
+    return std::nullopt;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs grid_steps)
+size_t gridSteps(float sideScreenPx) {
+    if (!std::isfinite(sideScreenPx) || sideScreenPx <= 0.0f) return 2;
+    const int n = static_cast<int>(std::lround(sideScreenPx / 48.0f));
+    return static_cast<size_t>((std::max)(2, (std::min)(12, n)));
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs grid_lines)
+std::vector<std::array<std::array<double, 2>, 2>> gridLines(const Quad& q, size_t n) {
+    std::vector<std::array<std::array<double, 2>, 2>> out;
+    if (n <= 1 || !quadFinite(q)) return out;
+    auto lerpPt = [](const std::array<double, 2>& a, const std::array<double, 2>& b, double t) -> std::array<double, 2> {
+        return {a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t};
+    };
+    const auto H = convexQuad(q) ? rectToQuad({0.0, 0.0, 1.0, 1.0}, q) : std::nullopt;
+    auto at = [&](double u, double v) -> std::array<double, 2> {
+        if (H) return applyHomography(*H, u, v);
+        return lerpPt(lerpPt(q[0], q[1], u), lerpPt(q[3], q[2], u), v);
+    };
+    out.reserve((n - 1) * 2);
+    for (size_t k = 1; k < n; ++k) {
+        const double t = static_cast<double>(k) / static_cast<double>(n);
+        out.push_back({at(t, 0.0), at(t, 1.0)});
+        out.push_back({at(0.0, t), at(1.0, t)});
+    }
+    return out;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs clip_half_plane)
+static std::vector<std::array<double, 2>> clipHalfPlane(const std::vector<std::array<double, 2>>& poly,
+                                                        const std::array<double, 2>& a,
+                                                        const std::array<double, 2>& b, double side) {
+    std::vector<std::array<double, 2>> out;
+    if (poly.empty()) return out;
+    auto d = [&](const std::array<double, 2>& p) {
+        return side * ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]));
+    };
+    out.reserve(poly.size() + 1);
+    for (size_t i = 0; i < poly.size(); ++i) {
+        const auto& p = poly[i];
+        const auto& n = poly[(i + 1) % poly.size()];
+        const double dp = d(p), dn = d(n);
+        if (dp >= 0.0) out.push_back(p);
+        if ((dp >= 0.0) != (dn >= 0.0) && std::fabs(dp - dn) > std::numeric_limits<double>::epsilon()) {
+            const double t = dp / (dp - dn);
+            out.push_back({p[0] + (n[0] - p[0]) * t, p[1] + (n[1] - p[1]) * t});
+        }
+    }
+    return out;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs shield_pieces)
+std::vector<std::vector<std::array<double, 2>>> shieldPieces(const Quad& canvas, const Quad& q) {
+    std::vector<std::vector<std::array<double, 2>>> out;
+    if (!quadFinite(canvas) || !quadFinite(q)) return out;
+    double area = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const auto& a = q[i];
+        const auto& b = q[(i + 1) % 4];
+        area += a[0] * b[1] - b[0] * a[1];
+    }
+    if (!std::isfinite(area) || std::fabs(area) < 1e-9) return out;
+    const double side = area >= 0.0 ? 1.0 : -1.0;
+    std::vector<std::array<double, 2>> rest(canvas.begin(), canvas.end());
+    for (int i = 0; i < 4; ++i) {
+        const auto& a = q[i];
+        const auto& b = q[(i + 1) % 4];
+        auto outside = clipHalfPlane(rest, a, b, -side);
+        if (outside.size() >= 3) out.push_back(std::move(outside));
+        rest = clipHalfPlane(rest, a, b, side);
+    }
+    return out;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs drag_to)
+static void dragTo(State& st, const std::array<double, 2>& p, Crop::Modifiers mods) {
+    switch (st.drag.kind) {
+    case DragKind::New:
+        st.drag.cur = p;
+        st.drag.square = mods.shift;
+        st.drag.centred = mods.alt;
+        break;
+    case DragKind::Corner: {
+        if (!st.hasQuad || st.drag.index >= 4) return;
+        const auto from = st.drag.quad[st.drag.index];
+        std::array<double, 2> c = {p[0] - st.drag.offset[0], p[1] - st.drag.offset[1]};
+        if (mods.shift) {
+            if (std::fabs(p[0] - st.drag.press[0]) >= std::fabs(p[1] - st.drag.press[1])) {
+                c[1] = from[1];
+            } else {
+                c[0] = from[0];
+            }
+        }
+        st.quad = st.drag.quad;
+        if (mods.alt && axisRect(st.drag.quad)) {
+            const size_t n1 = (st.drag.index + 1) % 4;
+            const size_t n2 = (st.drag.index + 3) % 4;
+            for (size_t j : {n1, n2}) {
+                if (st.drag.quad[j][0] == from[0]) st.quad[j][0] = c[0];
+                else st.quad[j][1] = c[1];
+            }
+        }
+        st.quad[st.drag.index] = c;
+        break;
+    }
+    case DragKind::Move: {
+        const double dx = p[0] - st.drag.start[0], dy = p[1] - st.drag.start[1];
+        for (int i = 0; i < 4; ++i) {
+            st.quad[i] = {st.drag.quad[i][0] + dx, st.drag.quad[i][1] + dy};
+        }
+        st.hasQuad = true;
+        break;
+    }
+    default: break;
+    }
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs pointer)
+PointerResult pointerDown(State& st, bool isPCropTool, std::optional<int> activeDocId, double zoom,
+                          const std::array<double, 2>& p, Crop::Modifiers mods,
+                          bool hasSelection, bool allowDeselect) {
+    if (!isPCropTool) {
+        st.drag = Drag{};
+        return {false, false};
+    }
+    if (!activeDocId || !std::isfinite(p[0]) || !std::isfinite(p[1])) {
+        st.hasHover = false;
+        return {true, false};
+    }
+    cancelStale(st, activeDocId);
+    bool needDeselect = false;
+    if (!st.hasQuad && st.clicks.empty() && hasSelection) {
+        if (!allowDeselect) return {true, false};
+        needDeselect = true;
+    }
+    const double tol = Crop::tolerance(zoom);
+    st.drag = Drag{};
+    if (st.hasQuad) {
+        size_t bestIdx = 4;
+        double bestDist = tol + 1.0;
+        for (size_t i = 0; i < 4; ++i) {
+            const double dist = std::hypot(st.quad[i][0] - p[0], st.quad[i][1] - p[1]);
+            if (dist <= tol && dist < bestDist) {
+                bestDist = dist;
+                bestIdx = i;
+            }
+        }
+        if (bestIdx < 4) {
+            st.drag.kind = DragKind::Corner;
+            st.drag.index = bestIdx;
+            st.drag.offset = {p[0] - st.quad[bestIdx][0], p[1] - st.quad[bestIdx][1]};
+            st.drag.press = p;
+            st.drag.quad = st.quad;
+        } else if (inside(st.quad, p)) {
+            st.drag.kind = DragKind::Move;
+            st.drag.start = p;
+            st.drag.quad = st.quad;
+        }
+    } else {
+        st.drag.kind = DragKind::New;
+        st.drag.start = p;
+        st.drag.cur = p;
+        st.drag.square = mods.shift;
+        st.drag.centred = mods.alt;
+    }
+    return {true, needDeselect};
+}
+
+bool pointerMove(State& st, bool isPCropTool, std::optional<int> activeDocId,
+                 const std::array<double, 2>& p, Crop::Modifiers mods) {
+    if (!isPCropTool) {
+        st.drag = Drag{};
+        return false;
+    }
+    if (!activeDocId || !std::isfinite(p[0]) || !std::isfinite(p[1])) {
+        st.hasHover = false;
+        return true;
+    }
+    cancelStale(st, activeDocId);
+    if (st.drag.kind == DragKind::None && !st.clicks.empty()) {
+        st.hasHover = true;
+        st.hover = p;
+    } else {
+        st.hasHover = false;
+    }
+    dragTo(st, p, mods);
+    return true;
+}
+
+bool pointerUp(State& st, bool isPCropTool, std::optional<int> activeDocId, double zoom,
+               const std::array<double, 2>& p, Crop::Modifiers mods) {
+    if (!isPCropTool) {
+        st.drag = Drag{};
+        return false;
+    }
+    if (!activeDocId || !std::isfinite(p[0]) || !std::isfinite(p[1])) {
+        st.hasHover = false;
+        return true;
+    }
+    cancelStale(st, activeDocId);
+    dragTo(st, p, mods);
+    if (st.drag.kind == DragKind::New) {
+        if (isClick(zoom, st.drag.start, st.drag.cur)) {
+            st.clicks.push_back(st.drag.start);
+            if (st.clicks.size() == 4) {
+                Quad pts = {st.clicks[0], st.clicks[1], st.clicks[2], st.clicks[3]};
+                st.quad = ordered(pts);
+                st.hasQuad = true;
+                st.clicks.clear();
+                st.hasHover = false;
+            }
+        } else if (const auto q = newBox(st.drag.start, st.drag.cur, st.drag.square, st.drag.centred)) {
+            st.clicks.clear();
+            st.hasHover = false;
+            st.quad = *q;
+            st.hasQuad = true;
+        }
+    }
+    st.drag = Drag{};
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs options_bar)
+void frontImage(Crop::SizeOptions& o, int docW, int docH, double docDpi) {
+    if (docW <= 0 || docH <= 0 || !std::isfinite(docDpi) || docDpi <= 0.0) return;
+    o.width = Crop::formatLength(static_cast<double>(docW), Crop::LengthUnit::Pixels);
+    o.height = Crop::formatLength(static_cast<double>(docH), Crop::LengthUnit::Pixels);
+    const bool perCm = (o.resolutionUnit == "px/cm");
+    o.resolution = Crop::fitResolution(perCm ? (docDpi / 2.54) : docDpi, perCm);
+}
+
+void clearFields(Crop::SizeOptions& o) {
+    Crop::clearSize(o);
+    o.resolutionUnit = "px/in";
+}
+
+bool swapFields(Crop::SizeOptions& o) {
+    std::swap(o.width, o.height);
+    return true;
+}
+
+} // namespace PCrop

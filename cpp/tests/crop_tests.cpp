@@ -1095,6 +1095,352 @@ static bool testCropTaskBarEligibility() {
     return true;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs tests)
+static bool testPCropBoxCornerOrderPerspectiveSizeAndStaleDoc() {
+    PCrop::State st;
+    const Crop::Modifiers none{};
+    // Straight drags (no width or no height) leave no quad, while a plain click places a corner.
+    for (auto [x1, y1] : std::array<std::pair<double, double>, 2>{{{10.0, 60.0}, {90.0, 10.0}}}) {
+        PCrop::pointerDown(st, true, 1, 1.0, {10.0, 10.0}, none, false);
+        PCrop::pointerMove(st, true, 1, {x1, y1}, none);
+        PCrop::pointerUp(st, true, 1, 1.0, {x1, y1}, none);
+        if (st.hasQuad || !st.clicks.empty()) return false;
+    }
+    PCrop::pointerDown(st, true, 1, 1.0, {30.0, 30.0}, none, false);
+    PCrop::pointerUp(st, true, 1, 1.0, {30.0, 30.0}, none);
+    if (st.hasQuad || st.clicks.size() != 1 || st.clicks[0] != std::array<double, 2>{30.0, 30.0}) return false;
+    PCrop::cancel(st);
+
+    // Drag a box, move a corner, check free size = (120, 92) (longest edges when camera fails).
+    PCrop::pointerDown(st, true, 1, 1.0, {20.0, 10.0}, none, false);
+    PCrop::pointerMove(st, true, 1, {120.0, 90.0}, none);
+    PCrop::pointerUp(st, true, 1, 1.0, {120.0, 90.0}, none);
+    const PCrop::Quad box = {{{20.0, 10.0}, {120.0, 10.0}, {120.0, 90.0}, {20.0, 90.0}}};
+    if (!st.hasQuad || st.quad != box) return false;
+    PCrop::pointerDown(st, true, 1, 1.0, {121.0, 89.0}, none, false);
+    PCrop::pointerUp(st, true, 1, 1.0, {141.0, 99.0}, none);
+    if (st.quad[2] != std::array<double, 2>{140.0, 100.0}) return false;
+    const auto sz1 = PCrop::outSize(st.quad, {100.0, 75.0}, std::nullopt, std::nullopt);
+    if (!sz1 || sz1->first != 120 || sz1->second != 92) return false;
+
+    // Four clicks in any order -> clockwise starting TL.
+    const PCrop::Quad ord = PCrop::ordered({{{10.0, 90.0}, {100.0, 5.0}, {0.0, 0.0}, {90.0, 100.0}}});
+    const PCrop::Quad wantOrd = {{{0.0, 0.0}, {100.0, 5.0}, {90.0, 100.0}, {10.0, 90.0}}};
+    if (ord != wantOrd) return false;
+
+    // Perspective size estimation (#11798): 800x500 doc -> ~731 x 588.
+    const PCrop::Quad perspQ = {{{100.0, 50.0}, {700.0, 80.0}, {760.0, 450.0}, {40.0, 420.0}}};
+    const auto sz2 = PCrop::outSize(perspQ, {400.0, 250.0}, std::nullopt, std::nullopt);
+    if (!sz2 || std::abs((int)sz2->first - 731) > 1 || std::abs((int)sz2->second - 588) > 1) return false;
+
+    // Switching documents drops the pending quad (#1918), same doc keeps it.
+    if (PCrop::cancelStale(st, 1) || !st.hasQuad) return false;
+    if (!PCrop::cancelStale(st, 2) || st.hasQuad || !st.clicks.empty()) return false;
+
+    // Swap W and H without setting WHR (#7059).
+    Crop::SizeOptions so; so.width = "4 in"; so.height = "6 in";
+    PCrop::swapFields(so);
+    return so.width == "6 in" && so.height == "4 in" && so.ratio != "whr";
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_bar_buttons_tests.rs)
+static bool testPCropBarButtonsSessionVisibility() {
+    PCrop::State st;
+    if (PCrop::pending(st)) return false;
+    st.hasQuad = true; st.quad = {{{20, 20}, {180, 20}, {180, 130}, {20, 130}}};
+    if (!PCrop::pending(st)) return false;
+    PCrop::cancel(st);
+    if (PCrop::pending(st)) return false;
+    st.clicks = {{20.0, 20.0}, {180.0, 25.0}};
+    if (!PCrop::pending(st)) return false;
+    PCrop::cancel(st);
+    return !PCrop::pending(st);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_click_preview_tests.rs)
+static bool testPCropClickPreviewGridAndZeroAreaDrag() {
+    const std::array<double, 2> A = {30.0, 20.0}, B = {170.0, 25.0}, C = {160.0, 130.0}, D = {40.0, 120.0};
+    const Crop::Modifiers none{};
+    auto click = [&](PCrop::State& s, const std::array<double, 2>& p) {
+        PCrop::pointerDown(s, true, 1, 1.0, p, none, false);
+        PCrop::pointerUp(s, true, 1, 1.0, p, none);
+    };
+    auto hover = [&](PCrop::State& s, const std::array<double, 2>& p) {
+        PCrop::pointerMove(s, true, 1, p, none);
+    };
+
+    PCrop::State st;
+    hover(st, {100.0, 70.0});
+    if (PCrop::clickPreview(st).has_value() || st.hasHover) return false;
+    click(st, A);
+    hover(st, {100.0, 70.0});
+    if (PCrop::clickPreview(st).has_value()) return false;
+    click(st, B);
+    hover(st, {120.0, 100.0});
+    if (PCrop::clickPreview(st) != std::optional<PCrop::Quad>(PCrop::Quad{{A, B, {120.0, 100.0}, {120.0, 100.0}}})) return false;
+    hover(st, {90.0, 140.0});
+    if (PCrop::clickPreview(st) != std::optional<PCrop::Quad>(PCrop::Quad{{A, B, {90.0, 140.0}, {90.0, 140.0}}})) return false;
+
+    // Two-click grid meets at the pointer; three-click convex grid uses homography.
+    const std::array<double, 2> h = {120.0, 100.0};
+    const auto gl2 = PCrop::gridLines({A, B, h, h}, 4);
+    if (gl2.size() != 6) return false;
+    int meets = 0;
+    for (const auto& seg : gl2) {
+        if (std::hypot(seg[1][0] - h[0], seg[1][1] - h[1]) < 1e-9) ++meets;
+    }
+    if (meets != 3) return false;
+    const auto H = PCrop::rectToQuad({0.0, 0.0, 1.0, 1.0}, {A, B, C, D});
+    if (!H) return false;
+    const auto midTop = PCrop::applyHomography(*H, 0.5, 0.0);
+    const auto gl4 = PCrop::gridLines({A, B, C, D}, 2);
+    bool hasMid = false;
+    for (const auto& seg : gl4) {
+        if (std::fabs(seg[0][0] - midTop[0]) < 1e-9 && std::fabs(seg[0][1] - midTop[1]) < 1e-9) hasMid = true;
+    }
+    if (!hasMid) return false;
+
+    // Non-finite pointer drops preview; document switch drops clicks & preview.
+    hover(st, {std::numeric_limits<double>::quiet_NaN(), 70.0});
+    if (PCrop::clickPreview(st).has_value()) return false;
+    hover(st, {100.0, 70.0});
+    if (!PCrop::clickPreview(st).has_value()) return false;
+    PCrop::cancelStale(st, 2);
+    if (PCrop::clickPreview(st).has_value() || !st.clicks.empty()) return false;
+
+    // 3 clicks + zero-area straight drag preserves the 3 clicked corners (#13065), 4th click finishes.
+    auto clickDoc = [&](PCrop::State& s, int docId, const std::array<double, 2>& p) {
+        PCrop::pointerDown(s, true, docId, 1.0, p, none, false);
+        PCrop::pointerUp(s, true, docId, 1.0, p, none);
+    };
+    clickDoc(st, 2, A); clickDoc(st, 2, B); clickDoc(st, 2, C);
+    PCrop::pointerMove(st, true, 2, {45.0, 110.0}, none);
+    if (PCrop::clickPreview(st) != std::optional<PCrop::Quad>(PCrop::Quad{{A, B, C, {45.0, 110.0}}})) return false;
+    PCrop::pointerDown(st, true, 2, 1.0, {60.0, 70.0}, none, false);
+    PCrop::pointerMove(st, true, 2, {120.0, 70.0}, none);
+    PCrop::pointerUp(st, true, 2, 1.0, {120.0, 70.0}, none);
+    if (st.hasQuad || st.clicks.size() != 3) return false;
+    clickDoc(st, 2, D);
+    return st.hasQuad && st.clicks.empty() && st.quad == PCrop::Quad{{A, B, C, D}};
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_deselect_tests.rs)
+static bool testPCropDeselectOnFirstPress() {
+    const Crop::Modifiers none{};
+    // First drag requests deselect once; subsequent edits do not.
+    PCrop::State st;
+    const auto r1 = PCrop::pointerDown(st, true, 1, 1.0, {20.0, 20.0}, none, true, true);
+    if (!r1.needDeselect) return false;
+    PCrop::pointerMove(st, true, 1, {180.0, 130.0}, none);
+    PCrop::pointerUp(st, true, 1, 1.0, {180.0, 130.0}, none);
+    if (!st.hasQuad) return false;
+    const auto r2 = PCrop::pointerDown(st, true, 1, 1.0, {20.0, 20.0}, none, true, true);
+    if (r2.needDeselect) return false;
+
+    // Selection made between corner clicks is kept (only the first press deselects).
+    PCrop::State st2;
+    const auto c1 = PCrop::pointerDown(st2, true, 1, 1.0, {20.0, 20.0}, none, true, true);
+    PCrop::pointerUp(st2, true, 1, 1.0, {20.0, 20.0}, none);
+    if (!c1.needDeselect) return false;
+    const auto c2 = PCrop::pointerDown(st2, true, 1, 1.0, {180.0, 25.0}, none, true, true);
+    PCrop::pointerUp(st2, true, 1, 1.0, {180.0, 25.0}, none);
+    if (c2.needDeselect) return false;
+
+    // Without a selection: never requests deselect.
+    PCrop::State st3;
+    const auto n1 = PCrop::pointerDown(st3, true, 1, 1.0, {20.0, 20.0}, none, false, true);
+    if (n1.needDeselect) return false;
+
+    // Refused deselect (e.g. job locks doc): starts no quad.
+    PCrop::State st4;
+    const auto lk = PCrop::pointerDown(st4, true, 1, 1.0, {20.0, 20.0}, none, true, false);
+    PCrop::pointerMove(st4, true, 1, {180.0, 130.0}, none);
+    PCrop::pointerUp(st4, true, 1, 1.0, {180.0, 130.0}, none);
+    return !lk.needDeselect && !PCrop::pending(st4);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_fields_tests.rs)
+static bool testPCropFieldsClampingAlertsFrontImageAndClear() {
+    const std::string pxAlert = "A value between 1.000 Pixels and 300000.000 Pixels is required. Closest value inserted.";
+    const std::string resAlert = "A number between 1.000 and 29999.999 is required. Closest value inserted.";
+    const std::string invalid = "Invalid numeric entry. Restored last valid value.";
+
+    if (Crop::clampLength("-5", "100 px", 72.0) != std::make_pair(std::string("1 px"), std::optional<std::string>(pxAlert))) return false;
+    if (Crop::clampLength("0", "100 px", 72.0) != std::make_pair(std::string("1 px"), std::optional<std::string>(pxAlert))) return false;
+    if (Crop::clampLength("999999", "100 px", 72.0) != std::make_pair(std::string("300000 px"), std::optional<std::string>(pxAlert))) return false;
+    if (Crop::clampLength("1", "100 px", 72.0) != std::make_pair(std::string("1 px"), std::optional<std::string>{})) return false;
+    if (Crop::clampLength("300000", "", 72.0) != std::make_pair(std::string("300000 px"), std::optional<std::string>{})) return false;
+    if (Crop::clampLength("", "100 px", 72.0) != std::make_pair(std::string(""), std::optional<std::string>{})) return false;
+
+    const auto inClamp = Crop::clampLength("9999 in", "100 px", 72.0);
+    if (inClamp.first != "4166.667 in" ||
+        inClamp.second != std::optional<std::string>("A value between 0.014 Inches and 4166.667 Inches is required. Closest value inserted.")) {
+        return false;
+    }
+    if (Crop::clampLength("abc", "120 px", 72.0) != std::make_pair(std::string("120 px"), std::optional<std::string>(invalid))) return false;
+    if (Crop::clampResolution("lots", "300", false) != std::make_pair(std::string("300"), std::optional<std::string>(invalid))) return false;
+    if (Crop::clampResolution("0", "300", false) != std::make_pair(std::string("1"), std::optional<std::string>(resAlert))) return false;
+    if (Crop::clampResolution("99999", "300", false) != std::make_pair(std::string("29999.999"), std::optional<std::string>(resAlert))) return false;
+    if (Crop::clampResolution("20000", "300", false) != std::make_pair(std::string("20000"), std::optional<std::string>{})) return false;
+
+    const auto cmClamp = Crop::clampResolution("99999", "100", true);
+    if (cmClamp.first != "11811.023" ||
+        cmClamp.second != std::optional<std::string>("A number between 0.394 and 11811.023 is required. Closest value inserted.")) {
+        return false;
+    }
+    if (Crop::clampResolution("0", "100", true).first != "0.394") return false;
+    if (Crop::clampResolution("11811.0232", "100", true) != std::make_pair(std::string("11811.023"), std::optional<std::string>{})) return false;
+    if (Crop::fitResolution(29999.9995, false) != "29999.999") return false;
+    if (Crop::fitResolution(118.110236, true) != "118.11") return false;
+
+    // Front Image clamps 30000 ppi doc to 29999.999; Clear also resets resolution unit to px/in.
+    Crop::SizeOptions o;
+    PCrop::frontImage(o, 200, 150, 30000.0);
+    if (o.width != "200 px" || o.height != "150 px" || o.resolution != "29999.999") return false;
+    o.resolutionUnit = "px/cm";
+    PCrop::clearFields(o);
+    return o.width.empty() && o.height.empty() && o.resolution.empty() && o.resolutionUnit == "px/in";
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_modifiers_tests.rs)
+static bool testPCropModifiersShiftAltAndCornerDrag() {
+    auto makeRect = [](double x0, double y0, double x1, double y1) -> PCrop::Quad {
+        return {{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}};
+    };
+    auto drag = [](PCrop::State& s, const std::array<double, 2>& a, const std::array<double, 2>& b, Crop::Modifiers m) {
+        PCrop::pointerDown(s, true, 1, 1.0, a, m, false);
+        PCrop::pointerMove(s, true, 1, {(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5}, m);
+        PCrop::pointerMove(s, true, 1, b, m);
+        PCrop::pointerUp(s, true, 1, 1.0, b, m);
+    };
+    const Crop::Modifiers sh{true, false, false}, al{false, true, false}, sa{true, true, false}, none{}, ct{false, false, true};
+
+    // Shift square of shorter side (both forward and up-left).
+    PCrop::State st;
+    drag(st, {100.0, 100.0}, {522.0, 320.0}, sh);
+    if (!st.hasQuad || st.quad != makeRect(100.0, 100.0, 320.0, 320.0)) return false;
+    st.hasQuad = false;
+    drag(st, {500.0, 400.0}, {450.0, 100.0}, sh);
+    if (!st.hasQuad || st.quad != makeRect(450.0, 350.0, 500.0, 400.0)) return false;
+
+    // Alt centred box & Shift+Alt centred square.
+    st.hasQuad = false;
+    drag(st, {400.0, 250.0}, {600.0, 350.0}, al);
+    if (!st.hasQuad || st.quad != makeRect(200.0, 150.0, 600.0, 350.0)) return false;
+    st.hasQuad = false;
+    drag(st, {400.0, 250.0}, {600.0, 350.0}, sa);
+    if (!st.hasQuad || st.quad != makeRect(300.0, 150.0, 500.0, 350.0)) return false;
+
+    // Shift corner drag locks dominant axis.
+    const PCrop::Quad base = makeRect(100.0, 100.0, 500.0, 400.0);
+    st.hasQuad = true; st.quad = base;
+    drag(st, {500.0, 400.0}, {600.0, 430.0}, sh);
+    if (st.quad[2] != std::array<double, 2>{600.0, 400.0}) return false;
+    st.quad = base;
+    drag(st, {500.0, 400.0}, {520.0, 470.0}, sh);
+    if (st.quad[2] != std::array<double, 2>{500.0, 470.0} || st.quad[0] != base[0] || st.quad[1] != base[1]) return false;
+
+    // Alt corner drag keeps rectangle; dragging past opposite corner turns 180 deg (still convex!).
+    st.quad = base;
+    drag(st, {500.0, 400.0}, {740.0, 430.0}, al);
+    if (st.quad != makeRect(100.0, 100.0, 740.0, 430.0)) return false;
+    st.quad = base;
+    drag(st, {500.0, 400.0}, {40.0, 60.0}, al);
+    const PCrop::Quad turned180 = {{{100.0, 100.0}, {40.0, 100.0}, {40.0, 60.0}, {100.0, 60.0}}};
+    if (st.quad != turned180 || !PCrop::convexQuad(st.quad)) return false;
+
+    // Releasing Alt mid-drag puts neighbours back to press quad.
+    st.quad = base;
+    PCrop::pointerDown(st, true, 1, 1.0, {500.0, 400.0}, al, false);
+    PCrop::pointerMove(st, true, 1, {740.0, 430.0}, al);
+    if (st.quad != makeRect(100.0, 100.0, 740.0, 430.0)) return false;
+    PCrop::pointerMove(st, true, 1, {700.0, 450.0}, none);
+    if (st.quad != PCrop::Quad{{base[0], base[1], {700.0, 450.0}, base[3]}}) return false;
+    PCrop::pointerUp(st, true, 1, 1.0, {700.0, 450.0}, none);
+
+    // Alt on skewed quad moves corner alone; Ctrl keeps normal behaviour.
+    const PCrop::Quad skewed = {{{100.0, 100.0}, {500.0, 130.0}, {480.0, 400.0}, {120.0, 380.0}}};
+    st.quad = skewed;
+    drag(st, skewed[2], {700.0, 450.0}, al);
+    if (st.quad != PCrop::Quad{{skewed[0], skewed[1], {700.0, 450.0}, skewed[3]}}) return false;
+    st.hasQuad = false;
+    drag(st, {100.0, 100.0}, {522.0, 320.0}, ct);
+    return st.hasQuad && st.quad == makeRect(100.0, 100.0, 522.0, 320.0);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_shield_tests.rs)
+static bool testPCropShieldColorPiecesAndFollowDrag() {
+    // Shield colour dims red (255, 0, 0) to ~(225, 16, 16).
+    const double a = PCrop::SHIELD_RGBA.a / 255.0;
+    const double r = 255.0 * (1.0 - a) + PCrop::SHIELD_RGBA.r * a;
+    const double g = 0.0 * (1.0 - a) + PCrop::SHIELD_RGBA.g * a;
+    const double b = 0.0 * (1.0 - a) + PCrop::SHIELD_RGBA.b * a;
+    if (std::fabs(r - 225.0) > 4.0 || std::fabs(g - 16.0) > 4.0 || std::fabs(b - 16.0) > 4.0) return false;
+
+    auto polyArea = [](const std::vector<std::array<double, 2>>& poly) {
+        double s = 0.0;
+        for (size_t i = 0; i < poly.size(); ++i) {
+            const auto& p0 = poly[i];
+            const auto& p1 = poly[(i + 1) % poly.size()];
+            s += p0[0] * p1[1] - p1[0] * p0[1];
+        }
+        return std::fabs(s) * 0.5;
+    };
+    auto polyContains = [](const std::vector<std::array<double, 2>>& poly, const std::array<double, 2>& pt) {
+        bool allPos = true, allNeg = true;
+        for (size_t i = 0; i < poly.size(); ++i) {
+            const auto& p0 = poly[i];
+            const auto& p1 = poly[(i + 1) % poly.size()];
+            const double cr = (p1[0] - p0[0]) * (pt[1] - p0[1]) - (p1[1] - p0[1]) * (pt[0] - p0[0]);
+            if (cr <= 1e-9) allPos = false;
+            if (cr >= -1e-9) allNeg = false;
+        }
+        return allPos || allNeg;
+    };
+
+    const PCrop::Quad canvas = {{{0.0, 0.0}, {200.0, 0.0}, {200.0, 150.0}, {0.0, 150.0}}};
+    const std::vector<std::array<double, 2>> cVec(canvas.begin(), canvas.end());
+    const PCrop::Quad cw = {{{30.0, 20.0}, {170.0, 30.0}, {160.0, 120.0}, {40.0, 110.0}}};
+    const PCrop::Quad ccw = {{{40.0, 110.0}, {160.0, 120.0}, {170.0, 30.0}, {30.0, 20.0}}};
+    for (const auto& q : {cw, ccw}) {
+        const auto pieces = PCrop::shieldPieces(canvas, q);
+        double cov = 0.0;
+        for (const auto& pc : pieces) cov += polyArea(pc);
+        const double qA = polyArea(std::vector<std::array<double, 2>>(q.begin(), q.end()));
+        if (std::fabs(cov - (polyArea(cVec) - qA)) >= 1e-6) return false;
+        for (const auto& pt : std::array<std::array<double, 2>, 3>{{{100.0, 70.0}, {50.0, 40.0}, {150.0, 100.0}}}) {
+            for (const auto& pc : pieces) if (polyContains(pc, pt)) return false;
+        }
+        for (const auto& pt : std::array<std::array<double, 2>, 4>{{{5.0, 5.0}, {195.0, 145.0}, {100.0, 5.0}, {5.0, 75.0}}}) {
+            int hits = 0;
+            for (const auto& pc : pieces) if (polyContains(pc, pt)) ++hits;
+            if (hits != 1) return false;
+        }
+    }
+
+    // Quad extending past canvas dims only inside canvas; degenerate/NaN has no shield.
+    const PCrop::Quad past = {{{100.0, 50.0}, {260.0, 50.0}, {260.0, 200.0}, {100.0, 170.0}}};
+    const auto pastPieces = PCrop::shieldPieces(canvas, past);
+    double pastCov = 0.0;
+    for (const auto& pc : pastPieces) {
+        pastCov += polyArea(pc);
+        for (const auto& v : pc) if (v[0] < -1e-9 || v[0] > 200.0 + 1e-9 || v[1] < -1e-9 || v[1] > 150.0 + 1e-9) return false;
+    }
+    if (std::fabs(pastCov - (200.0 * 150.0 - 100.0 * 100.0)) >= 1e-6) return false;
+    if (!PCrop::shieldPieces(canvas, {{{10.0, 10.0}, {10.0, 10.0}, {10.0, 10.0}, {10.0, 10.0}}}).empty()) return false;
+    if (!PCrop::shieldPieces(canvas, {{{std::numeric_limits<double>::quiet_NaN(), 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}}}).empty()) return false;
+
+    // Active quad follows live New box drag, corner drag, move drag and clears on cancel.
+    PCrop::State st;
+    if (PCrop::activeQuad(st).has_value()) return false;
+    PCrop::pointerDown(st, true, 1, 1.0, {20.0, 20.0}, {}, false);
+    PCrop::pointerMove(st, true, 1, {180.0, 130.0}, {});
+    if (!PCrop::activeQuad(st) || PCrop::shieldPieces(canvas, *PCrop::activeQuad(st)).size() != 4) return false;
+    PCrop::pointerUp(st, true, 1, 1.0, {180.0, 130.0}, {});
+    PCrop::cancel(st);
+    return !PCrop::activeQuad(st).has_value();
+}
+
 int runCropSelfTests(int& totalOut) {
     struct Test { const char* name; bool (*run)(); };
     const Test tests[] = {
@@ -1128,6 +1474,13 @@ int runCropSelfTests(int& totalOut) {
         {"Crop straighten angle (LTR/RTL/vertical), fitted box and readout formatting", testCropStraightenAngleFittedAndReadout},
         {"Crop straighten apply fit vs Ctrl keep-size, view turn and box Undo", testCropStraightenApplyModesAndUndo},
         {"Crop contextual task bar eligibility rules", testCropTaskBarEligibility},
+        {"PCrop box/corner drag, ordering, Zhang-He perspective size, swap and stale doc", testPCropBoxCornerOrderPerspectiveSizeAndStaleDoc},
+        {"PCrop bar Cancel/Commit session visibility rules", testPCropBarButtonsSessionVisibility},
+        {"PCrop 2/3-click rubber-band preview, homography grid and zero-area drag", testPCropClickPreviewGridAndZeroAreaDrag},
+        {"PCrop first press deselects active selection once and respects refusal", testPCropDeselectOnFirstPress},
+        {"PCrop fields 1..300000 px / 1..29999.999 ppi alerts, Front Image and Clear", testPCropFieldsClampingAlertsFrontImageAndClear},
+        {"PCrop Shift/Alt modifiers on box and corner drags, 180-deg flip and mid-drag release", testPCropModifiersShiftAltAndCornerDrag},
+        {"PCrop shield color, canvas-minus-quad pieces, past-canvas clip and live drag", testPCropShieldColorPiecesAndFollowDrag},
     };
     int failed = 0;
     for (const Test& t : tests) {

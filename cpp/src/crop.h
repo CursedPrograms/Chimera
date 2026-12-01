@@ -481,3 +481,100 @@ bool straightenApply(State& st, ViewState& view, bool isCropTool, double docW, d
 bool taskBarEligible(bool isCropTool, bool taskBarEnabled, bool dialogOpen, bool hasDoc, const State& st);
 
 } // namespace Crop
+
+// ---------- Perspective Crop (after PhotoCraft crates/ui-egui/src/tools/perspective_crop_ui.rs & algo/transform.rs) ----------
+
+namespace PCrop {
+
+using Quad = std::array<std::array<double, 2>, 4>;
+using Homography = std::array<double, 9>; // row-major 3x3 with h[8] = 1
+
+constexpr double CLICK_PX = 3.0;
+constexpr double MIN_FORESHORTENING = 0.005;
+constexpr double MAX_ESTIMATE_RATIO = 4.0;
+constexpr double MAX_ASPECT_SWING = 0.1;
+constexpr uint32_t MAX_SIDE = 300000;
+constexpr double MAX_RESOLUTION = 29999.999;
+
+// Premultiplied (16, 16, 16, 46) == straight grey 89 at 18% opacity (alpha 46/255).
+constexpr Crop::Rgba8 SHIELD_RGBA{89, 89, 89, 46};
+
+enum class DragKind { None, New, Corner, Move };
+
+struct Drag {
+    DragKind kind = DragKind::None;
+    std::array<double, 2> start = {0.0, 0.0};
+    std::array<double, 2> cur = {0.0, 0.0};
+    bool square = false;
+    bool centred = false;
+    size_t index = 0;
+    std::array<double, 2> offset = {0.0, 0.0};
+    std::array<double, 2> press = {0.0, 0.0};
+    Quad quad{};
+};
+
+struct State {
+    bool hasQuad = false;
+    Quad quad{};
+    Drag drag{};
+    std::vector<std::array<double, 2>> clicks;
+    bool hasHover = false;
+    std::array<double, 2> hover = {0.0, 0.0};
+    bool hasDoc = false;
+    int docId = -1;
+    bool showGrid = true;
+};
+
+struct PointerResult {
+    bool consumed = false;
+    bool needDeselect = false;
+};
+
+struct OutSizeParams {
+    std::optional<double> widthPx;
+    std::optional<double> heightPx;
+    std::optional<double> resolutionPpi;
+};
+
+// Geometry & homography (after PhotoCraft crates/algo/src/transform.rs)
+bool convexQuad(const Quad& q);
+std::optional<Homography> rectToQuad(const std::array<double, 4>& r, const Quad& q);
+std::array<double, 2> applyHomography(const Homography& h, double u, double v);
+std::pair<double, double> quadSize(const Quad& q);
+std::pair<double, double> quadFreeSize(const Quad& q, const std::array<double, 2>& center);
+std::optional<std::pair<uint32_t, uint32_t>> outSize(const Quad& q, const std::array<double, 2>& center,
+                                                     std::optional<double> widthPx, std::optional<double> heightPx);
+OutSizeParams sizeParams(const Crop::SizeOptions& o, double docDpi, double ptPerIn = 72.0);
+
+// Perspective Crop UI state & interaction (after PhotoCraft perspective_crop_ui.rs)
+bool pending(const State& st);
+bool isClick(double zoom, const std::array<double, 2>& start, const std::array<double, 2>& cur);
+bool dragging(const State& st, bool isPCropTool, double zoom);
+void cancel(State& st);
+bool cancelStale(State& st, std::optional<int> activeDocId);
+Quad ordered(const Quad& points);
+bool inside(const Quad& q, const std::array<double, 2>& p);
+std::optional<Quad> newBox(const std::array<double, 2>& start, const std::array<double, 2>& cur, bool square, bool centred);
+bool axisRect(const Quad& q);
+std::optional<Quad> activeQuad(const State& st);
+std::optional<Quad> clickPreview(const State& st);
+size_t gridSteps(float sideScreenPx);
+std::vector<std::array<std::array<double, 2>, 2>> gridLines(const Quad& q, size_t n);
+std::vector<std::vector<std::array<double, 2>>> shieldPieces(const Quad& canvas, const Quad& q);
+
+// Pointer state machine (returns needDeselect on first press when hasSelection is true; caller deselects
+// and skips starting the quad if deselect is refused).
+PointerResult pointerDown(State& st, bool isPCropTool, std::optional<int> activeDocId, double zoom,
+                          const std::array<double, 2>& p, Crop::Modifiers mods,
+                          bool hasSelection, bool allowDeselect = true);
+bool pointerMove(State& st, bool isPCropTool, std::optional<int> activeDocId,
+                 const std::array<double, 2>& p, Crop::Modifiers mods);
+bool pointerUp(State& st, bool isPCropTool, std::optional<int> activeDocId, double zoom,
+               const std::array<double, 2>& p, Crop::Modifiers mods);
+
+// Front Image & Clear for Perspective Crop options bar
+void frontImage(Crop::SizeOptions& o, int docW, int docH, double docDpi);
+void clearFields(Crop::SizeOptions& o);
+bool swapFields(Crop::SizeOptions& o);
+
+} // namespace PCrop

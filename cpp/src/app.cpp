@@ -202,6 +202,9 @@ static void applyPerspectiveCrop();
 static bool pcropPending = false, pcropCustomSize = false; static float pcropQ[8] = {0};
 static std::vector<ImVec2> pcropClicks; static int pcropDragPart = -1, pcropOutW = 0, pcropOutH = 0;
 static ImVec2 pcropMoveStart; static float pcropMoveQ[8] = {0};
+// after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs PerspectiveCrop)
+static PCrop::State pcropState;
+static std::string pcropAlertMsg;
 static int sliceActive = -1;
 static int artboardActive = -1, artboardWidth = 750, artboardHeight = 1334, artboardBackground = 0;
 static std::vector<int> layerSelection;
@@ -367,7 +370,7 @@ static void cropResetFrame(){
     }
 }
 static void cropClearHistory();
-// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs cancel_stale)
+// after PhotoCraft (crates/ui-egui/src/tools/crop_ui.rs cancel_stale & perspective_crop_ui.rs cancel_stale)
 static void cropCancelStale(){
     cropSyncLegacyToState();
     const std::optional<int> activeId=noDoc?std::nullopt:std::optional<int>(cropActiveDocId());
@@ -376,6 +379,9 @@ static void cropCancelStale(){
         cropSyncStateToLegacy();
         cropClearHistory();
         cropDragPart=-1;cropMoveImage=false;straightenArmed=false;straightenLine=false;
+    }
+    if(PCrop::cancelStale(pcropState,activeId)){
+        pcropPending=false;pcropClicks.clear();pcropDragPart=-1;pcropCustomSize=false;
     }
 }
 static void cropApplyHistorySnapshot(const CropSnapshot& s){
@@ -2613,102 +2619,68 @@ static bool straightenCrop(ImVec2 a, ImVec2 b, bool fit) {
     cropDragPart = -1;
     return true;
 }
-// Check that the four corners make a nondegenerate convex quadrilateral.
-static bool pcropValid(const float q[8]) {
-    double area = 0;
-    for (int i = 0; i < 4; ++i) {
-        const int j = (i + 1) % 4, k = (i + 2) % 4;
-        const double ax = q[j * 2] - q[i * 2], ay = q[j * 2 + 1] - q[i * 2 + 1];
-        const double bx = q[k * 2] - q[j * 2], by = q[k * 2 + 1] - q[j * 2 + 1];
-        if (ax * by - ay * bx <= 1e-3 * std::hypot(ax, ay) * std::hypot(bx, by))
-            return false;
-        area += q[i * 2] * q[j * 2 + 1] - q[j * 2] * q[i * 2 + 1];
+// after PhotoCraft (crates/algo/src/transform.rs convex_quad)
+static PCrop::Quad pcropQuadFromFloat(const float q[8]) {
+    return {{{q[0], q[1]}, {q[2], q[3]}, {q[4], q[5]}, {q[6], q[7]}}};
+}
+static void pcropSyncToLegacy() {
+    pcropPending = pcropState.hasQuad;
+    if (pcropState.hasQuad) {
+        for (int i = 0; i < 4; ++i) {
+            pcropQ[i * 2] = (float)pcropState.quad[i][0];
+            pcropQ[i * 2 + 1] = (float)pcropState.quad[i][1];
+        }
+        if (!pcropCustomSize) {
+            const auto sz = PCrop::quadFreeSize(pcropState.quad, {doc.w * 0.5, doc.h * 0.5});
+            pcropOutW = std::clamp((int)std::lround(sz.first), 1, 16384);
+            pcropOutH = std::clamp((int)std::lround(sz.second), 1, 16384);
+        }
     }
-    return std::isfinite(area) && area >= 2.0;
+    pcropClicks.clear();
+    for (const auto& pt : pcropState.clicks) pcropClicks.push_back(ImVec2((float)pt[0], (float)pt[1]));
+}
+static bool pcropValid(const float q[8]) {
+    return PCrop::convexQuad(pcropQuadFromFloat(q));
 }
 // Solve the projective map from a unit rectangle to the selected corners.
 static bool perspectiveHomography(const float q[8], double out[8]) {
-    double a[8][9] = {};
-    for (int i = 0; i < 4; ++i) {
-        const double u = i == 1 || i == 2 ? 1.0 : 0.0, v = i >= 2 ? 1.0 : 0.0;
-        const double x = q[i * 2], y = q[i * 2 + 1];
-        a[i * 2][0] = u;
-        a[i * 2][1] = v;
-        a[i * 2][2] = 1;
-        a[i * 2][6] = -u * x;
-        a[i * 2][7] = -v * x;
-        a[i * 2][8] = x;
-        a[i * 2 + 1][3] = u;
-        a[i * 2 + 1][4] = v;
-        a[i * 2 + 1][5] = 1;
-        a[i * 2 + 1][6] = -u * y;
-        a[i * 2 + 1][7] = -v * y;
-        a[i * 2 + 1][8] = y;
-    }
-    for (int c = 0; c < 8; ++c) {
-        int pivot = c;
-        for (int r = c + 1; r < 8; ++r)
-            if (std::fabs(a[r][c]) > std::fabs(a[pivot][c]))
-                pivot = r;
-        if (std::fabs(a[pivot][c]) < 1e-10)
-            return false;
-        if (pivot != c)
-            for (int j = c; j < 9; ++j)
-                std::swap(a[c][j], a[pivot][j]);
-        const double div = a[c][c];
-        for (int j = c; j < 9; ++j)
-            a[c][j] /= div;
-        for (int r = 0; r < 8; ++r)
-            if (r != c) {
-                const double f = a[r][c];
-                for (int j = c; j < 9; ++j)
-                    a[r][j] -= f * a[c][j];
-            }
-    }
-    for (int i = 0; i < 8; ++i)
-        out[i] = a[i][8];
+    const auto h = PCrop::rectToQuad({0.0, 0.0, 1.0, 1.0}, pcropQuadFromFloat(q));
+    if (!h) return false;
+    for (int i = 0; i < 8; ++i) out[i] = (*h)[i];
     return true;
 }
-// Store a crop quadrilateral and choose output dimensions from its edge lengths.
+// Store a crop quadrilateral and choose output dimensions from its perspective size (after PhotoCraft quad_free_size).
 static void pcropSet(const float q[8]) {
     memcpy(pcropQ, q, sizeof pcropQ);
     pcropPending = true;
     pcropCustomSize = false;
-    auto len = [&](int a, int b) { return std::hypot(q[a] - q[b], q[a + 1] - q[b + 1]); };
-    pcropOutW = std::clamp((int)std::lround((len(0, 2) + len(6, 4)) * 0.5), 1, 16384);
-    pcropOutH = std::clamp((int)std::lround((len(0, 6) + len(2, 4)) * 0.5), 1, 16384);
+    pcropState.hasQuad = true;
+    pcropState.quad = pcropQuadFromFloat(q);
+    pcropState.hasDoc = !noDoc;
+    pcropState.docId = noDoc ? -1 : cropActiveDocId();
+    const auto sz = PCrop::quadFreeSize(pcropState.quad, {doc.w * 0.5, doc.h * 0.5});
+    pcropOutW = std::clamp((int)std::lround(sz.first), 1, 16384);
+    pcropOutH = std::clamp((int)std::lround(sz.second), 1, 16384);
 }
 // Test whether a canvas point falls inside the current crop quadrilateral.
 static bool pcropInside(ImVec2 p) {
-    for (int i = 0; i < 4; ++i) {
-        const int j = (i + 1) % 4;
-        if ((pcropQ[j * 2] - pcropQ[i * 2]) * (p.y - pcropQ[i * 2 + 1]) -
-                (pcropQ[j * 2 + 1] - pcropQ[i * 2 + 1]) * (p.x - pcropQ[i * 2]) <
-            0)
-            return false;
-    }
-    return true;
+    return PCrop::inside(pcropQuadFromFloat(pcropQ), {(double)p.x, (double)p.y});
 }
 // Put four clicked corners into clockwise order and start the preview.
 static void pcropOrder(std::vector<ImVec2> points) {
-    ImVec2 centre(0, 0);
-    for (auto p : points) {
-        centre.x += p.x / 4;
-        centre.y += p.y / 4;
-    }
-    std::sort(points.begin(), points.end(), [&](ImVec2 a, ImVec2 b) {
-        return std::atan2(a.y - centre.y, a.x - centre.x) < std::atan2(b.y - centre.y, b.x - centre.x);
-    });
-    auto first =
-        std::min_element(points.begin(), points.end(), [](ImVec2 a, ImVec2 b) { return a.x + a.y < b.x + b.y; });
-    std::rotate(points.begin(), first, points.end());
-    const float q[8] = {points[0].x, points[0].y, points[1].x, points[1].y,
-                        points[2].x, points[2].y, points[3].x, points[3].y};
+    if (points.size() != 4) return;
+    const PCrop::Quad ord = PCrop::ordered({{{points[0].x, points[0].y}, {points[1].x, points[1].y},
+                                             {points[2].x, points[2].y}, {points[3].x, points[3].y}}});
+    const float q[8] = {(float)ord[0][0], (float)ord[0][1], (float)ord[1][0], (float)ord[1][1],
+                        (float)ord[2][0], (float)ord[2][1], (float)ord[3][0], (float)ord[3][1]};
     pcropSet(q);
+    pcropState.clicks.clear();
+    pcropState.hasHover = false;
     pcropClicks.clear();
 }
 // Clear the current crop preview and any incomplete corner set.
 static void pcropCancel() {
+    PCrop::cancel(pcropState);
     pcropPending = false;
     pcropClicks.clear();
     pcropDragPart = -1;
@@ -2839,7 +2811,16 @@ static void applyPerspectiveCrop() {
         say("Those corners do not make a usable perspective");
         return;
     }
-    const int w = std::clamp(pcropOutW, 1, 16384), ht = std::clamp(pcropOutH, 1, 16384);
+    int w = std::clamp(pcropOutW, 1, 16384), ht = std::clamp(pcropOutH, 1, 16384);
+    float outPpi = doc.dpi;
+    if (tool == T_PCROP) {
+        const auto sp = PCrop::sizeParams(cropCurrentSizeOptions(), (double)doc.dpi);
+        if (sp.resolutionPpi) outPpi = (float)*sp.resolutionPpi;
+        if (const auto os = PCrop::outSize(pcropQuadFromFloat(pcropQ), {doc.w * 0.5, doc.h * 0.5}, sp.widthPx, sp.heightPx)) {
+            w = std::clamp((int)os->first, 1, 16384);
+            ht = std::clamp((int)os->second, 1, 16384);
+        }
+    }
     if ((int64_t)w * ht * std::max<size_t>(1, doc.layers.size()) > 100'000'000) {
         say("Perspective Crop output is too large");
         return;
@@ -2854,6 +2835,7 @@ static void applyPerspectiveCrop() {
     Doc warpedDoc;
     warpedDoc.w = w;
     warpedDoc.h = ht;
+    warpedDoc.dpi = outPpi;
     warpedDoc.active = std::clamp(doc.active, 0, (int)doc.layers.size() - 1);
     bool rasterized = false;
     for (const Layer &source : sourceDoc.layers) {
@@ -4703,6 +4685,10 @@ static void canvasInput() {
     cropState.space = space;
     const int t = (space && !cropDrawing) ? T_HAND : tool;
     typeHoverCursorKind = TypePathClick::None;
+    if (hovered && t == T_PCROP && !dragging) {
+        const Crop::Modifiers pmods{io.KeyShift, io.KeyAlt, io.KeyCtrl};
+        PCrop::pointerMove(pcropState, true, cropActiveDocId(), {(double)c.x, (double)c.y}, pmods);
+    }
     if (hovered && t == T_CROP && cropPending) {
         cropSyncLegacyToState();
         const Crop::CursorKind ck = Crop::cursorAt(cropState, true, straightenArmed || straightenLine || io.KeyCtrl,
@@ -4841,21 +4827,14 @@ static void canvasInput() {
                 }
             }
             break;
-        case T_PCROP:
-            pcropDragPart = -1;
-            if (pcropPending) {
-                int hit = -1;
-                for (int i = 0; i < 4; ++i) {
-                    ImVec2 corner = toScreen(pcropQ[i * 2], pcropQ[i * 2 + 1]);
-                    if (std::hypot(m.x - corner.x, m.y - corner.y) < 12) { hit = i; break; }
-                }
-                if (hit >= 0) pcropDragPart = hit;
-                else if (pcropInside(c)) pcropDragPart = -2;
-                else { pcropCancel(); pcropDragPart = -1; }
-            }
-            memcpy(pcropMoveQ, pcropQ, sizeof pcropQ);
-            pcropMoveStart = c;
+        case T_PCROP: {
+            const Crop::Modifiers pmods{io.KeyShift, io.KeyAlt, io.KeyCtrl};
+            const auto res = PCrop::pointerDown(pcropState, true, cropActiveDocId(), (double)zoom,
+                                                {(double)c.x, (double)c.y}, pmods, doc.hasSel(), true);
+            if (res.needDeselect) { remember("Deselect"); deselect(); }
+            pcropSyncToLegacy();
             break;
+        }
         case T_SLICE:
             sliceActive = -1;
             break;
@@ -5116,12 +5095,12 @@ static void canvasInput() {
         case T_LASSO: if (std::hypot(c.x - lasso[lasso.size() - 2], c.y - lasso.back()) * zoom > 2) { lasso.push_back(c.x); lasso.push_back(c.y); } break;
         case T_DROPPER: pickColour(c, io.KeyAlt); break;
         case T_CROP: if(straightenLine)straightenEnd=c;else if(cropMoveImage)cropImageMoveTo(m);else cropDragTo(c, io.KeyShift, io.KeyAlt, io.KeyCtrl); break;
-        case T_PCROP:
-            if (pcropDragPart >= 0) { pcropQ[pcropDragPart * 2] = c.x; pcropQ[pcropDragPart * 2 + 1] = c.y; }
-            else if (pcropDragPart == -2) {
-                for (int i = 0; i < 4; ++i) { pcropQ[i * 2] = pcropMoveQ[i * 2] + c.x - pcropMoveStart.x; pcropQ[i * 2 + 1] = pcropMoveQ[i * 2 + 1] + c.y - pcropMoveStart.y; }
-            }
+        case T_PCROP: {
+            const Crop::Modifiers pmods{io.KeyShift, io.KeyAlt, io.KeyCtrl};
+            PCrop::pointerMove(pcropState, true, cropActiveDocId(), {(double)c.x, (double)c.y}, pmods);
+            pcropSyncToLegacy();
             break;
+        }
         case T_SLICE_SELECT:
             if (sliceActive >= 0) {
                 Slice& s = doc.slices[sliceActive];
@@ -5227,22 +5206,12 @@ static void canvasInput() {
             }
             cropState.drag = Crop::Drag{};
             cropMoveImage=false;cropDragPart=-1;cropSpacePanning=false; break;
-        case T_PCROP:
-            if (pcropDragPart == -1) {
-                if (std::hypot(c.x - dragStart.x, c.y - dragStart.y) * zoom >= 3) {
-                    const float q[8] = {dragStart.x, dragStart.y, c.x, dragStart.y, c.x, c.y, dragStart.x, c.y};
-                    pcropSet(q); pcropClicks.clear();
-                } else {
-                    pcropClicks.push_back(c);
-                    if (pcropClicks.size() == 4) pcropOrder(pcropClicks);
-                }
-            } else if (pcropPending) {
-                const float q[8] = {pcropQ[0], pcropQ[1], pcropQ[2], pcropQ[3], pcropQ[4], pcropQ[5], pcropQ[6], pcropQ[7]};
-                if (pcropValid(q)) pcropSet(q);
-                else pcropPending = false;
-            }
-            pcropDragPart = -1;
+        case T_PCROP: {
+            const Crop::Modifiers pmods{io.KeyShift, io.KeyAlt, io.KeyCtrl};
+            PCrop::pointerUp(pcropState, true, cropActiveDocId(), (double)zoom, {(double)c.x, (double)c.y}, pmods);
+            pcropSyncToLegacy();
             break;
+        }
         case T_SLICE:
             if (std::fabs(c.x - dragStart.x) >= 3 && std::fabs(c.y - dragStart.y) >= 3) {
                 Rect r{(int)std::floor(std::min(c.x, dragStart.x)), (int)std::floor(std::min(c.y, dragStart.y)),
@@ -5864,23 +5833,65 @@ static void drawCanvas() {
             Crop::drawReadout(ImGui::GetForegroundDrawList(), b, lbl.c_str());
         }
     }
-    if (tool == T_PCROP && pcropPending) {
-        ImVec2 q[4];
-        for (int i = 0; i < 4; ++i) q[i] = toScreen(pcropQ[i * 2], pcropQ[i * 2 + 1]);
-        const ImU32 edge = pcropValid(pcropQ) ? IM_COL32(255, 255, 255, 235) : IM_COL32(255, 70, 70, 245);
-        dl->AddPolyline(q, 4, edge, ImDrawFlags_Closed, 1.7f);
-        for (int k = 1; k < 4; ++k) {
-            const float t = k / 4.0f;
-            dl->AddLine(ImVec2(q[0].x + (q[1].x - q[0].x) * t, q[0].y + (q[1].y - q[0].y) * t), ImVec2(q[3].x + (q[2].x - q[3].x) * t, q[3].y + (q[2].y - q[3].y) * t), IM_COL32(255, 255, 255, 100));
-            dl->AddLine(ImVec2(q[0].x + (q[3].x - q[0].x) * t, q[0].y + (q[3].y - q[0].y) * t), ImVec2(q[1].x + (q[2].x - q[1].x) * t, q[1].y + (q[2].y - q[1].y) * t), IM_COL32(255, 255, 255, 100));
+    // after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs draw_overlay):
+    // perspective shield outside the quad, homography perspective grid, accent/red outline,
+    // 8x8 square corner handles, and 2-click / 3-click rubber-band preview.
+    if (tool == T_PCROP) {
+        if (const auto qOpt = PCrop::activeQuad(pcropState)) {
+            const PCrop::Quad& dq = *qOpt;
+            const bool ok = PCrop::convexQuad(dq);
+            const ImU32 color = ok ? C_PINK : IM_COL32(0xe5, 0x3e, 0x3e, 255);
+            if (ok && doc.w > 0 && doc.h > 0) {
+                const PCrop::Quad canvasQ = {{{0.0, 0.0}, {(double)doc.w, 0.0}, {(double)doc.w, (double)doc.h}, {0.0, (double)doc.h}}};
+                const ImU32 shieldCol = IM_COL32(PCrop::SHIELD_RGBA.r, PCrop::SHIELD_RGBA.g, PCrop::SHIELD_RGBA.b, PCrop::SHIELD_RGBA.a);
+                for (const auto& piece : PCrop::shieldPieces(canvasQ, dq)) {
+                    std::vector<ImVec2> spts;
+                    spts.reserve(piece.size());
+                    for (const auto& pt : piece) spts.push_back(toScreen((float)pt[0], (float)pt[1]));
+                    if (spts.size() >= 3) dl->AddConvexPolyFilled(spts.data(), (int)spts.size(), shieldCol);
+                }
+            }
+            ImVec2 pts[4];
+            for (int i = 0; i < 4; ++i) pts[i] = toScreen((float)dq[i][0], (float)dq[i][1]);
+            if (ok && pcropState.showGrid) {
+                float side = 0.0f;
+                for (int i = 0; i < 3; ++i) side = std::max(side, std::hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y));
+                const size_t n = PCrop::gridSteps(side);
+                for (const auto& seg : PCrop::gridLines(dq, n)) {
+                    dl->AddLine(toScreen((float)seg[0][0], (float)seg[0][1]), toScreen((float)seg[1][0], (float)seg[1][1]), IM_COL32(255, 255, 255, 150), 0.75f);
+                }
+            }
+            dl->AddPolyline(pts, 4, color, ImDrawFlags_Closed, 1.5f);
+            if (pcropState.drag.kind != PCrop::DragKind::New) {
+                for (const ImVec2 p : pts) {
+                    dl->AddRectFilled(ImVec2(p.x - 4.0f, p.y - 4.0f), ImVec2(p.x + 4.0f, p.y + 4.0f), IM_COL32(255, 255, 255, 255));
+                    dl->AddRect(ImVec2(p.x - 4.0f, p.y - 4.0f), ImVec2(p.x + 4.0f, p.y + 4.0f), color, 0.0f, 0, 1.25f);
+                }
+            }
         }
-        for (const ImVec2 p : q) { dl->AddCircleFilled(p, 5, C_PINK, 16); dl->AddCircle(p, 6, IM_COL32(255, 255, 255, 240), 16); }
-    } else if (tool == T_PCROP && dragging) {
-        const ImVec2 q[4] = {toScreen(dragStart.x, dragStart.y), toScreen(dragNow.x, dragStart.y), toScreen(dragNow.x, dragNow.y), toScreen(dragStart.x, dragNow.y)};
-        dl->AddPolyline(q, 4, IM_COL32(255, 255, 255, 235), ImDrawFlags_Closed, 1.5f);
-    } else if (tool == T_PCROP && !pcropClicks.empty()) {
-        for (size_t i = 1; i < pcropClicks.size(); ++i) dl->AddLine(toScreen(pcropClicks[i - 1].x, pcropClicks[i - 1].y), toScreen(pcropClicks[i].x, pcropClicks[i].y), C_PINK, 1.5f);
-        for (ImVec2 p : pcropClicks) dl->AddCircleFilled(toScreen(p.x, p.y), 4, C_PINK, 12);
+        std::vector<ImVec2> sclicks;
+        sclicks.reserve(pcropState.clicks.size());
+        for (const auto& pt : pcropState.clicks) sclicks.push_back(toScreen((float)pt[0], (float)pt[1]));
+        if (const auto prev = PCrop::clickPreview(pcropState)) {
+            const bool ok = (sclicks.size() == 2) || PCrop::convexQuad(*prev);
+            const ImU32 color = ok ? C_PINK : IM_COL32(0xe5, 0x3e, 0x3e, 255);
+            ImVec2 pts[4];
+            for (int i = 0; i < 4; ++i) pts[i] = toScreen((float)(*prev)[i][0], (float)(*prev)[i][1]);
+            if (ok && pcropState.showGrid) {
+                float side = 0.0f;
+                for (int i = 0; i < 3; ++i) side = std::max(side, std::hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y));
+                for (const auto& seg : PCrop::gridLines(*prev, PCrop::gridSteps(side))) {
+                    dl->AddLine(toScreen((float)seg[0][0], (float)seg[0][1]), toScreen((float)seg[1][0], (float)seg[1][1]), IM_COL32(255, 255, 255, 150), 0.75f);
+                }
+            }
+            dl->AddPolyline(pts, 4, color, ImDrawFlags_Closed, 1.5f);
+        } else if (sclicks.size() > 1) {
+            dl->AddPolyline(sclicks.data(), (int)sclicks.size(), C_PINK, 0, 1.5f);
+        }
+        for (const ImVec2 p : sclicks) {
+            dl->AddRectFilled(ImVec2(p.x - 4.0f, p.y - 4.0f), ImVec2(p.x + 4.0f, p.y + 4.0f), IM_COL32(255, 255, 255, 255));
+            dl->AddRect(ImVec2(p.x - 4.0f, p.y - 4.0f), ImVec2(p.x + 4.0f, p.y + 4.0f), C_PINK, 0.0f, 0, 1.25f);
+        }
     }
     if (tool == T_SLICE || tool == T_SLICE_SELECT) {
         for (Rect r : autoSliceRects()) {
@@ -7431,16 +7442,88 @@ static void optionsBar() {
         if (ImGui::Button("Crop", ImVec2(56, 0))) applyCrop();
         break;
     }
+    // after PhotoCraft (crates/ui-egui/src/tools/perspective_crop_ui.rs options_bar):
+    // shared W, <->, H, Resolution, px/in|px/cm fields with clamping alerts (#11977),
+    // Front Image, Clear, Show Grid, and session-only Cancel / Apply (#11978).
     case T_PCROP: {
-        int width = pcropOutW, height = pcropOutH;
-        if (sliderI("Width", &width, 1, 16384)) { pcropOutW = width; pcropCustomSize = true; }
-        ImGui::SameLine(0, 10);
-        if (sliderI("Height", &height, 1, 16384)) { pcropOutH = height; pcropCustomSize = true; }
-        ImGui::SameLine(0, 10); ImGui::BeginDisabled(!pcropPending || !pcropValid(pcropQ));
-        if (ImGui::Button("Apply", ImVec2(70, 0))) applyPerspectiveCrop();
-        ImGui::EndDisabled(); ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(70, 0))) pcropCancel(); ImGui::SameLine(0, 10);
-        ImGui::TextDisabled("Drag a box or click four corners; drag corners to adjust, Enter applies, Escape cancels");
+        const double activeDpi = Crop::resolutionPpi(cropCurrentSizeOptions()).value_or((double)(doc.dpi > 0 ? doc.dpi : 72.0f));
+        static std::string prevPCropW, prevPCropH, prevPCropR;
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Width:"); ImGui::SameLine(0, 4);
+        ImGui::SetNextItemWidth(72);
+        ImGui::InputText("##pcropW", cropWidth, sizeof(cropWidth));
+        if (ImGui::IsItemActivated()) prevPCropW = cropWidth;
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            const auto [kept, alert] = Crop::clampLength(cropWidth, prevPCropW, activeDpi);
+            strcpy_s(cropWidth, kept.c_str());
+            if (alert) { pcropAlertMsg = *alert; say(*alert); }
+        }
+        ImGui::SameLine(0, 3);
+        if (ImGui::SmallButton("<->")) {
+            Crop::SizeOptions o = cropCurrentSizeOptions();
+            PCrop::swapFields(o);
+            strcpy_s(cropWidth, o.width.c_str());
+            strcpy_s(cropHeight, o.height.c_str());
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Swaps height and width");
+        ImGui::SameLine(0, 3);
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Height:"); ImGui::SameLine(0, 4);
+        ImGui::SetNextItemWidth(72);
+        ImGui::InputText("##pcropH", cropHeight, sizeof(cropHeight));
+        if (ImGui::IsItemActivated()) prevPCropH = cropHeight;
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            const auto [kept, alert] = Crop::clampLength(cropHeight, prevPCropH, activeDpi);
+            strcpy_s(cropHeight, kept.c_str());
+            if (alert) { pcropAlertMsg = *alert; say(*alert); }
+        }
+        ImGui::SameLine(0, 6);
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Resolution:"); ImGui::SameLine(0, 4);
+        ImGui::SetNextItemWidth(58);
+        ImGui::InputText("##pcropRes", cropResolution, sizeof(cropResolution));
+        if (ImGui::IsItemActivated()) prevPCropR = cropResolution;
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            const auto [kept, alert] = Crop::clampResolution(cropResolution, prevPCropR, cropResolutionCm);
+            strcpy_s(cropResolution, kept.c_str());
+            if (alert) { pcropAlertMsg = *alert; say(*alert); }
+        }
+        ImGui::SameLine(0, 3);
+        ImGui::SetNextItemWidth(58);
+        const char* ru[] = {"px/in", "px/cm"};
+        int rui = cropResolutionCm ? 1 : 0;
+        if (ImGui::Combo("##pcropResUnit", &rui, ru, 2)) {
+            Crop::SizeOptions o = cropCurrentSizeOptions();
+            Crop::convertResolutionUnit(o, rui == 1 ? "px/cm" : "px/in");
+            strcpy_s(cropResolution, o.resolution.c_str());
+            cropResolutionCm = (o.resolutionUnit == "px/cm");
+        }
+        ImGui::SameLine(0, 6);
+        if (ImGui::SmallButton("Front Image")) {
+            Crop::SizeOptions o = cropCurrentSizeOptions();
+            PCrop::frontImage(o, doc.w, doc.h, (double)doc.dpi);
+            strcpy_s(cropWidth, o.width.c_str());
+            strcpy_s(cropHeight, o.height.c_str());
+            strcpy_s(cropResolution, o.resolution.c_str());
+        }
+        ImGui::SameLine(0, 4);
+        if (ImGui::SmallButton("Clear")) {
+            Crop::SizeOptions o = cropCurrentSizeOptions();
+            PCrop::clearFields(o);
+            strcpy_s(cropWidth, o.width.c_str());
+            strcpy_s(cropHeight, o.height.c_str());
+            strcpy_s(cropResolution, o.resolution.c_str());
+            cropResolutionCm = false;
+        }
+        ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Show Grid", &pcropState.showGrid);
+        if (PCrop::pending(pcropState)) {
+            ImGui::SameLine(0, 10);
+            if (ImGui::Button("Cancel", ImVec2(64, 0))) pcropCancel();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Cancel current crop operation (Esc)");
+            ImGui::SameLine(0, 4);
+            ImGui::BeginDisabled(!pcropPending || !pcropValid(pcropQ));
+            if (ImGui::Button("Apply", ImVec2(64, 0))) applyPerspectiveCrop();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Commit current crop operation (Enter)");
+            ImGui::EndDisabled();
+        }
         break;
     }
     case T_SLICE:
