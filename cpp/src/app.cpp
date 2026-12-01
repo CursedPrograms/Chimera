@@ -3176,6 +3176,72 @@ int typePathTargetKind(const Doc& source, float x, float y, bool vertical, float
     if (outShapeLayer) *outShapeLayer = hit.shapeLayer;
     return (int)hit.kind;
 }
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/pointer.rs hover_path_target, makes_box):
+// returns what a Type tool hover over document point c shows: Area (inside closed path), OnPath (on outline),
+// or None (plain I-beam: while editing, using Type Mask, dragging out a text box, or hovering shown type without Shift).
+static TypePathClick typeHoverPathTarget(const Doc& source, ImVec2 c, bool vertical, bool isMask, bool editing,
+                                         bool boxDragging, ImVec2 dragStartPt, float viewZoom, bool shift) {
+    if (editing || isMask) return {};
+    if (boxDragging) {
+        const float min = 4.0f / std::max(viewZoom, 0.01f);
+        if (std::fabs(c.x - dragStartPt.x) >= min && std::fabs(c.y - dragStartPt.y) >= min) return {};
+        return typePathTarget(source, dragStartPt, vertical, viewZoom);
+    }
+    const TypePathClick target = typePathTarget(source, c, vertical, viewZoom);
+    if (target.kind == TypePathClick::None) return {};
+    if (!shift && typeHitLayer(source, c) >= 0) return {};
+    return target;
+}
+int typeHoverPathTargetKind(const Doc& source, float x, float y, bool vertical, bool isMask, bool editing,
+                            bool boxDragging, float dragStartX, float dragStartY, float viewZoom, bool shift) {
+    return (int)typeHoverPathTarget(source, ImVec2(x, y), vertical, isMask, editing, boxDragging,
+                                    ImVec2(dragStartX, dragStartY), viewZoom, shift).kind;
+}
+static TypePathClick::Kind typeHoverCursorKind = TypePathClick::None;
+static ImVec2 typeHoverCursorPos(0, 0);
+static bool typeCursorScriptDemo = false;
+static ImVec2 typeCursorDemoAreaDoc(0, 0), typeCursorDemoPathDoc(0, 0);
+// after PhotoCraft (crates/ui-egui/src/canvas/tool_cursor.rs i_beam, dot, area_type_rings, path_type_rings, paint):
+// Area type cursor: I-beam inside a 12-dot ellipse (rx=8, ry=10.5).
+// Type on path cursor: I-beam crossed by a 9-dot sine wave (x=-10..+10 step 2.5, y=4 + sin(x*0.4)*2).
+static void drawTypePathCursor(ImDrawList* dl, ImVec2 at, TypePathClick::Kind kind) {
+    if (!dl || kind == TypePathClick::None) return;
+    static const float ibeam[12][2] = {
+        {-3.0f, -8.0f}, {3.0f, -8.0f}, {3.0f, -7.0f}, {0.5f, -7.0f}, {0.5f, 7.0f}, {3.0f, 7.0f},
+        {3.0f, 8.0f}, {-3.0f, 8.0f}, {-3.0f, 7.0f}, {-0.5f, 7.0f}, {-0.5f, -7.0f}, {-3.0f, -7.0f}
+    };
+    std::vector<std::vector<ImVec2>> rings;
+    {
+        std::vector<ImVec2> r; r.reserve(12);
+        for (int i = 0; i < 12; ++i) r.push_back(ImVec2(at.x + ibeam[i][0], at.y + ibeam[i][1]));
+        rings.push_back(std::move(r));
+    }
+    auto addDot = [&](float cx, float cy) {
+        rings.push_back({
+            ImVec2(at.x + cx - 0.75f, at.y + cy - 0.75f), ImVec2(at.x + cx + 0.75f, at.y + cy - 0.75f),
+            ImVec2(at.x + cx + 0.75f, at.y + cy + 0.75f), ImVec2(at.x + cx - 0.75f, at.y + cy + 0.75f)
+        });
+    };
+    if (kind == TypePathClick::Area) {
+        for (int i = 0; i < 12; ++i) {
+            const float a = (float)i / 12.0f * 6.28318530718f;
+            addDot(std::cos(a) * 8.0f, std::sin(a) * 10.5f);
+        }
+    } else {
+        for (int i = 0; i < 9; ++i) {
+            const float x = -10.0f + (float)i * 2.5f;
+            addDot(x, 4.0f + std::sin(x * 0.4f) * 2.0f);
+        }
+    }
+    const struct { float width; ImU32 color; } passes[2] = {
+        {3.0f, IM_COL32(0, 0, 0, 220)},
+        {1.0f, IM_COL32(255, 255, 255, 255)},
+    };
+    for (const auto& pass : passes) {
+        for (const auto& ring : rings)
+            dl->AddPolyline(ring.data(), (int)ring.size(), pass.color, ImDrawFlags_Closed, pass.width);
+    }
+}
 // Capture one of the visible path placement markers or the text range itself.
 static bool typePathMarkerPress(ImVec2 c) {
     if (doc.active < 0 || doc.active >= (int)doc.layers.size() || !typePathLayerShown(doc.cur()) || !doc.cur().isText() || !doc.cur().text.pathText || groupLocked(doc, doc.cur().groupId)) return false;
@@ -4136,15 +4202,32 @@ static void canvasInput() {
     const ImVec2 c = toCanvas(m);
     const bool space = ImGui::IsKeyDown(ImGuiKey_Space) && !io.WantTextInput;
     const int t = space ? T_HAND : tool;
+    typeHoverCursorKind = TypePathClick::None;
     if (typePathDragPart >= 0 && (typePathDragTab != curTab || doc.active != typePathDragLayer || t != T_PEN || (penMode() != PN_PATHSEL && penMode() != PN_DIRECT))) typePathDragCancel();
-    if (hovered && t == T_TYPE && typeLayer >= 0 && typeLayer < (int)doc.layers.size() && doc.layers[typeLayer].isText() && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        const int handle = typeBoxHandleAt(doc.layers[typeLayer].text, c);
-        const int pointHandle = io.KeyCtrl ? typePointHandleAt(doc.layers[typeLayer].text, c) : -1;
-        const int activeHandle = handle >= 0 ? handle : pointHandle;
-        if (activeHandle == 0 || activeHandle == 2) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE);
-        else if (activeHandle == 1 || activeHandle == 3) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNESW);
-        else if (activeHandle == 4 || activeHandle == 6) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
-        else if (activeHandle == 5 || activeHandle == 7) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    if (hovered && t == T_TYPE) {
+        if (typeLayer >= 0 && typeLayer < (int)doc.layers.size() && doc.layers[typeLayer].isText() && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            const int handle = typeBoxHandleAt(doc.layers[typeLayer].text, c);
+            const int pointHandle = io.KeyCtrl ? typePointHandleAt(doc.layers[typeLayer].text, c) : -1;
+            const int activeHandle = handle >= 0 ? handle : pointHandle;
+            if (activeHandle == 0 || activeHandle == 2) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE);
+            else if (activeHandle == 1 || activeHandle == 3) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNESW);
+            else if (activeHandle == 4 || activeHandle == 6) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+            else if (activeHandle == 5 || activeHandle == 7) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            else ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+        } else {
+            // after PhotoCraft (crates/ui-egui/src/canvas.rs, tools/type_tool/pointer.rs hover_path_target):
+            // show area-type (dotted ellipse) or path-type (dotted wave) cursor when hovering a closed path or outline.
+            const bool editing = (typeLayer >= 0 && typeLayer < (int)doc.layers.size() && doc.layers[typeLayer].isText()) || typeMaskEditing;
+            const TypePathClick hoverTarget = typeHoverPathTarget(doc, c, typeIsVertical(), typeIsMask(), editing,
+                                                                  dragging && typeBoxDrag, dragStart, zoom, io.KeyShift);
+            if (hoverTarget.kind != TypePathClick::None) {
+                typeHoverCursorKind = hoverTarget.kind;
+                typeHoverCursorPos = m;
+                ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+            } else {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+            }
+        }
     }
 
     if (t == T_MAGNETIC && magneticActive() && (hovered || ImGui::IsMouseDown(ImGuiMouseButton_Left)))
@@ -4964,6 +5047,13 @@ static void drawCanvas() {
             for (size_t k = 0; k + 1 < paths[i].size(); k += 2) points.push_back(toScreen(paths[i][k], paths[i][k + 1]));
             if (points.size() >= 2) dl->AddPolyline(points.data(), (int)points.size(), C_PINK, !t.path.empty() && t.path.front().closed ? ImDrawFlags_Closed : 0, 1.0f);
         }
+    }
+    if (tool == T_TYPE && typeHoverCursorKind != TypePathClick::None) {
+        drawTypePathCursor(ImGui::GetForegroundDrawList(), typeHoverCursorPos, typeHoverCursorKind);
+    }
+    if (tool == T_TYPE && typeCursorScriptDemo) {
+        drawTypePathCursor(ImGui::GetForegroundDrawList(), toScreen(typeCursorDemoAreaDoc.x, typeCursorDemoAreaDoc.y), TypePathClick::Area);
+        drawTypePathCursor(ImGui::GetForegroundDrawList(), toScreen(typeCursorDemoPathDoc.x, typeCursorDemoPathDoc.y), TypePathClick::OnPath);
     }
     if (tool == T_SHAPE && dragging) {   // the shape being drawn, outlined
         const std::vector<float> o = shapeOutline(shapeFromDrag(dragStart, dragNow));
@@ -8387,6 +8477,22 @@ void script(const std::string& what) {
         if (!saveProject(doc, tmp, err) || !openDoc(tmp, back, err)) { fprintf(stderr, "clipfill: %s\n", err.c_str()); return; }
         fprintf(stderr, "clipfill: %d layers back, top clip=%d fill=%d style=%d\n", (int)back.layers.size(), back.layers.back().clip ? 1 : 0, back.layers.back().fill.kind, back.layers.back().fill.style);
         changed();
+    }
+    if (what == "type-cursor") {
+        Toolbar::select(Toolbar::TYPE_H); syncTool();
+        Shape sh; sh.kind = SHAPE_ELLIPSE; sh.x0 = doc.w * 0.2f; sh.y0 = doc.h * 0.2f; sh.x1 = doc.w * 0.8f; sh.y1 = doc.h * 0.8f;
+        sh.strokeOn = true; sh.strokeWidth = 2.0f; sh.stroke[0] = 0.0f; sh.stroke[1] = 0.48f; sh.stroke[2] = 0.72f;
+        Fill f; f.kind = FILL_SOLID; f.colour[0] = 0.16f; f.colour[1] = 0.20f; f.colour[2] = 0.24f;
+        addShapeLayer(doc, sh, f);
+        typeCursorDemoAreaDoc = ImVec2(doc.w * 0.5f, doc.h * 0.5f);
+        typeCursorDemoPathDoc = ImVec2(doc.w * 0.5f, doc.h * 0.2f);
+        const int insideKind = typeHoverPathTargetKind(doc, typeCursorDemoAreaDoc.x, typeCursorDemoAreaDoc.y, false, false, false, false, 0, 0, 1.0f, false);
+        const int edgeKind = typeHoverPathTargetKind(doc, typeCursorDemoPathDoc.x, typeCursorDemoPathDoc.y, false, false, false, false, 0, 0, 1.0f, false);
+        const int outKind = typeHoverPathTargetKind(doc, 5.0f, 5.0f, false, false, false, false, 0, 0, 1.0f, false);
+        typeCursorScriptDemo = true;
+        fprintf(stderr, "type-cursor: inside=%d (Area) edge=%d (OnPath) outside=%d (None)\n", insideKind, edgeKind, outKind);
+        changed();
+        return;
     }
     if (what == "panels") {
         Toolbar::select(Toolbar::TYPE_H); syncTool(); showTypePanels = true;

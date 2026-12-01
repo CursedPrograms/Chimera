@@ -41,6 +41,8 @@ bool typePrepareModifiedDelete(ImGuiInputTextState* state, const std::string& te
 bool typeApplyClickSelection(ImGuiInputTextState* state, const std::string& text, unsigned count);
 unsigned typeNextClickCount(unsigned previous, unsigned imguiCount);
 int typePathTargetKind(const Doc& source, float x, float y, bool vertical, float viewZoom, int* outShapeLayer = nullptr);
+int typeHoverPathTargetKind(const Doc& source, float x, float y, bool vertical, bool isMask, bool editing,
+                            bool boxDragging, float dragStartX, float dragStartY, float viewZoom, bool shift);
 }
 
 static Layer solidLayer(const Doc& d, const char* name, uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
@@ -2131,6 +2133,44 @@ static bool typeMaskEscapeAndPlaceholderRulesMatchPhotoCraft() {
     return true;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/type_tool/canvas_tests.rs clicking_inside_a_shape_starts_area_type_in_one_step,
+// clicking_on_a_path_outline_starts_type_on_the_path_where_clicked, the_path_pointer_is_off_while_dragging_a_text_box_or_editing,
+// type_mask_tools_ignore_paths, over_existing_type_on_a_shape_the_pointer_is_the_plain_i_beam_and_a_click_edits_it):
+// hover cursor selects Area inside a closed path, OnPath on its outline, and plain I-beam while editing,
+// using Type Mask, dragging a text box, or hovering shown type (unless Shift is held).
+static bool typeHoverCursorFollowsPhotoCraftRules() {
+    Doc d = newDoc(300, 300, false);
+    Shape sh; sh.kind = SHAPE_RECT; sh.x0 = 50; sh.y0 = 50; sh.x1 = 210; sh.y1 = 190;
+    Fill f; f.kind = FILL_SOLID;
+    addShapeLayer(d, sh, f);
+    const int shapeIdx = d.active;
+    // Inside closed shape -> Area (1); on outline -> OnPath (2); outside -> None (0).
+    if (App::typeHoverPathTargetKind(d, 130, 120, false, false, false, false, 0, 0, 1.0f, false) != 1) return false;
+    if (App::typeHoverPathTargetKind(d, 50, 120, false, false, false, false, 0, 0, 1.0f, false) != 2) return false;
+    if (App::typeHoverPathTargetKind(d, 10, 10, false, false, false, false, 0, 0, 1.0f, false) != 0) return false;
+    // Type Mask tools ignore paths (plain I-beam both inside and on outline).
+    if (App::typeHoverPathTargetKind(d, 130, 120, false, true, false, false, 0, 0, 1.0f, false) != 0) return false;
+    if (App::typeHoverPathTargetKind(d, 50, 120, false, true, false, false, 0, 0, 1.0f, false) != 0) return false;
+    // Editing turns off the path pointer.
+    if (App::typeHoverPathTargetKind(d, 130, 120, false, false, true, false, 0, 0, 1.0f, false) != 0) return false;
+    // While button held: small drag (<4 px) keeps press-start target; box drag (>=4 px both ways) clears it.
+    if (App::typeHoverPathTargetKind(d, 132, 122, false, false, false, true, 130, 120, 1.0f, false) != 1) return false;
+    if (App::typeHoverPathTargetKind(d, 145, 135, false, false, false, true, 130, 120, 1.0f, false) != 0) return false;
+    // Over an existing shown text layer sitting inside the shape: unshifted -> plain I-beam (0), Shift -> Area (1).
+    Text t; t.x = 90; t.y = 100; t.size = 32; t.str = "Hello";
+    addTextLayer(d, t, f);
+    const int textIdx = d.active;
+    d.active = shapeIdx; // keep shape layer active as the path source while text sits above it
+    const float tx = (d.layers[textIdx].text.box[0] + d.layers[textIdx].text.box[2]) * 0.5f;
+    const float ty = (d.layers[textIdx].text.box[1] + d.layers[textIdx].text.box[3]) * 0.5f;
+    if (App::typeHoverPathTargetKind(d, tx, ty, false, false, false, false, 0, 0, 1.0f, false) != 0) return false;
+    if (App::typeHoverPathTargetKind(d, tx, ty, false, false, false, false, 0, 0, 1.0f, true) != 1) return false;
+    // Hiding the text layer lets the unshifted hover cursor see the shape's Area target again.
+    d.layers[textIdx].visible = false;
+    if (App::typeHoverPathTargetKind(d, tx, ty, false, false, false, false, 0, 0, 1.0f, false) != 1) return false;
+    return true;
+}
+
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -2250,6 +2290,7 @@ int runSelfTests() {
         {"open path body drag clamps endpoints by alignment", typePathMovedOpenRangeClampsEndpointsByAlignment},
         {"IME external edit invalidation, reversed selection and empty snapshot", typeImeExternalEditAndReversedSelectionAndEmptySnapshot},
         {"Type Mask Escape commit/cancel and IME rules match PhotoCraft", typeMaskEscapeAndPlaceholderRulesMatchPhotoCraft},
+        {"Type hover cursor distinguishes area, path, editing, mask, drag and existing text", typeHoverCursorFollowsPhotoCraftRules},
     };
     int failed = 0;
     for (const Test& test : tests) {
