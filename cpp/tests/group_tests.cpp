@@ -659,6 +659,20 @@ static bool penRubberBandPreviewDefaultsOffAndLeavesOtherPensOn() {
            App::penPreviewLineVisible(false, false) && App::penPreviewLineVisible(false, true);
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen.rs pen_break_handle)
+static bool penAltBreaksTheOutHandleWithoutMovingTheIncomingCurve() {
+    Knot broken; broken.ax = broken.ay = 10; broken.ix = 8; broken.iy = 10;
+    bool wasBroken = App::dragPenOutHandle(broken, 20, 10, true, true, false, false);
+    if (!wasBroken || broken.ox != 20 || broken.oy != 10 || broken.ix != 8 || broken.iy != 10 || broken.smooth) return false;
+    wasBroken = App::dragPenOutHandle(broken, 25, 12, true, false, wasBroken, false);
+    if (!wasBroken || broken.ox != 25 || broken.oy != 12 || broken.ix != 8 || broken.iy != 10) return false;
+    Knot linked; linked.ax = linked.ay = 10; linked.ix = 8; linked.iy = 10; linked.smooth = true;
+    if (App::dragPenOutHandle(linked, 20, 15, true, false, false, false) ||
+        linked.ox != 20 || linked.oy != 15 || linked.ix != 0 || linked.iy != 5 || !linked.smooth) return false;
+    return !App::dragPenOutHandle(linked, 15, 20, false, true, false, false) &&
+           linked.ix == 5 && linked.iy == 0 && linked.smooth;
+}
+
 // after PhotoCraft (crates/vector/src/trace.rs corners_have_bounded_work_for_many_tiny_segments)
 static bool pathCornerDetectionWorkIsBounded() {
     std::vector<VectorTrace::Point> points;
@@ -3165,6 +3179,7 @@ int runSelfTests() {
         {"freehand path fitting rejects hostile input", freehandTraceRejectsHostileInput},
         {"Freeform Pen fits curves and applies close tolerance", freeformPenFitsCurvesAndUsesPhotoShopCloseTolerance},
         {"Pen Rubber Band preview defaults off without hiding other pens", penRubberBandPreviewDefaultsOffAndLeavesOtherPensOn},
+        {"Pen Alt breaks the outgoing handle", penAltBreaksTheOutHandleWithoutMovingTheIncomingCurve},
         {"path corner detection has bounded work", pathCornerDetectionWorkIsBounded},
         {"path tracing rejects invalid masks", pathContoursRejectInvalidMasks},
         {"deep knockout uses the Background floor", deepKnockoutUsesBackgroundFloor},

@@ -3984,6 +3984,23 @@ bool penPreviewLineVisible(bool standardPen, bool rubberBandEnabled) {
     return !standardPen || rubberBandEnabled;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen.rs pen_break_handle)
+bool dragPenOutHandle(Knot& knot, float x, float y, bool standardPen, bool altHeld, bool alreadyBroken, bool forceLinked) {
+    knot.ox = x;
+    knot.oy = y;
+    const bool broken = alreadyBroken || (standardPen && altHeld);
+    if (broken) {
+        knot.smooth = false;
+        return true;
+    }
+    if (knot.smooth || forceLinked || standardPen) {
+        knot.ix = 2 * knot.ax - x;
+        knot.iy = 2 * knot.ay - y;
+        knot.smooth = true;
+    }
+    return false;
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee)
 std::vector<std::array<int, 2>> pathAnchorsInRect(const BezierPath& path, float x0, float y0, float x1, float y1) {
     std::vector<std::array<int, 2>> anchors;
@@ -6209,9 +6226,9 @@ static void canvasInput() {
             }
             Knot& k = sp.knots[penGrabKnot];
             if (penGrabPart == 0) { k.ax += dx; k.ay += dy; k.ix += dx; k.iy += dy; k.ox += dx; k.oy += dy; }
-            else if (penGrabPart == 2 || penGrabPart == 4) {   // the out handle to the mouse; a smooth knot's in handle mirrors it
-                k.ox = c.x; k.oy = c.y;
-                if (k.smooth || penGrabPart == 4 || penMode() == PN_PEN) { k.ix = 2 * k.ax - c.x; k.iy = 2 * k.ay - c.y; k.smooth = true; }
+            else if (penGrabPart == 2 || penGrabPart == 4 || penGrabPart == 5) {
+                if (App::dragPenOutHandle(k, c.x, c.y, penMode() == PN_PEN, io.KeyAlt,
+                                          penGrabPart == 5, penGrabPart == 4)) penGrabPart = 5;
             } else if (penGrabPart == 1) {
                 k.ix = c.x; k.iy = c.y;
                 if (k.smooth) { const float l = std::hypot(k.ox - k.ax, k.oy - k.ay), m = std::max(1e-3f, std::hypot(k.ix - k.ax, k.iy - k.ay)); k.ox = k.ax - (k.ix - k.ax) / m * l; k.oy = k.ay - (k.iy - k.ay) / m * l; }
@@ -10873,6 +10890,23 @@ static bool jobRunning() { return !clOut.empty() || !btOut.empty() || !mmRun.out
 bool busy() { return jobRunning() || Changeling::stepsLoading(); }
 
 void script(const std::string& what) {
+    if (what == "pen-alt-handle") {
+        noDoc = false;
+        doc = newDoc(640, 420, true); hist = History();
+        addLayer(doc, emptyLayer(doc, "Path artwork"));
+        Subpath path;
+        Knot first; first.ax = 210; first.ay = 210; first.ix = 150; first.iy = 210;
+        first.ox = 270; first.oy = 210; first.smooth = true;
+        Knot last; last.ax = 450; last.ay = 210; last.ix = 390; last.iy = 210;
+        last.ox = 510; last.oy = 210; last.smooth = true;
+        path.knots = {first, last}; doc.workPath = {path}; selectedPath = "work";
+        const bool broken = App::dragPenOutHandle(doc.workPath[0].knots[0], 290, 270, true, true, false, false);
+        Toolbar::select(Toolbar::PEN); syncTool();
+        selChanged(); changed(); fitNext = true;
+        fprintf(stderr, "pen-alt-handle: broken=%d; incoming handle remained at %.1f,%.1f\n",
+                broken, doc.workPath[0].knots[0].ix, doc.workPath[0].knots[0].iy);
+        return;
+    }
     if (what == "pen-rubber-band") {
         noDoc = false;
         doc = newDoc(640, 420, true); hist = History();

@@ -38,6 +38,7 @@ bool mergePathComponents(const BezierPath& path, double tolerance, BezierPath& m
 bool transformPath(BezierPath& path, float scaleX, float scaleY, float degrees);
 bool fitFreeformPenPath(const std::vector<std::array<double, 2>>& points, float zoom, double tolerance, Subpath& result);
 bool penPreviewLineVisible(bool standardPen, bool rubberBandEnabled);
+bool dragPenOutHandle(Knot& knot, float x, float y, bool standardPen, bool altHeld, bool alreadyBroken, bool forceLinked);
 std::vector<std::array<int, 2>> pathAnchorsInRect(const BezierPath& path, float x0, float y0, float x1, float y1);
 bool movePathAnchors(BezierPath& path, const std::vector<std::array<int, 2>>& anchors, float dx, float dy);
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs): SDL2 IME composition events.
