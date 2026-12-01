@@ -286,6 +286,23 @@ static bool pathComponentsCanBePickedAndMoved() {
            !App::movePathComponents(path, {0, 99}, 1, 1);
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee and anchor drag)
+static bool directSelectionMarqueePicksAndMovesAnchors() {
+    BezierPath path = rectangularPath(2, 2, 20, 20);
+    const auto picked = App::pathAnchorsInRect(path, 3, 3, 1, 1);
+    if (picked != std::vector<std::array<int, 2>>{{0, 0}}) return false;
+    const auto all = App::pathAnchorsInRect(path, 20, 20, 2, 2);
+    if (all.size() != 4) return false;
+    const BezierPath before = path;
+    if (!App::movePathAnchors(path, {{0, 0}, {0, 1}}, 3, -4) ||
+        path[0].knots[0].ax != 5 || path[0].knots[0].iy != -2 ||
+        path[0].knots[1].ax != 23 || path[0].knots[1].ay != -2 ||
+        path[0].knots[2].ax != before[0].knots[2].ax) return false;
+    const BezierPath moved = path;
+    return !App::movePathAnchors(path, {{0, 0}, {1, 0}}, 1, 1) && path[0].knots[0].ax == moved[0].knots[0].ax &&
+           App::pathAnchorsInRect(path, NAN, 0, 1, 1).empty();
+}
+
 static bool customShapePresetLibraryPersistsNamedPaths() {
     const std::filesystem::path file = std::filesystem::temp_directory_path() / "chimera-custom-shapes-selftest.chimera";
     const std::vector<App::CustomShapePreset> source = {
@@ -2967,6 +2984,7 @@ int runSelfTests() {
         {"Canvas path context hit follows outline and zoom", canvasPathContextHitUsesOutlineAndScreenTolerance},
         {"Path components respect boolean operations", pathComponentsRespectBooleanOperations},
         {"Path components can be picked and moved", pathComponentsCanBePickedAndMoved},
+        {"Direct Selection marquee picks and moves anchors", directSelectionMarqueePicksAndMovesAnchors},
         {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},
         {"Stroke Path pressure tapers both ends", pathStrokeDialogPressureTapersBothEnds},

@@ -3432,6 +3432,10 @@ static float penStrokeWidth = 4;
 static int penPathOperation = PATH_COMBINE;
 static std::vector<int> penPathSelectedComponents;
 static std::uint64_t penPathSelectionSignature = 0;
+static std::vector<std::array<int, 2>> penSelectedAnchors;
+static std::uint64_t penAnchorSelectionSignature = 0;
+static bool penAnchorMarquee = false, penAnchorMarqueeAdd = false;
+static ImVec2 penAnchorMarqueeStart, penAnchorMarqueeEnd;
 static std::uint64_t penPathSignature(const BezierPath& path) {
     std::uint64_t hash = 0xcbf29ce484222325ULL;
     auto add = [&](std::uint64_t value) { hash = (hash ^ value) * 0x100000001b3ULL; };
@@ -3452,10 +3456,20 @@ static void validatePenPathSelection() {
         penPathSelectionSignature = 0;
     }
 }
+static void validatePenAnchorSelection() {
+    if (!penSelectedAnchors.empty() && penAnchorSelectionSignature != penPathSignature(doc.workPath)) {
+        penSelectedAnchors.clear();
+        penAnchorSelectionSignature = 0;
+    }
+}
 static bool penPathComponentSelected(int subpath) {
     size_t head = (size_t)subpath;
     while (head > 0 && head < doc.workPath.size() && doc.workPath[head].op == PATH_JOIN) --head;
     return std::find(penPathSelectedComponents.begin(), penPathSelectedComponents.end(), (int)head) != penPathSelectedComponents.end();
+}
+static bool penAnchorSelected(int subpath, int knot) {
+    return std::find(penSelectedAnchors.begin(), penSelectedAnchors.end(),
+                     std::array<int, 2>{subpath, knot}) != penSelectedAnchors.end();
 }
 // a knot's handles made smooth from its neighbours (Catmull-Rom: the Curvature Pen's way)
 static void smoothKnot(Subpath& sp, int i) {
@@ -3590,6 +3604,38 @@ bool movePathComponents(BezierPath& path, const std::vector<int>& componentHeads
                 knot.ax += dx; knot.ix += dx; knot.ox += dx;
                 knot.ay += dy; knot.iy += dy; knot.oy += dy;
             }
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee)
+std::vector<std::array<int, 2>> pathAnchorsInRect(const BezierPath& path, float x0, float y0, float x1, float y1) {
+    std::vector<std::array<int, 2>> anchors;
+    if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1)) return anchors;
+    const float left = std::min(x0, x1), right = std::max(x0, x1);
+    const float top = std::min(y0, y1), bottom = std::max(y0, y1);
+    for (size_t s = 0; s < path.size(); ++s)
+        for (size_t k = 0; k < path[s].knots.size(); ++k) {
+            const Knot& knot = path[s].knots[k];
+            if (knot.ax >= left && knot.ax <= right && knot.ay >= top && knot.ay <= bottom)
+                anchors.push_back({(int)s, (int)k});
+        }
+    return anchors;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs selected-anchor drag)
+bool movePathAnchors(BezierPath& path, const std::vector<std::array<int, 2>>& anchors, float dx, float dy) {
+    if (anchors.empty() || !std::isfinite(dx) || !std::isfinite(dy)) return false;
+    std::vector<std::array<int, 2>> unique = anchors;
+    std::sort(unique.begin(), unique.end());
+    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+    for (const auto& anchor : unique)
+        if (anchor[0] < 0 || anchor[1] < 0 || anchor[0] >= (int)path.size() ||
+            anchor[1] >= (int)path[anchor[0]].knots.size()) return false;
+    for (const auto& anchor : unique) {
+        Knot& knot = path[anchor[0]].knots[anchor[1]];
+        knot.ax += dx; knot.ix += dx; knot.ox += dx;
+        knot.ay += dy; knot.iy += dy; knot.oy += dy;
     }
     return true;
 }
@@ -5480,6 +5526,7 @@ static void canvasInput() {
         case T_PEN: {
             const int pm = penMode();
             int sb, kn, part;
+            penAnchorMarquee = false;
             penGrabSub = penGrabKnot = -1; penGrabPart = 0;
             if (pm == PN_PEN || pm == PN_CURVE) {
                 if (penSub >= 0 && penSub < (int)doc.workPath.size()) {
@@ -5531,7 +5578,31 @@ static void canvasInput() {
                 }
                 break;
             }
-            if (pm == PN_DIRECT) { if (typePathMarkerPress(c)) break; if (penHit(c, 8, sb, kn, part, true)) { remember("Move Point"); penGrabSub = sb; penGrabKnot = kn; penGrabPart = part; } break; }
+            if (pm == PN_DIRECT) {
+                if (typePathMarkerPress(c)) break;
+                validatePenAnchorSelection();
+                if (penHit(c, 8, sb, kn, part, true)) {
+                    const std::array<int, 2> anchor = {sb, kn};
+                    auto selected = std::find(penSelectedAnchors.begin(), penSelectedAnchors.end(), anchor);
+                    if (io.KeyShift && selected != penSelectedAnchors.end()) {
+                        penSelectedAnchors.erase(selected);
+                        penAnchorSelectionSignature = penSelectedAnchors.empty() ? 0 : penPathSignature(doc.workPath);
+                        break;
+                    }
+                    if (!io.KeyShift && selected == penSelectedAnchors.end())
+                        penSelectedAnchors.assign(1, anchor);
+                    else if (io.KeyShift && selected == penSelectedAnchors.end())
+                        penSelectedAnchors.push_back(anchor);
+                    penAnchorSelectionSignature = penPathSignature(doc.workPath);
+                    remember("Move Point");
+                    penGrabSub = sb; penGrabKnot = kn; penGrabPart = part;
+                } else {
+                    penAnchorMarquee = true;
+                    penAnchorMarqueeAdd = io.KeyShift;
+                    penAnchorMarqueeStart = penAnchorMarqueeEnd = c;
+                }
+                break;
+            }
             if (pm == PN_PATHSEL) {
                 if (typePathMarkerPress(c)) break;
                 validatePenPathSelection();
@@ -5720,6 +5791,7 @@ static void canvasInput() {
         case T_PENCIL: if (stroke.on) changed(pencilTo(doc, stroke, c.x, c.y, pencilSize, pencilOpacity, brushColour(), false, false)); break;
         case T_RETOUCH: if (stroke.on) changed(retouchTo(doc, stroke, c.x, c.y, rtSize, rtHard, retouchOpts(), false)); break;
         case T_PEN: {
+            if (penAnchorMarquee) { penAnchorMarqueeEnd = c; break; }
             if (typePathDragPart >= 0) { typePathDragTo(c); break; }
             if (penMode() == PN_FREE) { if (penFree.size() >= 2 && std::hypot(c.x - penFree[penFree.size() - 2], c.y - penFree.back()) * zoom > 3) { penFree.push_back(c.x); penFree.push_back(c.y); } break; }
             if (penGrabSub < 0 || penGrabSub >= (int)doc.workPath.size()) break;
@@ -5741,6 +5813,12 @@ static void canvasInput() {
                 break;
             }
             if (penGrabKnot < 0 || penGrabKnot >= (int)sp.knots.size()) break;
+            if (penMode() == PN_DIRECT && penGrabPart == 0 && penAnchorSelected(penGrabSub, penGrabKnot)) {
+                if (!App::movePathAnchors(doc.workPath, penSelectedAnchors, dx, dy)) { say("The selected anchors could not be moved"); break; }
+                penAnchorSelectionSignature = penPathSignature(doc.workPath);
+                changed();
+                break;
+            }
             Knot& k = sp.knots[penGrabKnot];
             if (penGrabPart == 0) { k.ax += dx; k.ay += dy; k.ix += dx; k.iy += dy; k.ox += dx; k.oy += dy; }
             else if (penGrabPart == 2 || penGrabPart == 4) {   // the out handle to the mouse; a smooth knot's in handle mirrors it
@@ -5866,6 +5944,22 @@ static void canvasInput() {
         case T_QUICK: quickSelectStroke(); break;
         case T_PEN:
             typePathDragPart = -1; typePathDragLayer = -1; typePathDragTab = -1; typePathDragRemembered = false;
+            if (penAnchorMarquee) {
+                penAnchorMarqueeEnd = c;
+                penAnchorMarquee = false;
+                const auto hits = App::pathAnchorsInRect(doc.workPath, penAnchorMarqueeStart.x, penAnchorMarqueeStart.y,
+                                                         penAnchorMarqueeEnd.x, penAnchorMarqueeEnd.y);
+                if (penAnchorMarqueeAdd) {
+                    validatePenAnchorSelection();
+                    for (const auto& anchor : hits)
+                        if (std::find(penSelectedAnchors.begin(), penSelectedAnchors.end(), anchor) == penSelectedAnchors.end())
+                            penSelectedAnchors.push_back(anchor);
+                } else {
+                    penSelectedAnchors = hits;
+                }
+                penAnchorSelectionSignature = penSelectedAnchors.empty() ? 0 : penPathSignature(doc.workPath);
+                break;
+            }
             if (penMode() == PN_FREE && penFree.size() >= 6) {   // the dragged line as a smooth path (a point every few pixels)
                 remember("Freeform Pen");
                 Subpath sp;
@@ -5962,6 +6056,7 @@ static void canvasInput() {
 
 static void drawCanvas() {
     validatePenPathSelection();
+    validatePenAnchorSelection();
     syncCropView();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y), C_BG);
@@ -6063,21 +6158,30 @@ static void drawCanvas() {
                 dl->AddPolyline(pts.data(), (int)pts.size(), IM_COL32(0, 0, 0, 160), fl, 3); dl->AddPolyline(pts.data(), (int)pts.size(), C_PINK, fl, 1.5f);
             }
         }
-        const bool showHandles = penMode() != PN_PATHSEL;
         for (size_t s = 0; s < doc.workPath.size(); ++s)
-            for (const auto& k : doc.workPath[s].knots) {
+            for (size_t i = 0; i < doc.workPath[s].knots.size(); ++i) {
+                const Knot& k = doc.workPath[s].knots[i];
                 const ImVec2 a = toScreen(k.ax, k.ay);
                 const bool selectedComponent = penMode() == PN_PATHSEL && penPathComponentSelected((int)s);
+                const bool selectedAnchor = penMode() == PN_DIRECT && penAnchorSelected((int)s, (int)i);
+                if (penMode() == PN_PATHSEL && !penPathSelectedComponents.empty() && !selectedComponent) continue;
+                const bool showHandles = penMode() != PN_PATHSEL && (penMode() != PN_DIRECT || selectedAnchor);
                 if (showHandles && (k.ix != k.ax || k.iy != k.ay || k.ox != k.ax || k.oy != k.ay)) {
                     const ImVec2 hi = toScreen(k.ix, k.iy), ho = toScreen(k.ox, k.oy);
                     dl->AddLine(a, hi, IM_COL32(255, 255, 255, 160), 1); dl->AddLine(a, ho, IM_COL32(255, 255, 255, 160), 1);
                     dl->AddCircleFilled(hi, 3.5f, C_PINK); dl->AddCircleFilled(ho, 3.5f, C_PINK);
                 }
                 dl->AddRectFilled(ImVec2(a.x - 3.5f, a.y - 3.5f), ImVec2(a.x + 3.5f, a.y + 3.5f),
-                                  selectedComponent ? C_PINK : IM_COL32(255, 255, 255, 255));
+                                  selectedComponent || selectedAnchor ? C_PINK : IM_COL32(255, 255, 255, 255));
                 dl->AddRect(ImVec2(a.x - 3.5f, a.y - 3.5f), ImVec2(a.x + 3.5f, a.y + 3.5f),
-                            selectedComponent ? IM_COL32(255, 255, 255, 255) : C_PINK);
+                            selectedComponent || selectedAnchor ? IM_COL32(255, 255, 255, 255) : C_PINK);
             }
+        if (penAnchorMarquee) {
+            const ImVec2 first = toScreen(penAnchorMarqueeStart.x, penAnchorMarqueeStart.y);
+            const ImVec2 last = toScreen(penAnchorMarqueeEnd.x, penAnchorMarqueeEnd.y);
+            dl->AddRect(ImVec2(std::min(first.x, last.x), std::min(first.y, last.y)),
+                        ImVec2(std::max(first.x, last.x), std::max(first.y, last.y)), C_PINK, 0, 0, 1.5f);
+        }
         if ((penMode() == PN_PATHSEL || penMode() == PN_DIRECT) && doc.active >= 0 && doc.active < (int)doc.layers.size()
             && doc.cur().isText() && doc.cur().text.pathText) {
             const Text& tx = doc.cur().text; const float len = typePathLength(tx.path);
@@ -10299,13 +10403,18 @@ void script(const std::string& what) {
         doc.sel = pathSelection(doc.workPath);
         fillSelection(doc, fg, 1, BM_Normal);
         doc.sel = savedSelection;
-        Toolbar::select(Toolbar::PATH_SELECTION); syncTool();
-        const int pickedComponent = App::pathComponentAt(doc.workPath, 320, 220, 1, 0);
-        if (pickedComponent >= 0) penPathSelectedComponents = {pickedComponent};
-        penPathSelectionSignature = penPathSignature(doc.workPath);
+        Toolbar::select(Toolbar::DIRECT_SELECTION); syncTool();
+        penSelectedAnchors.clear();
+        if (!doc.workPath.empty() && !doc.workPath.front().knots.empty()) {
+            const Knot& firstAnchor = doc.workPath.front().knots.front();
+            penSelectedAnchors = App::pathAnchorsInRect(doc.workPath, firstAnchor.ax - 2, firstAnchor.ay - 2,
+                                                        firstAnchor.ax + 2, firstAnchor.ay + 2);
+        }
+        penAnchorSelectionSignature = penSelectedAnchors.empty() ? 0 : penPathSignature(doc.workPath);
         selChanged(); changed(); fitNext = true;
-        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; combined %zu paths; selected component=%d; fill and stroke rendered; visible=%d\n",
-                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), doc.workPath.size(), pickedComponent, noDoc ? 0 : 1);
+        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; combined %zu paths; marquee anchors=%zu; tool=%s; fill and stroke rendered; visible=%d\n",
+                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), doc.workPath.size(), penSelectedAnchors.size(),
+                Toolbar::label(Toolbar::current()), noDoc ? 0 : 1);
         return;
     }
     if (what == "area") {
