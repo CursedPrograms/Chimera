@@ -5393,7 +5393,7 @@ static void drawCanvas() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, zoom >= 2 ? GL_NEAREST : GL_LINEAR);
     dl->AddImageQuad((ImTextureID)(intptr_t)viewTex, a, b, c, d, uv0, ImVec2(1, 0), ImVec2(1, 1), ImVec2(0, 1));
     dl->AddQuad(a, b, c, d, C_LINE);
-    if (std::fabs(viewRotation) > 0.05f) {
+    if (std::fabs(viewRotation) > 0.05f && !(tool == T_CROP && cropPending && !cropClassicMode)) {
         const ImVec2 q(canvasPos.x + canvasSize.x - 24, canvasPos.y + 24);
         dl->AddCircleFilled(q, 14, C_WELL, 24);
         dl->AddCircle(q, 13.5f, C_LINE, 24);
@@ -7249,7 +7249,7 @@ static void optionsBar() {
                 strcpy_s(cropResolution, Crop::normalizeResolution(cropResolution, prevR).c_str());
             }
             ImGui::SameLine(0, 3);
-            ImGui::SetNextItemWidth(58);
+            ImGui::SetNextItemWidth(70);
             const char* ru[] = {"px/in", "px/cm"};
             int rui = cropResolutionCm ? 1 : 0;
             if (ImGui::Combo("##cropResolutionUnit", &rui, ru, 2)) {
@@ -7486,7 +7486,7 @@ static void optionsBar() {
             if (alert) { pcropAlertMsg = *alert; say(*alert); }
         }
         ImGui::SameLine(0, 3);
-        ImGui::SetNextItemWidth(58);
+        ImGui::SetNextItemWidth(70);
         const char* ru[] = {"px/in", "px/cm"};
         int rui = cropResolutionCm ? 1 : 0;
         if (ImGui::Combo("##pcropResUnit", &rui, ru, 2)) {
@@ -9169,6 +9169,113 @@ void script(const std::string& what) {
         }
         changed();
         fprintf(stderr, "style-transfer: %s (pictures in %s)\n", all ? "passed" : "failed", Changeling::workDir().c_str());
+        return;
+    }
+    if (what == "crop" || what == "crop-default-preview" || what == "crop-classic-preview" || what == "crop-pcrop-preview") {
+        // End-to-end Crop & Perspective Crop script hook driving the tools as a mouse would:
+        // draws, resizes, turns, and commits in Default Mode, Classic Mode, and Perspective Crop.
+        const int origW = doc.w, origH = doc.h;
+        auto finishDrag = [&]() {
+            if (cropDragPart >= 0) cropState.defaultFrame = false;
+            cropState.drag = Crop::Drag{};
+            cropDragPart = -1;
+            cropMoveImage = false;
+        };
+        auto runCropMode = [&](bool classic, bool commit, int& outW, int& outH, bool& modeOk) {
+            Toolbar::select(Toolbar::CROP); syncTool();
+            cropClassicMode = classic; cropAutoCenter = true; cropPreset = 0;
+            cropOverlay = classic ? 5 : 0; cropOverlayOrientation = classic ? 1 : 0; cropOverlayShow = 1;
+            cropShowArea = true; cropShieldEnabled = true; cropShieldOpacity = 75.0f;
+            cropShieldMatchCanvas = true; cropShieldAuto = true;
+            syncCropView();
+            // 1. Draw a new box inside the untouched default frame.
+            cropBegin(ImVec2(doc.w * 0.15f, doc.h * 0.12f));
+            cropDragTo(ImVec2(doc.w * 0.85f, doc.h * 0.88f));
+            finishDrag();
+            const bool drawn = cropPending && cropR[2] - cropR[0] > doc.w * 0.6f;
+            // 2. Resize bottom-right handle inward.
+            const ImVec2 br(cropR[2], cropR[3]);
+            cropBegin(br);
+            cropDragTo(ImVec2(br.x - doc.w * 0.08f, br.y - doc.h * 0.06f));
+            finishDrag();
+            const bool resized = cropPending && (cropR[2] - cropR[0]) < doc.w * 0.68f;
+            // 3. Turn by dragging outside the right edge.
+            const float cx = (cropR[0] + cropR[2]) * 0.5f, cy = (cropR[1] + cropR[3]) * 0.5f;
+            const float pad = 18.0f / std::max(0.05f, zoom);
+            const ImVec2 outStart(cropR[2] + pad, cy);
+            const float r = std::hypot(outStart.x - cx, outStart.y - cy);
+            const float ang = 0.22f; // ~12.6 deg
+            cropBegin(outStart);
+            cropDragTo(ImVec2(cx + std::cos(ang) * r, cy + std::sin(ang) * r));
+            finishDrag();
+            const double deg = Crop::angleOf(cropState);
+            const bool turned = std::fabs(deg) > 5.0 &&
+                                (classic ? (std::fabs(viewRotation) < 0.05f) : (std::fabs(viewRotation + deg) < 0.1));
+            modeOk = drawn && resized && turned;
+            if (!commit) return;
+            applyCrop();
+            outW = doc.w; outH = doc.h;
+        };
+
+        if (what == "crop-default-preview") {
+            int dw = 0, dh = 0; bool ok = false;
+            runCropMode(false, false, dw, dh, ok);
+            fprintf(stderr, "crop-default-preview: %s; angle=%.1f viewRot=%.1f\n", ok ? "passed" : "failed", Crop::angleOf(cropState), viewRotation);
+            return;
+        }
+        if (what == "crop-classic-preview") {
+            int cw = 0, ch = 0; bool ok = false;
+            runCropMode(true, false, cw, ch, ok);
+            fprintf(stderr, "crop-classic-preview: %s; angle=%.1f viewRot=%.1f\n", ok ? "passed" : "failed", Crop::angleOf(cropState), viewRotation);
+            return;
+        }
+        if (what == "crop-pcrop-preview") {
+            Toolbar::select(Toolbar::PERSPECTIVE_CROP); syncTool();
+            const Crop::Modifiers none{};
+            const int id = cropActiveDocId();
+            PCrop::pointerDown(pcropState, true, id, (double)zoom, {doc.w * 0.14, doc.h * 0.14}, none, false);
+            PCrop::pointerMove(pcropState, true, id, {doc.w * 0.86, doc.h * 0.88}, none);
+            PCrop::pointerUp(pcropState, true, id, (double)zoom, {doc.w * 0.86, doc.h * 0.88}, none);
+            // Skew top-left and top-right corners inward for a realistic trapezoid preview.
+            PCrop::pointerDown(pcropState, true, id, (double)zoom, {doc.w * 0.14, doc.h * 0.14}, none, false);
+            PCrop::pointerMove(pcropState, true, id, {doc.w * 0.24, doc.h * 0.16}, none);
+            PCrop::pointerUp(pcropState, true, id, (double)zoom, {doc.w * 0.24, doc.h * 0.16}, none);
+            PCrop::pointerDown(pcropState, true, id, (double)zoom, {doc.w * 0.86, doc.h * 0.14}, none, false);
+            PCrop::pointerMove(pcropState, true, id, {doc.w * 0.78, doc.h * 0.19}, none);
+            PCrop::pointerUp(pcropState, true, id, (double)zoom, {doc.w * 0.78, doc.h * 0.19}, none);
+            pcropSyncToLegacy();
+            fprintf(stderr, "crop-pcrop-preview: %s; out=%dx%d\n", pcropPending && pcropValid(pcropQ) ? "passed" : "failed", pcropOutW, pcropOutH);
+            return;
+        }
+
+        // Full --script crop: Default Mode commit -> Undo -> Classic Mode commit -> Undo -> Perspective Crop commit.
+        int defW = 0, defH = 0, clsW = 0, clsH = 0, pcW = 0, pcH = 0;
+        bool defOk = false, clsOk = false;
+        runCropMode(false, true, defW, defH, defOk);
+        const bool defCommitted = defOk && defW > 0 && defH > 0 && (defW != origW || defH != origH) && !cropPending;
+        hist.doUndo(doc); changed(); fitNext = true;
+        runCropMode(true, true, clsW, clsH, clsOk);
+        const bool clsCommitted = clsOk && clsW > 0 && clsH > 0 && (clsW != origW || clsH != origH) && !cropPending;
+        hist.doUndo(doc); changed(); fitNext = true;
+
+        Toolbar::select(Toolbar::PERSPECTIVE_CROP); syncTool();
+        const Crop::Modifiers none{};
+        const int id = cropActiveDocId();
+        PCrop::pointerDown(pcropState, true, id, (double)zoom, {doc.w * 0.14, doc.h * 0.14}, none, false);
+        PCrop::pointerMove(pcropState, true, id, {doc.w * 0.86, doc.h * 0.88}, none);
+        PCrop::pointerUp(pcropState, true, id, (double)zoom, {doc.w * 0.86, doc.h * 0.88}, none);
+        PCrop::pointerDown(pcropState, true, id, (double)zoom, {doc.w * 0.14, doc.h * 0.14}, none, false);
+        PCrop::pointerMove(pcropState, true, id, {doc.w * 0.24, doc.h * 0.16}, none);
+        PCrop::pointerUp(pcropState, true, id, (double)zoom, {doc.w * 0.24, doc.h * 0.16}, none);
+        PCrop::pointerDown(pcropState, true, id, (double)zoom, {doc.w * 0.86, doc.h * 0.14}, none, false);
+        PCrop::pointerMove(pcropState, true, id, {doc.w * 0.78, doc.h * 0.19}, none);
+        PCrop::pointerUp(pcropState, true, id, (double)zoom, {doc.w * 0.78, doc.h * 0.19}, none);
+        pcropSyncToLegacy();
+        applyPerspectiveCrop();
+        pcW = doc.w; pcH = doc.h;
+        const bool pcCommitted = pcW > 0 && pcH > 0 && !pcropPending && (pcW != origW || pcH != origH);
+        fprintf(stderr, "crop: %s; default=%dx%d classic=%dx%d pcrop=%dx%d\n",
+                (defCommitted && clsCommitted && pcCommitted) ? "passed" : "failed", defW, defH, clsW, clsH, pcW, pcH);
         return;
     }
     if (what == "crop-handles") {
