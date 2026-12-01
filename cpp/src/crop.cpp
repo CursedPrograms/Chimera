@@ -1445,4 +1445,358 @@ bool stepHistoryWithView(State& st, ViewState& view, bool isCropTool, bool redo,
     return true;
 }
 
+// ---------- Crop overlays (after PhotoCraft crates/ui-egui/src/tools/crop_overlay.rs) ----------
+
+const char* overlayLabel(OverlayKind k) {
+    switch (k) {
+    case OverlayKind::Thirds: return "Rule of Thirds";
+    case OverlayKind::Grid: return "Grid";
+    case OverlayKind::Diagonal: return "Diagonal";
+    case OverlayKind::Triangle: return "Triangle";
+    case OverlayKind::GoldenRatio: return "Golden Ratio";
+    case OverlayKind::GoldenSpiral: return "Golden Spiral";
+    }
+    return "Rule of Thirds";
+}
+
+const char* overlayId(OverlayKind k) {
+    switch (k) {
+    case OverlayKind::Thirds: return "thirds";
+    case OverlayKind::Grid: return "grid";
+    case OverlayKind::Diagonal: return "diagonal";
+    case OverlayKind::Triangle: return "triangle";
+    case OverlayKind::GoldenRatio: return "goldenRatio";
+    case OverlayKind::GoldenSpiral: return "goldenSpiral";
+    }
+    return "thirds";
+}
+
+std::optional<OverlayKind> overlayFromId(const std::string& id) {
+    static const OverlayKind all[] = {
+        OverlayKind::Thirds, OverlayKind::Grid, OverlayKind::Diagonal,
+        OverlayKind::Triangle, OverlayKind::GoldenRatio, OverlayKind::GoldenSpiral
+    };
+    for (OverlayKind k : all) if (id == overlayId(k)) return k;
+    return std::nullopt;
+}
+
+uint8_t overlayOrientations(OverlayKind k) {
+    if (k == OverlayKind::Triangle) return 2;
+    if (k == OverlayKind::GoldenSpiral) return 4;
+    return 1;
+}
+
+OverlayKind overlayNext(OverlayKind k) {
+    return static_cast<OverlayKind>((static_cast<int>(k) + 1) % 6);
+}
+
+const char* overlayShowLabel(OverlayShow s) {
+    switch (s) {
+    case OverlayShow::Auto: return "Auto Show Overlay";
+    case OverlayShow::Always: return "Always Show Overlay";
+    case OverlayShow::Never: return "Never Show Overlay";
+    }
+    return "Always Show Overlay";
+}
+
+const char* overlayShowId(OverlayShow s) {
+    switch (s) {
+    case OverlayShow::Auto: return "auto";
+    case OverlayShow::Always: return "always";
+    case OverlayShow::Never: return "never";
+    }
+    return "always";
+}
+
+std::optional<OverlayShow> overlayShowFromId(const std::string& id) {
+    if (id == "auto") return OverlayShow::Auto;
+    if (id == "always") return OverlayShow::Always;
+    if (id == "never") return OverlayShow::Never;
+    return std::nullopt;
+}
+
+bool overlayShows(OverlayShow s, bool gesture) {
+    switch (s) {
+    case OverlayShow::Auto: return gesture;
+    case OverlayShow::Always: return true;
+    case OverlayShow::Never: return false;
+    }
+    return false;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs golden_spiral)
+static Polyline goldenSpiral() {
+    constexpr float PHI = 1.0f + INV_PHI;
+    constexpr int STEPS = 12;
+    constexpr float PIF = 3.14159265358979323846f;
+    constexpr float TAUF = 6.28318530717958647692f;
+    float r[4] = {0.0f, 0.0f, PHI, 1.0f};
+    std::array<float, 2> p = {0.0f, 1.0f};
+    Polyline pts;
+    pts.push_back(p);
+    for (int i = 0; i < 12; ++i) {
+        const float w = r[2] - r[0], h = r[3] - r[1];
+        const float s = (std::min)(w, h);
+        if (s < 1e-4f) break;
+        std::array<float, 2> c{}, end{};
+        switch (i % 4) {
+        case 0: r[0] += s; c = {r[0], r[3]}; end = {r[0], r[1]}; break;
+        case 1: r[1] += s; c = {r[0], r[1]}; end = {r[2], r[1]}; break;
+        case 2: r[2] -= s; c = {r[2], r[1]}; end = {r[2], r[3]}; break;
+        default: r[3] -= s; c = {r[2], r[3]}; end = {r[0], r[3]}; break;
+        }
+        const float a0 = std::atan2(p[1] - c[1], p[0] - c[0]);
+        const float a1 = std::atan2(end[1] - c[1], end[0] - c[0]);
+        float da = a1 - a0;
+        if (da > PIF) da -= TAUF;
+        else if (da < -PIF) da += TAUF;
+        for (int k = 1; k <= STEPS; ++k) {
+            const float a = a0 + da * static_cast<float>(k) / static_cast<float>(STEPS);
+            pts.push_back({c[0] + s * std::cos(a), c[1] + s * std::sin(a)});
+        }
+        p = end;
+    }
+    for (auto& pt : pts) {
+        pt[0] = (std::max)(0.0f, (std::min)(1.0f, pt[0] / PHI));
+        pt[1] = (std::max)(0.0f, (std::min)(1.0f, pt[1]));
+    }
+    return pts;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs guides)
+std::vector<Polyline> guides(OverlayKind kind, uint8_t orient, float w, float h) {
+    if (!std::isfinite(w) || !std::isfinite(h) || w < 1.0f || h < 1.0f) return {};
+    auto seg = [](std::array<float, 2> a, std::array<float, 2> b) -> Polyline { return {a, b}; };
+    std::vector<Polyline> lines;
+    switch (kind) {
+    case OverlayKind::Thirds:
+        for (float f : {1.0f / 3.0f, 2.0f / 3.0f}) {
+            lines.push_back(seg({f, 0.0f}, {f, 1.0f}));
+            lines.push_back(seg({0.0f, f}, {1.0f, f}));
+        }
+        break;
+    case OverlayKind::GoldenRatio:
+        for (float f : {1.0f - INV_PHI, INV_PHI}) {
+            lines.push_back(seg({f, 0.0f}, {f, 1.0f}));
+            lines.push_back(seg({0.0f, f}, {1.0f, f}));
+        }
+        break;
+    case OverlayKind::Grid: {
+        auto axis = [&](float len, bool vertical) {
+            const float raw = len / GRID_PX;
+            const size_t n = raw >= static_cast<float>(GRID_MAX)
+                ? GRID_MAX
+                : (std::max<size_t>)(2, (std::min<size_t>)(GRID_MAX, static_cast<size_t>(raw)));
+            for (size_t i = 1; i < n; ++i) {
+                const float f = static_cast<float>(i) / static_cast<float>(n);
+                lines.push_back(vertical ? seg({f, 0.0f}, {f, 1.0f}) : seg({0.0f, f}, {1.0f, f}));
+            }
+        };
+        axis(w, true);
+        axis(h, false);
+        break;
+    }
+    case OverlayKind::Diagonal: {
+        const float m = (std::min)(w, h);
+        const float u = m / w, v = m / h;
+        lines.push_back(seg({0.0f, 0.0f}, {u, v}));
+        lines.push_back(seg({1.0f, 0.0f}, {1.0f - u, v}));
+        lines.push_back(seg({0.0f, 1.0f}, {u, 1.0f - v}));
+        lines.push_back(seg({1.0f, 1.0f}, {1.0f - u, 1.0f - v}));
+        break;
+    }
+    case OverlayKind::Triangle: {
+        float t = 0.5f, s = 0.5f;
+        if (w >= h) {
+            const float r = h / w;
+            t = 1.0f / (1.0f + r * r);
+            s = 1.0f - t;
+        } else {
+            const float r = w / h;
+            s = 1.0f / (1.0f + r * r);
+            t = 1.0f - s;
+        }
+        lines.push_back(seg({0.0f, 0.0f}, {1.0f, 1.0f}));
+        lines.push_back(seg({1.0f, 0.0f}, {t, t}));
+        lines.push_back(seg({0.0f, 1.0f}, {s, s}));
+        break;
+    }
+    case OverlayKind::GoldenSpiral:
+        lines.push_back(goldenSpiral());
+        break;
+    }
+    const uint8_t nOrient = (std::max<uint8_t>)(1, overlayOrientations(kind));
+    const uint8_t o = static_cast<uint8_t>(orient % nOrient);
+    const bool fx = (o & 1) != 0;
+    const bool fy = (o & 2) != 0;
+    if (fx || fy) {
+        for (auto& poly : lines) {
+            for (auto& pt : poly) {
+                if (fx) pt[0] = 1.0f - pt[0];
+                if (fy) pt[1] = 1.0f - pt[1];
+            }
+        }
+    }
+    return lines;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs visible_frame)
+bool visibleFrame(const std::array<std::array<float, 2>, 4>& q, std::array<float, 2> clipMin, std::array<float, 2> clipMax,
+                  float w, float h, std::array<float, 2>& outMin, std::array<float, 2>& outMax) {
+    if (!std::isfinite(w) || !std::isfinite(h) || w < 1.0f || h < 1.0f) return false;
+    if (!std::isfinite(clipMin[0]) || !std::isfinite(clipMin[1]) || !std::isfinite(clipMax[0]) || !std::isfinite(clipMax[1])) return false;
+    if (clipMax[0] <= clipMin[0] || clipMax[1] <= clipMin[1]) return false;
+    const double ux = q[1][0] - q[0][0], uy = q[1][1] - q[0][1];
+    const double vx = q[3][0] - q[0][0], vy = q[3][1] - q[0][1];
+    const double det = ux * vy - uy * vx;
+    if (!std::isfinite(det) || std::fabs(det) < 1e-12) return false;
+    float minX = std::numeric_limits<float>::infinity(), minY = std::numeric_limits<float>::infinity();
+    float maxX = -std::numeric_limits<float>::infinity(), maxY = -std::numeric_limits<float>::infinity();
+    const std::array<float, 2> cornersClip[4] = {
+        {clipMin[0], clipMin[1]}, {clipMax[0], clipMin[1]}, {clipMax[0], clipMax[1]}, {clipMin[0], clipMax[1]}
+    };
+    for (const auto& p : cornersClip) {
+        const double dx = p[0] - q[0][0], dy = p[1] - q[0][1];
+        const double x = (dx * vy - dy * vx) / det * w;
+        const double y = (ux * dy - uy * dx) / det * h;
+        if (!std::isfinite(x) || !std::isfinite(y)) return false;
+        const float cx = static_cast<float>((std::max)(0.0, (std::min)(static_cast<double>(w), x)));
+        const float cy = static_cast<float>((std::max)(0.0, (std::min)(static_cast<double>(h), y)));
+        minX = (std::min)(minX, cx); minY = (std::min)(minY, cy);
+        maxX = (std::max)(maxX, cx); maxY = (std::max)(maxY, cy);
+    }
+    outMin = {minX, minY};
+    outMax = {maxX, maxY};
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs turn_grid)
+std::vector<Polyline> turnGrid(float w, float h, std::array<float, 2> visMin, std::array<float, 2> visMax) {
+    constexpr double SPACING = 48.0;
+    constexpr size_t MAX_VISIBLE_LINES = 4096;
+    if (!std::isfinite(w) || !std::isfinite(h) || w < 1.0f || h < 1.0f) return {};
+    if (!std::isfinite(visMin[0]) || !std::isfinite(visMin[1]) || !std::isfinite(visMax[0]) || !std::isfinite(visMax[1])) return {};
+    const float x0 = (std::max)(0.0f, visMin[0]), y0 = (std::max)(0.0f, visMin[1]);
+    const float x1 = (std::min)(w, visMax[0]), y1 = (std::min)(h, visMax[1]);
+    if (x1 <= x0 || y1 <= y0) return {};
+    std::vector<Polyline> out;
+    auto axis = [&](float lenF, float loF, float hiF, bool vertical) {
+        const double len = lenF;
+        const double mid = len * 0.5;
+        const double first = (std::max)(std::ceil((loF - mid) / SPACING), std::floor(-mid / SPACING) + 1.0);
+        const double last = (std::min)(std::floor((hiF - mid) / SPACING), std::ceil(mid / SPACING) - 1.0);
+        const double rawCount = last - first + 1.0;
+        const size_t count = rawCount <= 0.0 ? 0 : (std::min)(MAX_VISIBLE_LINES, static_cast<size_t>(rawCount));
+        for (size_t i = 0; i < count; ++i) {
+            const float f = static_cast<float>((mid + (first + static_cast<double>(i)) * SPACING) / len);
+            if (vertical) out.push_back({{f, 0.0f}, {f, 1.0f}});
+            else out.push_back({{0.0f, f}, {1.0f, f}});
+        }
+    };
+    axis(w, x0, x1, true);
+    axis(h, y0, y1, false);
+    return out;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs crop_started)
+bool cropStarted(const State& st, bool classicMode) {
+    return classicMode || !st.defaultFrame || (st.drag.kind != DragKind::None && st.dragMoved) || dragChanged(st);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs frame_look)
+FrameLook frameLook(const State& st, bool classicMode) {
+    if (classicMode) return FrameLook::Classic;
+    return cropStarted(st, false) ? FrameLook::Started : FrameLook::Untouched;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs current_guides_for_frame)
+std::vector<Polyline> currentGuidesForFrame(const State& st, bool isCropTool, bool classicMode,
+                                            OverlayKind kind, uint8_t orient, OverlayShow show, bool straightening,
+                                            const std::array<std::array<float, 2>, 4>& q,
+                                            std::array<float, 2> clipMin, std::array<float, 2> clipMax) {
+    const float w = std::hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]);
+    const float h = std::hypot(q[3][0] - q[0][0], q[3][1] - q[0][1]);
+    std::array<float, 2> vMin{}, vMax{};
+    if (!visibleFrame(q, clipMin, clipMax, w, h, vMin, vMax)) return {};
+    const bool isTurning = turning(st).has_value();
+    const bool gesture = isTurning || straightening;
+    if (!isCropTool || !(cropStarted(st, classicMode) || gesture) || !overlayShows(show, st.drag.kind != DragKind::None)) {
+        return {};
+    }
+    if (!classicMode && isTurning) {
+        return turnGrid(w, h, vMin, vMax);
+    }
+    return guides(kind, orient, w, h);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs cycle / set_overlay / cycle_orientation)
+void cycleOverlay(OverlayKind& kind, uint8_t& orient) {
+    kind = overlayNext(kind);
+    orient = 0;
+}
+
+void setOverlay(OverlayKind& kind, uint8_t& orient, OverlayKind next) {
+    if (kind != next) orient = 0;
+    kind = next;
+}
+
+void cycleOverlayOrientation(OverlayKind kind, uint8_t& orient) {
+    const uint8_t n = (std::max<uint8_t>)(1, overlayOrientations(kind));
+    orient = static_cast<uint8_t>((orient % n + 1) % n);
+}
+
+// ---------- Crop shield (after PhotoCraft crates/ui-egui/src/tools/crop_shield.rs) ----------
+
+float ShieldOptions::opacityFraction() const {
+    const float o = std::isfinite(opacity) ? opacity : DEFAULT_SHIELD_OPACITY;
+    return (std::max)(0.0f, (std::min)(100.0f, o)) / 100.0f;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_shield.rs fill)
+std::optional<Rgba8> shieldFill(const ShieldOptions& s, std::array<uint8_t, 3> canvasRgb, bool editing) {
+    if (!s.showsCroppedArea()) {
+        return Rgba8{canvasRgb[0], canvasRgb[1], canvasRgb[2], 255};
+    }
+    if (!s.enabled) return std::nullopt;
+    const auto rgb = (s.color == ShieldColorKind::MatchCanvas) ? canvasRgb : s.customColor;
+    const float a = s.opacityFraction() * ((s.autoAdjust && editing) ? SHIELD_EDITING_FACTOR : 1.0f);
+    const int alpha = static_cast<int>(std::lround((std::max)(0.0f, (std::min)(255.0f, a * 255.0f))));
+    if (alpha <= 0) return std::nullopt;
+    return Rgba8{rgb[0], rgb[1], rgb[2], static_cast<uint8_t>(alpha)};
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_shield.rs current)
+std::optional<Rgba8> currentShield(const State& st, const ShieldOptions& s, bool isCropTool, std::array<uint8_t, 3> canvasRgb) {
+    if (!isCropTool || !st.hasRect) return std::nullopt;
+    if (s.showsCroppedArea() && !cropStarted(st, s.classicMode)) return std::nullopt;
+    return shieldFill(s, canvasRgb, st.drag.kind != DragKind::None);
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_shield.rs hides_outside)
+bool hidesOutside(const State& st, const ShieldOptions& s, bool isCropTool) {
+    return isCropTool && st.hasRect && !s.showsCroppedArea();
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_shield.rs set_custom_color)
+bool setShieldCustomColorHex(ShieldOptions& s, const std::string& hex) {
+    std::string h = hex;
+    if (!h.empty() && h[0] == '#') h.erase(h.begin());
+    if (h.size() != 6) return false;
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    uint8_t rgb[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        const int hi = hexVal(h[i * 2]), lo = hexVal(h[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        rgb[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    s.customColor = {rgb[0], rgb[1], rgb[2]};
+    s.color = ShieldColorKind::Custom;
+    return true;
+}
+
 } // namespace Crop

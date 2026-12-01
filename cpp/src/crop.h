@@ -308,4 +308,72 @@ bool swapOrientation(State& st, ViewState& view, bool isCropTool, std::string& r
                      std::optional<double> activeRatio, bool sized, const ModeOptions& opt);
 bool stepHistoryWithView(State& st, ViewState& view, bool isCropTool, bool redo, const ModeOptions& opt);
 
+// ---------- Crop overlays (after PhotoCraft crates/ui-egui/src/tools/crop_overlay.rs) ----------
+
+constexpr float INV_PHI = 0.618034f;
+constexpr float GRID_PX = 32.0f;
+constexpr size_t GRID_MAX = 96;
+
+enum class OverlayKind { Thirds = 0, Grid = 1, Diagonal = 2, Triangle = 3, GoldenRatio = 4, GoldenSpiral = 5 };
+enum class OverlayShow { Auto = 0, Always = 1, Never = 2 };
+enum class FrameLook { Untouched, Started, Classic };
+using Polyline = std::vector<std::array<float, 2>>;
+
+const char* overlayLabel(OverlayKind k);
+const char* overlayId(OverlayKind k);
+std::optional<OverlayKind> overlayFromId(const std::string& id);
+uint8_t overlayOrientations(OverlayKind k);
+OverlayKind overlayNext(OverlayKind k);
+
+const char* overlayShowLabel(OverlayShow s);
+const char* overlayShowId(OverlayShow s);
+std::optional<OverlayShow> overlayShowFromId(const std::string& id);
+bool overlayShows(OverlayShow s, bool gesture);
+
+std::vector<Polyline> guides(OverlayKind kind, uint8_t orient, float w, float h);
+std::vector<Polyline> turnGrid(float w, float h, std::array<float, 2> visMin, std::array<float, 2> visMax);
+bool visibleFrame(const std::array<std::array<float, 2>, 4>& q, std::array<float, 2> clipMin, std::array<float, 2> clipMax,
+                  float w, float h, std::array<float, 2>& outMin, std::array<float, 2>& outMax);
+bool cropStarted(const State& st, bool classicMode);
+FrameLook frameLook(const State& st, bool classicMode);
+std::vector<Polyline> currentGuidesForFrame(const State& st, bool isCropTool, bool classicMode,
+                                            OverlayKind kind, uint8_t orient, OverlayShow show, bool straightening,
+                                            const std::array<std::array<float, 2>, 4>& q,
+                                            std::array<float, 2> clipMin, std::array<float, 2> clipMax);
+void cycleOverlay(OverlayKind& kind, uint8_t& orient);
+void setOverlay(OverlayKind& kind, uint8_t& orient, OverlayKind next);
+void cycleOverlayOrientation(OverlayKind kind, uint8_t& orient);
+
+// ---------- Crop shield (after PhotoCraft crates/ui-egui/src/tools/crop_shield.rs) ----------
+
+constexpr float DEFAULT_SHIELD_OPACITY = 75.0f;
+constexpr float SHIELD_EDITING_FACTOR = 0.5f;
+
+enum class ShieldColorKind { MatchCanvas, Custom };
+
+struct Rgba8 {
+    uint8_t r = 0, g = 0, b = 0, a = 255;
+    bool operator==(const Rgba8& o) const { return r == o.r && g == o.g && b == o.b && a == o.a; }
+    bool operator!=(const Rgba8& o) const { return !(*this == o); }
+};
+
+struct ShieldOptions {
+    bool classicMode = false;
+    bool autoCenterPreview = true;
+    bool showCroppedArea = true;
+    bool enabled = true;
+    ShieldColorKind color = ShieldColorKind::MatchCanvas;
+    std::array<uint8_t, 3> customColor = {0, 0, 0};
+    float opacity = DEFAULT_SHIELD_OPACITY;
+    bool autoAdjust = true;
+
+    bool showsCroppedArea() const { return classicMode || showCroppedArea; }
+    float opacityFraction() const;
+};
+
+std::optional<Rgba8> shieldFill(const ShieldOptions& s, std::array<uint8_t, 3> canvasRgb, bool editing);
+std::optional<Rgba8> currentShield(const State& st, const ShieldOptions& s, bool isCropTool, std::array<uint8_t, 3> canvasRgb);
+bool hidesOutside(const State& st, const ShieldOptions& s, bool isCropTool);
+bool setShieldCustomColorHex(ShieldOptions& s, const std::string& hex);
+
 } // namespace Crop

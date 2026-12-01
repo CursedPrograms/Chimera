@@ -5628,10 +5628,28 @@ static void drawCanvas() {
         const float cx=(x0+x1)*.5f,cy=(y0+y1)*.5f,cs=std::cos(cropAngle),sn=std::sin(cropAngle);
         auto turnCrop=[&](float x,float y){const float dx=x-cx,dy=y-cy;return toScreen(cx+cs*dx-sn*dy,cy+sn*dx+cs*dy);};
         const ImVec2 q0 = turnCrop(x0,y0), q1 = turnCrop(x1,y0), q2 = turnCrop(x1,y1), q3 = turnCrop(x0,y1);
-        const bool showCroppedArea=cropShieldShowsOutside(cropShowArea,cropClassicMode);
-        if(!showCroppedArea||cropShieldEnabled) {
-            const int alpha=showCroppedArea?(int)std::lround(cropShieldOpacity*2.55f*(cropShieldAuto&&dragging?.5f:1.0f)):255;
-            const ImU32 dim=showCroppedArea?IM_COL32((int)std::lround(cropShieldColor[0]*255),(int)std::lround(cropShieldColor[1]*255),(int)std::lround(cropShieldColor[2]*255),std::clamp(alpha,0,255)):C_BG;
+        // after PhotoCraft (crates/ui-egui/src/tools/crop_shield.rs current / fill)
+        cropSyncLegacyToState();
+        Crop::ShieldOptions shieldOpt;
+        shieldOpt.classicMode = cropClassicMode;
+        shieldOpt.autoCenterPreview = cropAutoCenter;
+        shieldOpt.showCroppedArea = cropShowArea;
+        shieldOpt.enabled = cropShieldEnabled;
+        shieldOpt.color = cropShieldMatchCanvas ? Crop::ShieldColorKind::MatchCanvas : Crop::ShieldColorKind::Custom;
+        shieldOpt.customColor = {
+            (uint8_t)std::clamp((int)std::lround(cropShieldColor[0] * 255.0f), 0, 255),
+            (uint8_t)std::clamp((int)std::lround(cropShieldColor[1] * 255.0f), 0, 255),
+            (uint8_t)std::clamp((int)std::lround(cropShieldColor[2] * 255.0f), 0, 255),
+        };
+        shieldOpt.opacity = cropShieldOpacity;
+        shieldOpt.autoAdjust = cropShieldAuto;
+        const std::array<uint8_t, 3> canvasRgb = {
+            (uint8_t)((C_BG >> IM_COL32_R_SHIFT) & 0xFF),
+            (uint8_t)((C_BG >> IM_COL32_G_SHIFT) & 0xFF),
+            (uint8_t)((C_BG >> IM_COL32_B_SHIFT) & 0xFF),
+        };
+        if (const auto shieldCol = Crop::currentShield(cropState, shieldOpt, true, canvasRgb)) {
+            const ImU32 dim = IM_COL32(shieldCol->r, shieldCol->g, shieldCol->b, shieldCol->a);
             const ImVec2 canvasQuad[4]={d0,d1,d2,d3};
             dl->AddConvexPolyFilled(canvasQuad,4,dim);
             struct CropShieldVertex{ImVec2 pos;float x,y;};
@@ -5674,30 +5692,41 @@ static void drawCanvas() {
             clipToRect({0,0,doc.w,doc.h},visCanvas);
             restoreQuad(visCanvas,(ImTextureID)(intptr_t)viewTex,0.0f,0.0f,(float)std::max(1,doc.w),(float)std::max(1,doc.h));
         }
-        const ImVec2 outline[4] = {q0,q1,q2,q3}; dl->AddPolyline(outline, 4, IM_COL32(255, 255, 255, 230), ImDrawFlags_Closed, 1.5f);
-        if (cropOverlayShow == 1 || (cropOverlayShow == 0 && dragging)) {
-            auto guide = [&](float u, float v) { return ImVec2(q0.x + (q1.x-q0.x)*u + (q3.x-q0.x)*v, q0.y + (q1.y-q0.y)*u + (q3.y-q0.y)*v); };
-            auto line = [&](float u0,float v0,float u1,float v1) { dl->AddLine(guide(u0,v0),guide(u1,v1),IM_COL32(255,255,255,100),1.0f); };
-            auto cross = [&](float f) { line(f,0,f,1); line(0,f,1,f); };
-            if (cropOverlay == 0) { cross(1.0f/3); cross(2.0f/3); }
-            else if (cropOverlay == 1) {
-                const int nu=std::clamp((int)(std::hypot(q1.x-q0.x,q1.y-q0.y)/32),2,96), nv=std::clamp((int)(std::hypot(q3.x-q0.x,q3.y-q0.y)/32),2,96);
-                for(int i=1;i<nu;i++) line((float)i/nu,0,(float)i/nu,1); for(int i=1;i<nv;i++) line(0,(float)i/nv,1,(float)i/nv);
-            } else if (cropOverlay == 2) {
-                const float w=std::hypot(q1.x-q0.x,q1.y-q0.y),h=std::hypot(q3.x-q0.x,q3.y-q0.y),u=std::min(w,h)/w,v=std::min(w,h)/h;
-                line(0,0,u,v);line(1,0,1-u,v);line(0,1,u,1-v);line(1,1,1-u,1-v);
-            } else if (cropOverlay == 3) {
-                if(cropOverlayOrientation%2==0){line(0,0,1,1);line(1,0,0,1);}else{line(0,1,1,0);line(1,1,0,0);}
-            } else if (cropOverlay == 4) { cross(0.381966f); cross(0.618034f); }
-            else {
-                // The logarithmic golden spiral stays inside the unit crop frame.
-                constexpr float b=.30634896f, end=12.5663706f, outer=.5f;
-                float a0=cropOverlayOrientation*1.5707963f;
-                ImVec2 prev=guide(.5f+outer*std::cos(a0),.5f+outer*std::sin(a0));
-                for(int i=1;i<=192;i++) { const float t=end*(1.0f-i/192.0f),r=outer*std::exp(-b*t),a=a0-t;
-                    ImVec2 next=guide(.5f+r*std::cos(a),.5f+r*std::sin(a)); dl->AddLine(prev,next,IM_COL32(255,255,255,100),1.0f); prev=next;
+        // after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs frame_look / current_guides_for_frame)
+        const Crop::FrameLook look = Crop::frameLook(cropState, cropClassicMode);
+        const ImVec2 outline[4] = {q0, q1, q2, q3};
+        if (look == Crop::FrameLook::Untouched) {
+            dl->AddPolyline(outline, 4, IM_COL32(210, 210, 210, 220), ImDrawFlags_Closed, 1.2f);
+            for (int e = 0; e < 4; ++e) {
+                const ImVec2 pA = outline[e], pB = outline[(e + 1) % 4];
+                const float len = std::hypot(pB.x - pA.x, pB.y - pA.y);
+                for (float d = 0.0f; d < len; d += 10.0f) {
+                    const float t0 = d / std::max(1.0f, len), t1 = std::min(1.0f, (d + 5.0f) / std::max(1.0f, len));
+                    dl->AddLine(ImVec2(pA.x + (pB.x - pA.x) * t0, pA.y + (pB.y - pA.y) * t0),
+                                ImVec2(pA.x + (pB.x - pA.x) * t1, pA.y + (pB.y - pA.y) * t1), IM_COL32(20, 20, 20, 230), 1.2f);
                 }
             }
+        } else {
+            dl->AddPolyline(outline, 4, IM_COL32(255, 255, 255, look == Crop::FrameLook::Classic ? 235 : 220), ImDrawFlags_Closed, look == Crop::FrameLook::Classic ? 1.5f : 1.1f);
+        }
+        const std::array<std::array<float, 2>, 4> fq = {{{q0.x, q0.y}, {q1.x, q1.y}, {q2.x, q2.y}, {q3.x, q3.y}}};
+        const auto overlayLines = Crop::currentGuidesForFrame(
+            cropState, true, cropClassicMode,
+            static_cast<Crop::OverlayKind>(std::clamp(cropOverlay, 0, 5)),
+            static_cast<uint8_t>(std::max(0, cropOverlayOrientation)),
+            static_cast<Crop::OverlayShow>(std::clamp(cropOverlayShow, 0, 2)),
+            straightenLine, fq,
+            {canvasPos.x, canvasPos.y}, {canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y});
+        auto mapGuide = [&](float u, float v) {
+            return ImVec2(q0.x + (q1.x - q0.x) * u + (q3.x - q0.x) * v,
+                          q0.y + (q1.y - q0.y) * u + (q3.y - q0.y) * v);
+        };
+        for (const auto& poly : overlayLines) {
+            if (poly.size() < 2) continue;
+            std::vector<ImVec2> pts;
+            pts.reserve(poly.size());
+            for (const auto& pt : poly) pts.push_back(mapGuide(pt[0], pt[1]));
+            dl->AddPolyline(pts.data(), (int)pts.size(), IM_COL32(255, 255, 255, 110), 0, 1.0f);
         }
         const ImVec2 handles[8]={q0,ImVec2((q0.x+q1.x)*.5f,(q0.y+q1.y)*.5f),q1,ImVec2((q1.x+q2.x)*.5f,(q1.y+q2.y)*.5f),q2,ImVec2((q2.x+q3.x)*.5f,(q2.y+q3.y)*.5f),q3,ImVec2((q3.x+q0.x)*.5f,(q3.y+q0.y)*.5f)};
         for(const ImVec2 h:handles) { dl->AddRectFilled(ImVec2(h.x-3,h.y-3),ImVec2(h.x+3,h.y+3),IM_COL32(255,255,255,240)); dl->AddRect(ImVec2(h.x-3,h.y-3),ImVec2(h.x+3,h.y+3),IM_COL32(30,30,30,255)); }

@@ -685,6 +685,202 @@ static bool testCropModeKeepInsidePivotAndGuards() {
     return !Crop::resizedFrame({{nan, 0.0, 10.0, 10.0}, 0.0, 1, -1, {0.0, 0.0}, {5.0, 5.0}, std::nullopt, false}).has_value();
 }
 
+// ---------- Crop overlay & shield tests (after PhotoCraft crop_overlay.rs & crop_shield.rs) ----------
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs every_guide_stays_in_the_unit_square,
+// degenerate_frames_have_no_guides)
+static bool testCropOverlayBoundsAndDegenerate() {
+    const Crop::OverlayKind all[] = {
+        Crop::OverlayKind::Thirds, Crop::OverlayKind::Grid, Crop::OverlayKind::Diagonal,
+        Crop::OverlayKind::Triangle, Crop::OverlayKind::GoldenRatio, Crop::OverlayKind::GoldenSpiral
+    };
+    const std::pair<float, float> sizes[] = {
+        {1.0f, 1.0f}, {300.0f, 200.0f}, {200.0f, 300.0f}, {5000.0f, 3.0f}, {3.0f, 5000.0f}, {1e7f, 1e7f}, {1e30f, 2.0f}
+    };
+    for (auto kind : all) {
+        for (uint8_t o = 0; o < 8; ++o) {
+            for (auto [w, h] : sizes) {
+                const auto g = Crop::guides(kind, o, w, h);
+                if (g.empty()) return false;
+                for (const auto& poly : g) {
+                    if (poly.size() < 2) return false;
+                    for (const auto& p : poly) {
+                        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) ||
+                            p[0] < -1e-5f || p[0] > 1.0f + 1e-5f || p[1] < -1e-5f || p[1] > 1.0f + 1e-5f)
+                            return false;
+                    }
+                }
+            }
+        }
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        const std::pair<float, float> bad[] = {{0.0f, 10.0f}, {10.0f, 0.0f}, {nan, 10.0f}, {inf, 10.0f}, {-5.0f, -5.0f}, {0.5f, 100.0f}};
+        for (auto [w, h] : bad) {
+            if (!Crop::guides(kind, 0, w, h).empty()) return false;
+        }
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs thirds_and_golden_ratio_positions,
+// grid_spacing_is_bounded, diagonals_run_at_45_degrees_on_screen)
+static bool testCropOverlayThirdsGridDiagonal() {
+    auto vertXs = [](const std::vector<Crop::Polyline>& g) {
+        std::vector<float> xs;
+        for (const auto& l : g) if (l[0][1] == 0.0f && l[1][1] == 1.0f) xs.push_back(l[0][0]);
+        return xs;
+    };
+    const auto t = vertXs(Crop::guides(Crop::OverlayKind::Thirds, 0, 300.0f, 200.0f));
+    if (t.size() != 2 || std::fabs(t[0] - 1.0f / 3.0f) >= 1e-6f || std::fabs(t[1] - 2.0f / 3.0f) >= 1e-6f) return false;
+    const auto gr = Crop::guides(Crop::OverlayKind::GoldenRatio, 0, 300.0f, 200.0f);
+    const auto gxs = vertXs(gr);
+    if (gr.size() != 4 || gxs.size() != 2 || std::fabs(gxs[0] - 0.381966f) >= 1e-5f || std::fabs(gxs[1] - 0.618034f) >= 1e-5f) return false;
+
+    const std::pair<float, float> gSizes[] = {{10.0f, 10.0f}, {64.0f, 64.0f}, {640.0f, 320.0f}, {1e6f, 1e6f}};
+    for (auto [w, h] : gSizes) {
+        const auto g = Crop::guides(Crop::OverlayKind::Grid, 0, w, h);
+        size_t v = 0;
+        for (const auto& l : g) if (l[0][0] == l[1][0]) ++v;
+        const size_t hz = g.size() - v;
+        if (v < 1 || v >= Crop::GRID_MAX || hz < 1 || hz >= Crop::GRID_MAX) return false;
+    }
+    const auto g640 = Crop::guides(Crop::OverlayKind::Grid, 0, 640.0f, 320.0f);
+    size_t v640 = 0, h640 = 0;
+    for (const auto& l : g640) { if (l[0][0] == l[1][0]) ++v640; if (l[0][1] == l[1][1]) ++h640; }
+    if (v640 != 19 || h640 != 9) return false;
+
+    for (const auto& l : Crop::guides(Crop::OverlayKind::Diagonal, 0, 300.0f, 200.0f)) {
+        const float dx = (l[1][0] - l[0][0]) * 300.0f, dy = (l[1][1] - l[0][1]) * 200.0f;
+        if (std::fabs(std::fabs(dx) - std::fabs(dy)) >= 1e-3f || std::fabs(std::fabs(dx) - 200.0f) >= 1e-3f) return false;
+    }
+    const auto sq = Crop::guides(Crop::OverlayKind::Diagonal, 0, 100.0f, 100.0f);
+    return sq[0][0] == std::array<float, 2>{0.0f, 0.0f} && sq[0][1] == std::array<float, 2>{1.0f, 1.0f};
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs triangle_perpendiculars_meet_the_diagonal_at_right_angles,
+// golden_spiral_orientations_mirror_it_into_each_corner)
+static bool testCropOverlayTriangleAndGoldenSpiral() {
+    const float w = 300.0f, h = 200.0f;
+    const auto g = Crop::guides(Crop::OverlayKind::Triangle, 0, w, h);
+    if (g.size() != 3) return false;
+    for (size_t i = 1; i < g.size(); ++i) {
+        const float dx = (g[i][1][0] - g[i][0][0]) * w, dy = (g[i][1][1] - g[i][0][1]) * h;
+        if (std::fabs(dx * w + dy * h) >= 1e-2f) return false;
+        if (std::fabs(g[i][1][0] - g[i][1][1]) >= 1e-6f) return false;
+    }
+    const auto m = Crop::guides(Crop::OverlayKind::Triangle, 1, w, h);
+    if (m[0][0] != std::array<float, 2>{1.0f, 0.0f} || m[0][1] != std::array<float, 2>{0.0f, 1.0f}) return false;
+    if (Crop::guides(Crop::OverlayKind::Triangle, 2, w, h) != g) return false;
+
+    const auto base = Crop::guides(Crop::OverlayKind::GoldenSpiral, 0, w, h);
+    if (base.size() != 1 || base[0].size() <= 40) return false;
+    if (base[0].front() != std::array<float, 2>{0.0f, 1.0f}) return false;
+    const auto end = base[0].back();
+    if (std::fabs(end[0] - 0.7236f) >= 0.02f || std::fabs(end[1] - 0.7236f) >= 0.02f) return false;
+    for (uint8_t o = 1; o < 4; ++o) {
+        const auto go = Crop::guides(Crop::OverlayKind::GoldenSpiral, o, w, h);
+        for (size_t i = 0; i < base[0].size(); ++i) {
+            const float ex = (o & 1) ? 1.0f - base[0][i][0] : base[0][i][0];
+            const float ey = (o & 2) ? 1.0f - base[0][i][1] : base[0][i][1];
+            if (std::fabs(ex - go[0][i][0]) >= 1e-6f || std::fabs(ey - go[0][i][1]) >= 1e-6f) return false;
+        }
+    }
+    return Crop::guides(Crop::OverlayKind::GoldenSpiral, 4, w, h) == base;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_overlay.rs cycling_overlays_and_orientations,
+// visibility_modes, the_overlay_shows_by_mode_and_gesture, turn_grid, frame_look)
+static bool testCropOverlayCyclingShowAndTurnGrid() {
+    Crop::OverlayKind k = Crop::OverlayKind::Thirds;
+    uint8_t o = 0;
+    for (int i = 0; i < 6; ++i) Crop::cycleOverlay(k, o);
+    if (k != Crop::OverlayKind::Thirds || o != 0) return false;
+    Crop::cycleOverlayOrientation(k, o);
+    if (o != 0) return false;
+    k = Crop::OverlayKind::GoldenSpiral;
+    const uint8_t want[] = {1, 2, 3, 0, 1};
+    for (uint8_t w : want) { Crop::cycleOverlayOrientation(k, o); if (o != w) return false; }
+    Crop::cycleOverlay(k, o);
+    if (k != Crop::OverlayKind::Thirds || o != 0) return false;
+    o = 200; Crop::cycleOverlayOrientation(Crop::OverlayKind::Triangle, o);
+    if (o >= 2) return false;
+    if (!Crop::overlayShows(Crop::OverlayShow::Auto, true) || Crop::overlayShows(Crop::OverlayShow::Auto, false)) return false;
+    if (!Crop::overlayShows(Crop::OverlayShow::Always, false) || Crop::overlayShows(Crop::OverlayShow::Never, true)) return false;
+    if (Crop::overlayFromId("goldenSpiral") != Crop::OverlayKind::GoldenSpiral || Crop::overlayFromId("spiral").has_value()) return false;
+
+    // Untouched frame hides overlay even in Always mode (#10930), TurnImage shows 48px turn grid (#10931).
+    Crop::State st;
+    st.hasRect = true; st.rect = {0.0, 0.0, 300.0, 200.0}; st.defaultFrame = true;
+    const std::array<std::array<float, 2>, 4> q = {{{0.0f, 0.0f}, {300.0f, 0.0f}, {300.0f, 200.0f}, {0.0f, 200.0f}}};
+    if (Crop::frameLook(st, false) != Crop::FrameLook::Untouched) return false;
+    if (Crop::frameLook(st, true) != Crop::FrameLook::Classic) return false;
+    if (!Crop::currentGuidesForFrame(st, true, false, Crop::OverlayKind::Triangle, 0, Crop::OverlayShow::Always, false, q, {0, 0}, {300, 200}).empty())
+        return false;
+    st.defaultFrame = false;
+    if (Crop::frameLook(st, false) != Crop::FrameLook::Started) return false;
+    if (Crop::currentGuidesForFrame(st, true, false, Crop::OverlayKind::Triangle, 0, Crop::OverlayShow::Always, false, q, {0, 0}, {300, 200}).size() != 3)
+        return false;
+    st.drag.kind = Crop::DragKind::TurnImage;
+    const auto tg = Crop::currentGuidesForFrame(st, true, false, Crop::OverlayKind::Thirds, 0, Crop::OverlayShow::Always, false, q, {0, 0}, {300, 200});
+    // 300px wide at 48px spacing centred -> 7 vertical lines (-144,-96,-48,0,48,96,144), 200px tall -> 5 horizontal (-96,-48,0,48,96) = 12 lines.
+    return tg.size() == 12;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/crop_shield.rs tests)
+static bool testCropShieldFillOpacityColorAndStartedRules() {
+    const std::array<uint8_t, 3> canvas = {40, 40, 40};
+    Crop::ShieldOptions s;
+    if (!s.showCroppedArea || !s.enabled || !s.autoAdjust || s.color != Crop::ShieldColorKind::MatchCanvas || s.opacity != 75.0f) return false;
+    const auto still = Crop::shieldFill(s, canvas, false);
+    const auto drag = Crop::shieldFill(s, canvas, true);
+    if (!still || *still != Crop::Rgba8{40, 40, 40, 191}) return false;
+    if (!drag || drag->a != 96) return false;
+    s.autoAdjust = false;
+    if (Crop::shieldFill(s, canvas, true) != still) return false;
+
+    // Disabled or 0% draws nothing.
+    Crop::ShieldOptions dis; dis.enabled = false;
+    if (Crop::shieldFill(dis, canvas, false).has_value()) return false;
+    Crop::ShieldOptions zero; zero.opacity = 0.0f;
+    if (Crop::shieldFill(zero, canvas, false).has_value()) return false;
+
+    // Custom color & Match Canvas.
+    Crop::ShieldOptions cust; cust.color = Crop::ShieldColorKind::Custom; cust.customColor = {200, 10, 30}; cust.opacity = 100.0f;
+    if (Crop::shieldFill(cust, canvas, false) != Crop::Rgba8{200, 10, 30, 255}) return false;
+
+    // Hidden cropped area is opaque canvas regardless of enabled/custom/opacity.
+    for (bool en : {true, false}) {
+        Crop::ShieldOptions hid = cust; hid.showCroppedArea = false; hid.enabled = en; hid.opacity = 10.0f;
+        if (Crop::shieldFill(hid, canvas, false) != Crop::Rgba8{40, 40, 40, 255}) return false;
+        if (Crop::shieldFill(hid, canvas, true) != Crop::Rgba8{40, 40, 40, 255}) return false;
+    }
+
+    // Stray opacities are clamped or defaulted.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::pair<float, float> ops[] = {{nan, 0.75f}, {inf, 0.75f}, {-inf, 0.75f}, {-20.0f, 0.0f}, {250.0f, 1.0f}, {40.0f, 0.4f}};
+    for (auto [o, want] : ops) {
+        Crop::ShieldOptions so; so.opacity = o;
+        if (std::fabs(so.opacityFraction() - want) >= 1e-6f) return false;
+    }
+
+    // Untouched default frame shows no shield unless Show Cropped Area is off (#10930).
+    Crop::State st; st.hasRect = true; st.rect = {0, 0, 200, 100}; st.defaultFrame = true;
+    Crop::ShieldOptions def;
+    if (Crop::currentShield(st, def, true, canvas).has_value()) return false;
+    def.showCroppedArea = false;
+    if (Crop::currentShield(st, def, true, canvas) != Crop::Rgba8{40, 40, 40, 255}) return false;
+    if (!Crop::hidesOutside(st, def, true)) return false;
+    def.classicMode = true;
+    if (Crop::hidesOutside(st, def, true)) return false;
+
+    // Hex parsing.
+    Crop::ShieldOptions hx;
+    if (!Crop::setShieldCustomColorHex(hx, "#ff8000")) return false;
+    if (hx.color != Crop::ShieldColorKind::Custom || hx.customColor != std::array<uint8_t, 3>{255, 128, 0}) return false;
+    return !Crop::setShieldCustomColorHex(hx, "nope");
+}
+
 int runCropSelfTests(int& totalOut) {
     struct Test { const char* name; bool (*run)(); };
     const Test tests[] = {
@@ -707,6 +903,11 @@ int runCropSelfTests(int& totalOut) {
         {"Crop Auto Center live resize keeps box centred and opposite edge fixed", testCropModeAutoCenterLiveResize},
         {"Crop mode box Undo/Redo, image arrow nudge, X re-centre and Rotate View reset", testCropModeUndoNudgeAndRotateView},
         {"Crop mode keepInside, Ctrl bypass, view pivot and NaN guards", testCropModeKeepInsidePivotAndGuards},
+        {"Crop overlays stay in unit square and reject degenerate frames", testCropOverlayBoundsAndDegenerate},
+        {"Crop Thirds, Golden Ratio, Grid spacing and 45-degree Diagonal guides", testCropOverlayThirdsGridDiagonal},
+        {"Crop Golden Triangle perpendiculars and Golden Spiral 4-corner orientations", testCropOverlayTriangleAndGoldenSpiral},
+        {"Crop overlay cycling, show modes, untouched look and 48px turning grid", testCropOverlayCyclingShowAndTurnGrid},
+        {"Crop shield defaults, Auto Adjust, Match Canvas/Custom, clamping and hex", testCropShieldFillOpacityColorAndStartedRules},
     };
     int failed = 0;
     for (const Test& t : tests) {
