@@ -2494,11 +2494,166 @@ static void drawMergeToHdr() {
     ImGui::EndPopup();
 }
 
+static constexpr Merge::StackMode STACK_MODES[12] = {
+    Merge::StackMode::Entropy,
+    Merge::StackMode::Kurtosis,
+    Merge::StackMode::Majority,
+    Merge::StackMode::Maximum,
+    Merge::StackMode::Mean,
+    Merge::StackMode::Median,
+    Merge::StackMode::Minimum,
+    Merge::StackMode::Range,
+    Merge::StackMode::Skewness,
+    Merge::StackMode::StandardDeviation,
+    Merge::StackMode::Summation,
+    Merge::StackMode::Variance,
+};
+
+static std::vector<int> stackCandidateLayers() {
+    std::vector<int> sel = mergeSelectedLayers();
+    auto countPixel = [&](const std::vector<int>& v) {
+        int n = 0;
+        for (int idx : v) if (idx >= 0 && idx < int(doc.layers.size()) && !doc.layers[idx].isAdjust()) ++n;
+        return n;
+    };
+    if (countPixel(sel) >= 2) return sel;
+    // If a layer group is active, combine its member layers (after PhotoCraft stack_image).
+    int gid = activeGroupId ? activeGroupId : (doc.active >= 0 && doc.active < int(doc.layers.size()) ? doc.layers[doc.active].groupId : 0);
+    if (gid != 0) {
+        std::vector<int> members;
+        for (int i = 0; i < int(doc.layers.size()); ++i) {
+            if (doc.layers[i].groupId == gid && !doc.layers[i].isAdjust()) members.push_back(i);
+        }
+        if (members.size() >= 2) return members;
+    }
+    return sel;
+}
+
+static void runStackMode(Merge::StackMode mode) {
+    const auto cands = stackCandidateLayers();
+    remember(std::string("Stack Mode (") + Merge::stackModeLabel(mode) + ")");
+    int outIdx = -1;
+    std::string err;
+    if (Merge::applyStackMode(doc, cands, mode, outIdx, err)) {
+        layerSelection = {outIdx};
+        activeGroupId = 0;
+        changed();
+        char msg[128];
+        snprintf(msg, sizeof msg, "Stack Mode: %s (%zu layers)", Merge::stackModeLabel(mode), cands.size());
+        say(msg);
+    } else {
+        hist.doUndo(doc);
+        say(err);
+    }
+}
+
+// File > Scripts > Statistics... (after PhotoCraft crates/ui-egui/src/dialogs/stack_dialog.rs)
+static bool statAsk = false;
+static int statModeIdx = 5; // Median
+static bool statAlign = false;
+static std::vector<MergeSourceItem> statItems;
+static int statSelItem = -1;
+static std::string statErr;
+
+static void openImageStatistics() {
+    statAsk = true;
+    statErr.clear();
+    if (statItems.empty() && !noDoc) {
+        statItems = collectOpenDocItems();
+        statSelItem = statItems.empty() ? -1 : 0;
+    }
+}
+
+static void drawImageStatistics() {
+    if (statAsk) { ImGui::OpenPopup("Image Statistics"); statAsk = false; }
+    ImGui::SetNextWindowSize(ImVec2(480, 0), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal("Image Statistics", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const char* modeLabels[12];
+    for (int i = 0; i < 12; ++i) modeLabels[i] = Merge::stackModeLabel(STACK_MODES[i]);
+    ImGui::SetNextItemWidth(220);
+    ImGui::Combo("Choose Stack Mode", &statModeIdx, modeLabels, 12);
+    ImGui::Separator();
+    ImGui::Text("Source Files");
+    ImGui::BeginChild("##stat_list", ImVec2(320, 150), true);
+    for (int i = 0; i < int(statItems.size()); ++i) {
+        if (ImGui::Selectable(statItems[i].label.c_str(), statSelItem == i)) statSelItem = i;
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    if (ImGui::Button("Browse...", ImVec2(125, 0))) {
+        const auto paths = fileDialogMulti(OPEN_FILTER);
+        for (const auto& p : paths) {
+            bool dup = false;
+            for (const auto& it : statItems) if (!it.openDoc && it.path == p) { dup = true; break; }
+            if (!dup) statItems.push_back({false, -1, p, std::filesystem::path(p).filename().u8string()});
+        }
+    }
+    if (ImGui::Button("Add Open Files", ImVec2(125, 0))) {
+        for (const auto& od : collectOpenDocItems()) {
+            bool dup = false;
+            for (const auto& it : statItems) if (it.openDoc && it.tabId == od.tabId) { dup = true; break; }
+            if (!dup) statItems.push_back(od);
+        }
+    }
+    ImGui::BeginDisabled(statSelItem < 0 || statSelItem >= int(statItems.size()));
+    if (ImGui::Button("Remove", ImVec2(125, 0))) {
+        statItems.erase(statItems.begin() + statSelItem);
+        if (statSelItem >= int(statItems.size())) statSelItem = int(statItems.size()) - 1;
+    }
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(statItems.size() < 2);
+    if (ImGui::Button("Sort By Name", ImVec2(125, 0))) {
+        std::sort(statItems.begin(), statItems.end(), [](const MergeSourceItem& a, const MergeSourceItem& b) {
+            std::string la = a.label, lb = b.label;
+            for (char& c : la) c = char(std::tolower(unsigned char(c)));
+            for (char& c : lb) c = char(std::tolower(unsigned char(c)));
+            return la < lb;
+        });
+        statSelItem = -1;
+    }
+    ImGui::EndDisabled();
+    ImGui::EndGroup();
+    ImGui::Checkbox("Attempt to Automatically Align Source Images", &statAlign);
+    if (!statErr.empty()) ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", statErr.c_str());
+    ImGui::Separator();
+    ImGui::BeginDisabled(statItems.empty());
+    if (ImGui::Button("OK", ImVec2(110, 0))) {
+        std::vector<Merge::PhotoSource> loaded;
+        std::string err;
+        if (!loadMergeSources(statItems, loaded, err)) {
+            statErr = err;
+        } else {
+            Doc outDoc;
+            const Merge::StackMode mode = STACK_MODES[std::clamp(statModeIdx, 0, 11)];
+            if (Merge::imageStatistics(loaded, mode, statAlign, outDoc, err)) {
+                newTab();
+                doc = std::move(outDoc);
+                fresh();
+                doc.dirty = true;
+                setTitle();
+                char msg[128];
+                snprintf(msg, sizeof msg, "Statistics (%s): %zu images", Merge::stackModeLabel(mode), loaded.size());
+                say(msg);
+                statErr.clear();
+                ImGui::CloseCurrentPopup();
+            } else {
+                statErr = err;
+            }
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) { statErr.clear(); ImGui::CloseCurrentPopup(); }
+    ImGui::EndPopup();
+}
+
 static void drawMergeDialogs() {
     drawAutoAlign();
     drawAutoBlend();
     drawPhotomerge();
     drawMergeToHdr();
+    drawImageStatistics();
 }
 // ---------- Filter > Style Transfer: repainted in a painting's style (four ready styles, or any picture's) ----------
 static bool stAsk = false;
@@ -10925,6 +11080,10 @@ static void menus() {
             if (item("Merge to HDR Pro...")) openMergeToHdr();
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("Scripts")) {
+            if (item("Statistics...")) openImageStatistics();
+            ImGui::EndMenu();
+        }
         ImGui::Separator();
         if (item("Save Project", "Ctrl+S", !noDoc)) save();
         if (item("Save Project As...", nullptr, !noDoc)) saveAs(true);
@@ -11066,6 +11225,16 @@ static void menus() {
             ImGui::Separator();
             if (item("Apply", nullptr, mask)) { remember("Apply Mask"); applyMask(doc); showMask = false; changed(); }
             if (item("Delete", nullptr, mask)) { remember("Delete Mask"); deleteMask(doc); showMask = false; changed(); }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Smart Objects")) {
+            const bool canStack = stackCandidateLayers().size() >= 2;
+            if (ImGui::BeginMenu("Stack Mode", canStack)) {
+                for (Merge::StackMode m : STACK_MODES) {
+                    if (item(Merge::stackModeLabel(m))) runStackMode(m);
+                }
+                ImGui::EndMenu();
+            }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Blend Mode")) {

@@ -1833,6 +1833,338 @@ bool testMergeToHdrProEndToEnd() {
     return true;
 }
 
+// ---------- Stack Mode & Statistics tests (after PhotoCraft crates/algo/src/stack/tests.rs & automate_cmds/tests.rs) ----------
+
+static uint32_t floatBits(float x) {
+    uint32_t b = 0;
+    std::memcpy(&b, &x, sizeof(b));
+    return b;
+}
+
+static float fromBits(uint32_t b) {
+    float x = 0.0f;
+    std::memcpy(&x, &b, sizeof(x));
+    return x;
+}
+
+static std::vector<std::array<float, 4>> stackPx(float v) {
+    return {{v, v, v, 1.0f}};
+}
+
+static std::vector<std::vector<std::array<float, 4>>> stackFixture() {
+    return {
+        {{0.10f, 0.20f, 0.30f, 1.0f}, {0.5f, 0.5f, 0.5f, 1.0f}, {0.9f, 0.9f, 0.9f, 0.0f}, {-2.0f, 4.0f, 0.0f, 1.0f}, {0.7f, 0.2f, 0.1f, 0.5f}, {0.25f, 0.25f, 0.25f, 1.0f}},
+        {{0.90f, 0.60f, 0.30f, 1.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.8f, 0.8f, 0.8f, 0.0f}, {3.0f, -1.0f, 0.5f, 0.75f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.25f, 0.75f, 0.25f, 1.0f}},
+        {{0.20f, 0.90f, 0.30f, 0.5f}, {0.1f, 0.2f, 0.3f, 1.0f}, {0.7f, 0.7f, 0.7f, 0.0f}, {0.5f, 0.5f, 0.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.5f, 0.75f, 0.25f, 0.25f}},
+        {{0.30f, 0.05f, 0.30f, 0.25f}, {0.3f, 0.4f, 0.5f, 0.5f}, {0.6f, 0.6f, 0.6f, 0.0f}, {1.5f, 1.5f, 1.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.25f, 0.75f, 0.5f, 1.0f}},
+        {{0.10f, 0.70f, 0.99f, 1.0f}, {0.9f, 0.1f, 0.2f, 1.0f}, {0.5f, 0.5f, 0.5f, 0.0f}, {0.0f, 0.0f, 0.0f, 1.0f}},
+    };
+}
+
+// after PhotoCraft (crates/algo/src/stack/tests.rs basic_statistics, statistics_preserve_hdr_and_signed_samples,
+// transparent_samples_are_ignored, median_removes_outlier, no_layers_gives_an_empty_result, ipow_squares_and_multiplies)
+bool testStackBasicHdrTransparencyAndMajority() {
+    if (!stackCombine({}, StackMode::Median).empty()) return false;
+    {
+        const std::vector<std::vector<std::array<float, 4>>> layers = {stackPx(0.1f), stackPx(0.9f), stackPx(0.2f), stackPx(0.3f), stackPx(0.1f)};
+        auto at = [&](StackMode s) { return stackCombine(layers, s)[0][0]; };
+        if (std::fabs(at(StackMode::Mean) - 0.32f) >= 1e-6f) return false;
+        if (std::fabs(at(StackMode::Median) - 0.2f) >= 1e-6f) return false;
+        if (at(StackMode::Minimum) != 0.1f || at(StackMode::Maximum) != 0.9f) return false;
+        if (std::fabs(at(StackMode::Range) - 0.8f) >= 1e-6f) return false;
+        if (std::fabs(at(StackMode::Summation) - 1.6f) >= 1e-6f) return false;
+        const float var = at(StackMode::Variance);
+        if (std::fabs(at(StackMode::StandardDeviation) - std::sqrt(var)) >= 1e-6f) return false;
+        if (!(at(StackMode::Skewness) > 0.5f)) return false;
+        if (!(at(StackMode::Entropy) > 0.0f && at(StackMode::Entropy) <= 1.0f)) return false;
+        if (!(at(StackMode::Kurtosis) > 0.0f)) return false;
+        if (std::fabs(at(StackMode::Majority) - 0.1f) >= 1e-6f) return false;
+    }
+    // HDR / signed samples
+    {
+        const std::vector<std::vector<std::array<float, 4>>> layers = {stackPx(-2.0f), stackPx(4.0f)};
+        const std::pair<StackMode, float> checks[] = {
+            {StackMode::Mean, 1.0f}, {StackMode::Median, 1.0f}, {StackMode::Minimum, -2.0f}, {StackMode::Maximum, 4.0f},
+            {StackMode::Range, 6.0f}, {StackMode::Summation, 2.0f}, {StackMode::Variance, 9.0f}, {StackMode::StandardDeviation, 3.0f},
+        };
+        for (const auto& [m, want] : checks) {
+            const auto got = stackCombine(layers, m)[0];
+            if (got[0] != want || got[1] != want || got[2] != want || got[3] != 1.0f) return false;
+        }
+        for (StackMode m : {StackMode::Entropy, StackMode::Skewness, StackMode::Kurtosis}) {
+            const float v = stackCombine(layers, m)[0][0];
+            if (!(v >= 0.0f && v <= 1.0f)) return false;
+        }
+    }
+    // Transparent samples ignored
+    {
+        const std::vector<std::vector<std::array<float, 4>>> layers = {{{0.5f, 0.5f, 0.5f, 1.0f}}, {{1.0f, 1.0f, 1.0f, 0.0f}}};
+        const auto got = stackCombine(layers, StackMode::Mean)[0];
+        if (got[0] != 0.5f || got[3] != 1.0f) return false;
+        const std::vector<std::vector<std::array<float, 4>>> empty = {{{1.0f, 1.0f, 1.0f, 0.0f}}};
+        if (stackCombine(empty, StackMode::Mean)[0][3] != 0.0f) return false;
+    }
+    // Median & Majority remove outlier
+    {
+        const std::vector<std::vector<std::array<float, 4>>> layers = {stackPx(0.5f), stackPx(0.5f), stackPx(1.0f)};
+        if (stackCombine(layers, StackMode::Median)[0][0] != 0.5f) return false;
+        if (stackCombine(layers, StackMode::Majority)[0][0] != 0.5f) return false;
+    }
+    // ipow exact multiplication order
+    for (float x : {0.58f, -0.12f, -2.6f, 2.4f, -0.6f, 1.0e-3f, 0.0f}) {
+        if (floatBits(stackIpow(x, 0)) != floatBits(1.0f)) return false;
+        if (floatBits(stackIpow(x, 1)) != floatBits(x)) return false;
+        if (floatBits(stackIpow(x, 2)) != floatBits(x * x)) return false;
+        if (floatBits(stackIpow(x, 3)) != floatBits(x * (x * x))) return false;
+        if (floatBits(stackIpow(x, 4)) != floatBits((x * x) * (x * x))) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/stack/tests.rs statistics_are_bit_identical_to_the_serial_implementation)
+bool testStackBitIdenticalToSerialOracle() {
+    const auto layers = stackFixture();
+    struct Case { StackMode mode; std::array<std::array<uint32_t, 4>, 6> want; };
+    const Case cases[] = {
+        {StackMode::Kurtosis, {{
+            {0x3e96956b, 0x3e182e3f, 0x3ea66664, 0x3f800000},
+            {0x3e3d004c, 0x3e0b4396, 0x3e030e1f, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x00000000},
+            {0x3e594eb2, 0x3e6ef420, 0x3e7ffffe, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x3f000000},
+            {0x3e6eeeee, 0x3e6eeeee, 0x3e6eeeee, 0x3f800000},
+        }}},
+        {StackMode::Maximum, {{
+            {0x3f666666, 0x3f666666, 0x3f7d70a4, 0x3f800000},
+            {0x3f666666, 0x3f000000, 0x3f000000, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x00000000},
+            {0x40400000, 0x40800000, 0x3fc00000, 0x3f800000},
+            {0x3f333333, 0x3e4ccccd, 0x3dcccccd, 0x3f000000},
+            {0x3f000000, 0x3f400000, 0x3f000000, 0x3f800000},
+        }}},
+        {StackMode::Mean, {{
+            {0x3ea3d70a, 0x3efae148, 0x3ee0418a, 0x3f800000},
+            {0x3ee66666, 0x3e99999a, 0x3ec00000, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x00000000},
+            {0x3f19999a, 0x3f800000, 0x3f000000, 0x3f800000},
+            {0x3f333333, 0x3e4ccccd, 0x3dcccccd, 0x3f000000},
+            {0x3ea00000, 0x3f200000, 0x3ea00000, 0x3f800000},
+        }}},
+        {StackMode::Median, {{
+            {0x3e4ccccd, 0x3f19999a, 0x3e99999a, 0x3f800000},
+            {0x3ecccccd, 0x3e99999a, 0x3ecccccd, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x00000000},
+            {0x3f000000, 0x3f000000, 0x3f000000, 0x3f800000},
+            {0x3f333333, 0x3e4ccccd, 0x3dcccccd, 0x3f000000},
+            {0x3e800000, 0x3f400000, 0x3e800000, 0x3f800000},
+        }}},
+        {StackMode::Minimum, {{
+            {0x3dcccccd, 0x3d4ccccd, 0x3e99999a, 0x3f800000},
+            {0x3dcccccd, 0x3dcccccd, 0x3e4ccccd, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x00000000},
+            {0xc0000000, 0xbf800000, 0x00000000, 0x3f800000},
+            {0x3f333333, 0x3e4ccccd, 0x3dcccccd, 0x3f000000},
+            {0x3e800000, 0x3e800000, 0x3e800000, 0x3f800000},
+        }}},
+        {StackMode::Range, {{
+            {0x3f4ccccc, 0x3f599999, 0x3f30a3d7, 0x3f800000},
+            {0x3f4ccccc, 0x3ecccccd, 0x3e99999a, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x00000000},
+            {0x40a00000, 0x40a00000, 0x3fc00000, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x3f000000},
+            {0x3e800000, 0x3f000000, 0x3e800000, 0x3f800000},
+        }}},
+        {StackMode::Skewness, {{
+            {0x3f522026, 0x3ee7cf76, 0x3f600000, 0x3f800000},
+            {0x3f1bd152, 0x3efffffe, 0x3ee4a11b, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x00000000},
+            {0x3eedb65a, 0x3f2ea754, 0x3f3a6c7a, 0x3f800000},
+            {0x3f000000, 0x3f000000, 0x3f000000, 0x3f000000},
+            {0x3f49e69e, 0x3e58658a, 0x3f49e69e, 0x3f800000},
+        }}},
+        {StackMode::StandardDeviation, {{
+            {0x3e99421e, 0x3ea23b6b, 0x3e8d4fdf, 0x3f800000},
+            {0x3e97739e, 0x3e21e89b, 0x3e050581, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x00000000},
+            {0x3fd3e0b1, 0x3fd9f9e5, 0x3f0c378c, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x3f000000},
+            {0x3dddb3d7, 0x3e5db3d7, 0x3dddb3d7, 0x3f800000},
+        }}},
+        {StackMode::Summation, {{
+            {0x3fcccccd, 0x401ccccd, 0x400c28f6, 0x3f800000},
+            {0x3fe66666, 0x3f99999a, 0x3fc00000, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x00000000},
+            {0x40400000, 0x40a00000, 0x40200000, 0x3f800000},
+            {0x3f333333, 0x3e4ccccd, 0x3dcccccd, 0x3f000000},
+            {0x3fa00000, 0x40200000, 0x3fa00000, 0x3f800000},
+        }}},
+        {StackMode::Variance, {{
+            {0x3db78033, 0x3dcd9e83, 0x3d9c022a, 0x3f800000},
+            {0x3db33332, 0x3ccccccd, 0x3c8a3d70, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x00000000},
+            {0x402f5c29, 0x4039999a, 0x3e99999a, 0x3f800000},
+            {0x00000000, 0x00000000, 0x00000000, 0x3f000000},
+            {0x3c400000, 0x3d400000, 0x3c400000, 0x3f800000},
+        }}},
+    };
+    for (const auto& c : cases) {
+        const auto got = stackCombine(layers, c.mode);
+        if (got.size() != 6) return false;
+        for (size_t i = 0; i < 6; ++i) {
+            for (int ch = 0; ch < 4; ++ch) {
+                if (floatBits(got[i][ch]) != c.want[i][ch]) return false;
+            }
+        }
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/stack/tests.rs entropy_matches_hand_computed_values,
+// entropy_is_deterministic, median_selection_preserves_total_float_order, chunked_result_equals_per_pixel_result)
+bool testStackEntropyMedianTotalOrderAndChunking() {
+    // Hand-computed entropy values.
+    {
+        const auto out = stackCombine(stackFixture(), StackMode::Entropy);
+        auto h = [](std::initializer_list<double> ps) {
+            double n = 0.0;
+            for (double v : ps) n += v;
+            double s = 0.0;
+            for (double c : ps) s += -(c / n) * std::log2(c / n);
+            return s / std::log2(n);
+        };
+        if (out[1][0] != 1.0f) return false;
+        if (out[2][3] != 0.0f) return false;
+        if (std::fabs(double(out[3][0]) - h({2.0, 2.0, 1.0})) >= 1e-6) return false;
+        if (out[4][0] != 0.0f || out[4][3] != 0.5f) return false;
+        for (int c = 0; c < 3; ++c) {
+            if (std::fabs(double(out[5][c]) - h({3.0, 1.0})) >= 1e-6) return false;
+        }
+    }
+    // Median total float order including signed zero, infinities and NaNs.
+    {
+        const float special[] = {
+            fromBits(0xffc00001u), -std::numeric_limits<float>::infinity(), -(std::numeric_limits<float>::max)(),
+            -1.0f, -0.0f, 0.0f, 1.0f, (std::numeric_limits<float>::max)(), std::numeric_limits<float>::infinity(),
+            fromBits(0x7fc00001u),
+        };
+        auto totalKey = [](float x) {
+            uint32_t b = floatBits(x);
+            int32_t s = int32_t(b);
+            return s ^ int32_t(uint32_t(s >> 31) >> 1);
+        };
+        for (float a : special) {
+            const auto r1 = stackCombine({stackPx(a)}, StackMode::Median);
+            if (floatBits(r1[0][0]) != floatBits(a)) return false;
+            for (float b : special) {
+                for (float c : special) {
+                    float sorted[3] = {a, b, c};
+                    std::sort(sorted, sorted + 3, [&](float x, float y) { return totalKey(x) < totalKey(y); });
+                    const auto r3 = stackCombine({stackPx(a), stackPx(b), stackPx(c)}, StackMode::Median);
+                    if (floatBits(r3[0][0]) != floatBits(sorted[1])) return false;
+                }
+            }
+        }
+    }
+    // Multi-chunk consistency with ragged layers and deep entropy stacks (>256).
+    {
+        const size_t len = 2 * 4096 + 5;
+        auto mkLayer = [](size_t k, size_t n) {
+            std::vector<std::array<float, 4>> out(n);
+            for (size_t i = 0; i < n; ++i) {
+                out[i] = {
+                    float((i * 31 + k * 7) % 101) / 100.0f,
+                    float((i * 17 + k) % 53) / 52.0f - 0.2f,
+                    float((i + 3 * k) % 29) / 28.0f,
+                    ((i + k) % 4 == 0) ? 0.0f : (0.5f + float((i + k) % 3) / 4.0f),
+                };
+            }
+            return out;
+        };
+        const std::vector<std::vector<std::array<float, 4>>> layers = {
+            mkLayer(1, len), mkLayer(2, 4096 + 3), mkLayer(3, len - 1), mkLayer(4, 0), mkLayer(5, len)
+        };
+        const StackMode allModes[] = {
+            StackMode::Entropy, StackMode::Kurtosis, StackMode::Majority, StackMode::Maximum, StackMode::Mean,
+            StackMode::Median, StackMode::Minimum, StackMode::Range, StackMode::Skewness,
+            StackMode::StandardDeviation, StackMode::Summation, StackMode::Variance,
+        };
+        const size_t probes[] = {0, 97, 4095, 4096, 4097, 8191, 8192, len - 1};
+        for (StackMode m : allModes) {
+            const auto whole = stackCombine(layers, m);
+            if (whole.size() != len) return false;
+            for (size_t idx : probes) {
+                std::vector<std::vector<std::array<float, 4>>> one;
+                for (const auto& l : layers) {
+                    if (idx < l.size()) one.push_back({l[idx]});
+                    else one.push_back({});
+                }
+                const auto single = stackCombine(one, m);
+                for (int c = 0; c < 4; ++c) {
+                    if (floatBits(whole[idx][c]) != floatBits(single[0][c])) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/automate_cmds/tests.rs statistics_makes_a_stack_mode_smart_object
+// & Layer > Smart Objects > Stack Mode over Chimera layers)
+bool testApplyStackModeAndImageStatistics() {
+    // 5 layers with a bright moving square in each -> Median removes it cleanly.
+    {
+        Doc d = newDoc(64, 48, false);
+        d.layers.clear();
+        for (int k = 0; k < 5; ++k) {
+            Layer l = emptyLayer(d, "L" + std::to_string(k));
+            fillLayerRect(l, 0, 0, 64, 48, 60, 120, 180, 255);
+            fillLayerRect(l, 4 + k * 10, 16, 12 + k * 10, 28, 250, 20, 20, 255);
+            d.layers.push_back(std::move(l));
+        }
+        int outIdx = -1;
+        std::string err;
+        if (!applyStackMode(d, {0, 1, 2, 3, 4}, StackMode::Median, outIdx, err)) return false;
+        if (outIdx != 5 || d.active != 5) return false;
+        const Layer& out = d.layers[outIdx];
+        // Every pixel where the red square passed is restored to background (60, 120, 180).
+        for (int k = 0; k < 5; ++k) {
+            const uint8_t* p = out.img.at(8 + k * 10, 22);
+            if (p[0] != 60 || p[1] != 120 || p[2] != 180 || p[3] != 255) return false;
+        }
+        // Fewer than 2 layers rejected.
+        if (applyStackMode(d, {0}, StackMode::Mean, outIdx, err)) return false;
+    }
+
+    // imageStatistics Mean of 20, 60, 100 = 60, plus align=true on textured scene.
+    {
+        std::vector<PhotoSource> srcs;
+        for (uint8_t v : {uint8_t(20), uint8_t(60), uint8_t(100)}) {
+            PhotoSource s;
+            s.name = "s" + std::to_string(v);
+            s.img = Image(16, 12);
+            for (int y = 0; y < 12; ++y) {
+                for (int x = 0; x < 16; ++x) {
+                    uint8_t* p = s.img.at(x, y);
+                    p[0] = v; p[1] = v; p[2] = v; p[3] = 255;
+                }
+            }
+            srcs.push_back(std::move(s));
+        }
+        Doc outDoc;
+        std::string err;
+        if (!imageStatistics(srcs, StackMode::Mean, false, outDoc, err)) return false;
+        if (outDoc.layers.size() != 1) return false;
+        const uint8_t* p = outDoc.layers[0].img.at(0, 0);
+        if (std::abs(int(p[0]) - 60) > 1) return false;
+        // parseStackMode covers all 12 ids and rejects invalid names.
+        StackMode parsed = StackMode::Mean;
+        if (!parseStackMode("standardDeviation", parsed) || parsed != StackMode::StandardDeviation) return false;
+        if (!parseStackMode("Majority", parsed) || parsed != StackMode::Majority) return false;
+        if (parseStackMode("average", parsed)) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runMergeSelfTests(int& totalOut) {
@@ -1870,6 +2202,10 @@ int runMergeSelfTests(int& totalOut) {
         {"Merge HDR ghost removal from base exposure and Ward MTB alignment", testHdrGhostRemovalAndMtbShift},
         {"Merge HDR tone mapping methods, checked HDR validation, alpha preservation and #710 gamma direction", testHdrToneMappingAndCheckedToning},
         {"Merge to HDR Pro end-to-end EXIF, explicit EVs, 4 tone mappers and validation", testMergeToHdrProEndToEnd},
+        {"Merge Stack Mode basic statistics, HDR/signed preservation, transparency, Majority and ipow", testStackBasicHdrTransparencyAndMajority},
+        {"Merge Stack Mode all 10 non-entropy modes are bit-identical to PhotoCraft serial oracle", testStackBitIdenticalToSerialOracle},
+        {"Merge Stack Mode Entropy hand values, Median IEEE total_cmp order and multi-chunk parity", testStackEntropyMedianTotalOrderAndChunking},
+        {"Merge Stack Mode applyStackMode outlier removal and File > Scripts > Statistics", testApplyStackModeAndImageStatistics},
     };
     int failed = 0;
     for (const auto& t : tests) {

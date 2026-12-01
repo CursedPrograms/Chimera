@@ -572,4 +572,37 @@ bool mergeToHdrPro(
     MergeToHdrResult& outRes,
     std::string& err);
 
+// ---------- Layer > Smart Objects > Stack Mode & File > Scripts > Statistics ----------
+// (after PhotoCraft crates/algo/src/stack.rs, crates/doc/src/mode.rs, crates/engine/src/cmd/automate_cmds.rs)
+
+enum class StackMode {
+    Entropy,
+    Kurtosis,
+    Majority,
+    Maximum,
+    Mean,
+    Median,
+    Minimum,
+    Range,
+    Skewness,
+    StandardDeviation,
+    Summation,
+    Variance,
+};
+
+const char* stackModeId(StackMode m);
+const char* stackModeLabel(StackMode m);
+bool parseStackMode(const std::string& s, StackMode& out);
+
+// Per-pixel, per-channel stack statistic over N straight RGBA float buffers (alpha > 0 contributes,
+// output alpha is max input alpha). Matches PhotoCraft crates/algo/src/stack.rs bit-for-bit.
+float stackIpow(float x, uint32_t k);
+std::vector<std::array<float, 4>> stackCombine(const std::vector<std::vector<std::array<float, 4>>>& layers, StackMode mode);
+
+// Apply Stack Mode over selected layers in `d`, inserting the combined result layer above them.
+bool applyStackMode(Doc& d, const std::vector<int>& selected, StackMode mode, int& outLayerIdx, std::string& err);
+
+// File > Scripts > Statistics: combine source images (optionally auto-aligned) into a new document.
+bool imageStatistics(const std::vector<PhotoSource>& sources, StackMode mode, bool align, Doc& outDoc, std::string& err);
+
 } // namespace Merge
