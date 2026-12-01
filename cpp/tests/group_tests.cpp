@@ -151,6 +151,29 @@ static bool nestedGroupRoundTrip() {
            loaded.groups[0].locked && loaded.layers[1].groupId == loaded.groups[1].id && layerPath(loaded, 1) == std::vector<int>({1, 0, 0});
 }
 
+// after PhotoCraft (crates/doc/src/vector.rs NamedPath): saved paths, work paths and clipping settings persist.
+static bool namedPathsAndWorkPathSurviveProjectRoundTrip() {
+    Doc d = newDoc(12, 10, false);
+    Knot a; a.ax = 1.25f; a.ay = 2.5f; a.ix = 0.5f; a.iy = 2.0f; a.ox = 3.0f; a.oy = 2.75f; a.smooth = true;
+    Knot b; b.ax = 8.0f; b.ay = 7.0f; b.ix = 6.5f; b.iy = 8.0f; b.ox = 9.0f; b.oy = 6.0f;
+    Subpath subpath; subpath.closed = true; subpath.op = PATH_EXCLUDE; subpath.knots = {a, b};
+    d.paths.push_back({"Cutout", {subpath}});
+    Subpath work; work.knots = {b, a};
+    d.workPath.push_back(work);
+    d.clippingPath = {"Cutout", 1.25f};
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / "chimera-named-paths-selftest.chimera";
+    std::string error; Doc loaded;
+    const bool ok = saveProject(d, file.u8string(), error) && openDoc(file.u8string(), loaded, error);
+    std::error_code ec; std::filesystem::remove(file, ec);
+    return ok && loaded.paths.size() == 1 && loaded.paths[0].name == "Cutout" && loaded.paths[0].path.size() == 1 &&
+           loaded.paths[0].path[0].closed && loaded.paths[0].path[0].op == PATH_EXCLUDE &&
+           loaded.paths[0].path[0].knots.size() == 2 && loaded.paths[0].path[0].knots[0].smooth &&
+           loaded.paths[0].path[0].knots[0].ax == a.ax && loaded.paths[0].path[0].knots[0].ix == a.ix &&
+           loaded.paths[0].path[0].knots[0].ox == a.ox && loaded.workPath.size() == 1 &&
+           loaded.workPath[0].knots.size() == 2 && loaded.workPath[0].knots[0].ax == b.ax &&
+           loaded.clippingPath.name == "Cutout" && loaded.clippingPath.flatness == 1.25f;
+}
+
 // A deep knockout replaces the previous stack composite with the Background before drawing its pixels.
 static bool deepKnockoutUsesBackgroundFloor() {
     Doc d = newDoc(2, 1, true);
@@ -2608,6 +2631,7 @@ int runSelfTests() {
         {"pass-through and isolated group blending", groupPassThroughAndIsolation},
         {"clipping uses group composite alpha", clippingUsesGroupComposite},
         {"nested group project round trip", nestedGroupRoundTrip},
+        {"named paths and work path project round trip", namedPathsAndWorkPathSurviveProjectRoundTrip},
         {"deep knockout uses the Background floor", deepKnockoutUsesBackgroundFloor},
         {"partial pass-through group isolates adjustments", partialPassThroughGroupIsIsolated},
         {"group knockout uses composite shape", groupKnockoutUsesItsCompositeShape},

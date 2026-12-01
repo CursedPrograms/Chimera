@@ -1344,6 +1344,51 @@ struct Reader {
     std::vector<uint8_t> bytes() { uint32_t n = u32(); if (!ok || i + n > b.size()) { ok = false; return {}; } std::vector<uint8_t> v(b.begin() + i, b.begin() + i + n); i += n; return v; }
 };
 
+// after PhotoCraft (crates/doc/src/vector.rs NamedPath): retain editable anchors and handles.
+static void putPath(std::vector<uint8_t>& out, const BezierPath& path) {
+    putU32(out, (uint32_t)path.size());
+    for (const Subpath& subpath : path) {
+        putU32(out, subpath.closed ? 1u : 0u);
+        putU32(out, (uint32_t)subpath.op);
+        putU32(out, (uint32_t)subpath.knots.size());
+        for (const Knot& knot : subpath.knots) {
+            putF(out, knot.ax); putF(out, knot.ay);
+            putF(out, knot.ix); putF(out, knot.iy);
+            putF(out, knot.ox); putF(out, knot.oy);
+            putU32(out, knot.smooth ? 1u : 0u);
+        }
+    }
+}
+
+static bool readPath(Reader& r, BezierPath& path) {
+    const uint32_t subpaths = r.u32();
+    if (!r.ok || subpaths > 100000) { r.ok = false; return false; }
+    size_t totalKnots = 0;
+    path.clear();
+    path.reserve(subpaths);
+    for (uint32_t i = 0; i < subpaths && r.ok; ++i) {
+        const uint32_t closed = r.u32(), op = r.u32(), knots = r.u32();
+        if (closed > 1 || op > PATH_JOIN || knots > 1000000 || totalKnots > 1000000 - knots) { r.ok = false; break; }
+        totalKnots += knots;
+        Subpath subpath; subpath.closed = closed != 0; subpath.op = (int)op;
+        subpath.knots.reserve(knots);
+        for (uint32_t j = 0; j < knots && r.ok; ++j) {
+            Knot knot;
+            knot.ax = r.f(); knot.ay = r.f();
+            knot.ix = r.f(); knot.iy = r.f();
+            knot.ox = r.f(); knot.oy = r.f();
+            const uint32_t smooth = r.u32();
+            if (smooth > 1 || !std::isfinite(knot.ax) || !std::isfinite(knot.ay) ||
+                !std::isfinite(knot.ix) || !std::isfinite(knot.iy) ||
+                !std::isfinite(knot.ox) || !std::isfinite(knot.oy)) { r.ok = false; break; }
+            knot.smooth = smooth != 0;
+            subpath.knots.push_back(knot);
+        }
+        if (r.ok) path.push_back(std::move(subpath));
+    }
+    return r.ok;
+}
+
 static bool readFile(const std::string& path, std::vector<uint8_t>& out) {
     std::ifstream f(u8path(path), std::ios::binary);
     if (!f) return false;
@@ -1558,6 +1603,28 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                     n.comps.push_back(std::move(c));
                 }
             }
+            if (r.ok && r.i < b.size()) {
+                if (r.i + 8 > b.size() || memcmp(b.data() + r.i, "PTH1", 4)) { err = "The project has an unknown extension"; return false; }
+                r.i += 4;
+                const uint32_t savedPaths = r.u32();
+                if (savedPaths > 100000) { err = "The project has too many paths"; return false; }
+                for (uint32_t i = 0; i < savedPaths && r.ok; ++i) {
+                    NamedPath named;
+                    const auto name = r.bytes();
+                    if (name.empty() || name.size() > 4096) { r.ok = false; break; }
+                    named.name.assign(name.begin(), name.end());
+                    if (!readPath(r, named.path)) break;
+                    n.paths.push_back(std::move(named));
+                }
+                if (r.ok) readPath(r, n.workPath);
+                if (r.ok) {
+                    const auto name = r.bytes();
+                    if (name.size() > 4096) r.ok = false;
+                    else n.clippingPath.name.assign(name.begin(), name.end());
+                    n.clippingPath.flatness = r.f();
+                    if (!std::isfinite(n.clippingPath.flatness) || n.clippingPath.flatness < 0 || n.clippingPath.flatness > 1000) r.ok = false;
+                }
+            }
             for (const LayerGroup& g : n.groups) {
                 if (g.stackIndex < 0 || g.stackIndex > (int)n.layers.size()) { r.ok = false; break; }
                 int parent = g.parentId;
@@ -1751,6 +1818,16 @@ bool saveProject(const Doc& d, const std::string& path, std::string& err) {
             for (const LayerEffect& e : s.appearance.effects) { const std::string t = e.save(); putBytes(o, (const uint8_t*)t.data(), t.size()); }
         }
     }
+    // after PhotoCraft (crates/doc/src/vector.rs NamedPath): keep saved and work paths in projects.
+    o.insert(o.end(), {'P', 'T', 'H', '1'});
+    putU32(o, (uint32_t)d.paths.size());
+    for (const NamedPath& named : d.paths) {
+        putBytes(o, (const uint8_t*)named.name.data(), named.name.size());
+        putPath(o, named.path);
+    }
+    putPath(o, d.workPath);
+    putBytes(o, (const uint8_t*)d.clippingPath.name.data(), d.clippingPath.name.size());
+    putF(o, std::clamp(d.clippingPath.flatness, 0.0f, 1000.0f));
     if (!writeFile(path, o)) { err = "Can't write " + path; return false; }
     return true;
 }

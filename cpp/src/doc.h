@@ -28,6 +28,15 @@ struct Slice {
     std::string name;
 };
 
+struct NamedPath {
+    std::string name;
+    BezierPath path;
+};
+struct ClippingPath {
+    std::string name;
+    float flatness = 0;
+};
+
 // An artboard is a named region owned by a layer group.
 struct Artboard { Rect rect; std::string name; int background = 0; int groupId = 0; };
 struct LayerGroup {
@@ -144,6 +153,8 @@ struct Doc {
     std::vector<Mark> samplers, counts, notes;
     float ruler[4] = {0, 0, 0, 0}; bool hasRuler = false;
     BezierPath workPath;                         // the Pen tools' path (Photoshop's Work Path)
+    std::vector<NamedPath> paths;                // saved paths shown in the Paths panel
+    ClippingPath clippingPath;                   // an empty name means no clipping path is set
     // the History Brush's source: the layers as they were when it opened (or Set Source); shared, so undo's copies
     // of the document don't copy it
     std::shared_ptr<const std::vector<Layer>> historyState;
