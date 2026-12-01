@@ -144,6 +144,9 @@ static std::vector<std::pair<std::string, Image>> patterns;
 static void ensureBuiltinPatterns();
 static int patternPick = 0;
 static int customShapePick = 0;
+static std::vector<CustomShapePreset> customShapePresets;
+static int builtinCustomShapeCount();
+static std::filesystem::path customShapeLibraryFile();
 
 static float replaceTol = 0.3f; static int replaceMode = 2;
 static float mixWet = 0.5f, mixLoad = 0.5f, mixMix = 0.5f;
@@ -255,6 +258,7 @@ static int pathStrokeTool = PST_BRUSH;
 static float pathStrokeSize = 40, pathStrokeHardness = 0.8f, pathStrokeOpacity = 100, pathStrokeStrength = 50;
 static float pathStrokeColor[3] = {0, 0.482f, 0.718f};
 static bool pathStrokePressure = false;
+static char pathDefineShapeName[256] = "";
 static bool selectPathsPanel = false;
 static std::string pathDialogName = "work";
 static int tolerance = 32; static bool contiguous = true, sampleAll = false; static float bucketOpacity = 1.0f;
@@ -860,7 +864,7 @@ static void clearSelection() {
 enum Dlg { D_NONE, D_NEW, D_IMGSIZE, D_CANVAS, D_BC, D_HS, D_BW, D_CURVES, D_LEVELS, D_GAUSS, D_BOX, D_NOISE, D_FEATHER, D_GROW, D_THRESH, D_RENAME, D_ABOUT, D_TRANSFORM, D_REFINE,
           D_UNSHARP, D_HIGHPASS, D_TWIRL, D_PINCH, D_SPHERIZE, D_WAVE, D_RIPPLE, D_POLAR, D_MOSAIC, D_EMBOSS,   // previewed filters
           D_MOTION, D_RADIAL, D_MEDIAN, D_CRYSTAL, D_POINTIL,
-          D_EXPAND, D_CONTRACT, D_SMOOTH, D_BORDER, D_PATHSEL, D_PATHFILL, D_PATHSTROKE };
+          D_EXPAND, D_CONTRACT, D_SMOOTH, D_BORDER, D_PATHSEL, D_PATHFILL, D_PATHSTROKE, D_PATHDEFINE };
 static int dlg = D_NONE; static bool dlgOpen = false;
 static Doc dlgBackup; static Work dlgOrig; static bool dlgPreview = true, dlgDirty = false;
 static float p[8]; static bool pb[3]; static int pi[4];
@@ -1155,7 +1159,7 @@ static void drawDialog() {
                             "Levels", "Gaussian Blur", "Box Blur", "Add Noise", "Feather Selection", "Grow / Shrink Selection", "Threshold", "Rename Layer", "About Chimera", "Free Transform", "Select and Mask",
                             "Unsharp Mask", "High Pass", "Twirl", "Pinch", "Spherize", "Wave", "Ripple", "Polar Coordinates", "Mosaic", "Emboss",
                             "Motion Blur", "Radial Blur", "Median", "Crystallize", "Pointillize",
-                            "Expand Selection", "Contract Selection", "Smooth Selection", "Border Selection", "Make Selection", "Fill Path", "Stroke Path"};
+                            "Expand Selection", "Contract Selection", "Smooth Selection", "Border Selection", "Make Selection", "Fill Path", "Stroke Path", "Define Custom Shape"};
     if (dlg == D_REFINE) {   // beside the canvas, so the edge stays in view
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - 340, vp->Pos.y + 90), ImGuiCond_Appearing, ImVec2(1, 0));
@@ -1334,6 +1338,10 @@ static void drawDialog() {
         ch |= ImGui::Checkbox("Simulate Pressure", &pb[0]);
         break;
     }
+    case D_PATHDEFINE:
+        ImGui::TextDisabled("Save the selected path as a reusable custom shape.");
+        ImGui::InputText("Name", pathDefineShapeName, sizeof pathDefineShapeName);
+        break;
     case D_REFINE: {
         const char* views[] = {"Overlay", "On Black", "On White", "Black & White", "On Layers"};
         ch |= ImGui::Combo("View", &pi[0], views, 5);
@@ -1442,6 +1450,36 @@ static void drawDialog() {
             pathStrokeTool = pi[0]; pathStrokeSize = p[0]; pathStrokeHardness = p[1] / 100.0f;
             pathStrokeOpacity = p[2]; pathStrokeStrength = p[3]; pathStrokePressure = pb[0];
             changed(); selChanged();
+            break;
+        }
+        case D_PATHDEFINE: {
+            const BezierPath* target = pathDocumentTarget(doc, pathDialogName);
+            std::string name(pathDefineShapeName);
+            const size_t first = name.find_first_not_of(" \t\r\n");
+            const size_t last = name.find_last_not_of(" \t\r\n");
+            name = first == std::string::npos ? std::string() : name.substr(first, last - first + 1);
+            if (!target || target->empty() || name.empty()) {
+                say(!target || target->empty() ? "The path no longer exists" : "Enter a custom shape name");
+                closeDlg(false); ImGui::PopItemWidth(); ImGui::EndPopup(); return;
+            }
+            std::vector<CustomShapePreset> updated = customShapePresets;
+            auto existing = std::find_if(updated.begin(), updated.end(), [&](const CustomShapePreset& preset) { return preset.name == name; });
+            size_t index = 0;
+            if (existing == updated.end()) {
+                index = updated.size();
+                updated.push_back({name, *target});
+            } else {
+                index = (size_t)std::distance(updated.begin(), existing);
+                existing->path = *target;
+            }
+            std::string error;
+            if (!saveCustomShapeLibrary(customShapeLibraryFile(), updated, error)) {
+                say(error);
+                closeDlg(false); ImGui::PopItemWidth(); ImGui::EndPopup(); return;
+            }
+            customShapePresets = std::move(updated);
+            customShapePick = builtinCustomShapeCount() + (int)index;
+            say("Defined custom shape: " + name);
             break;
         }
         case D_RENAME: remember("Rename"); doc.cur().name = renameBuf; break;
@@ -4817,11 +4855,123 @@ static const std::vector<std::vector<ImVec2>> CUSTOM_SHAPE_POINTS = {
 };
 static const bool CUSTOM_SHAPE_SMOOTH[] = {true, false, false, true, false, false, false, false, false, false,
                                            false, false, false, false, false, false, false, true, true, true};
+static int builtinCustomShapeCount() { return IM_ARRAYSIZE(CUSTOM_SHAPE_NAMES); }
+static int customShapeCount() { return builtinCustomShapeCount() + (int)customShapePresets.size(); }
+static std::string customShapeName(int index) {
+    if (index >= 0 && index < builtinCustomShapeCount()) return CUSTOM_SHAPE_NAMES[index];
+    const int custom = index - builtinCustomShapeCount();
+    return custom >= 0 && custom < (int)customShapePresets.size() ? customShapePresets[custom].name : CUSTOM_SHAPE_NAMES[0];
+}
+
+// after PhotoCraft (crates/engine/src/presets/shapes.rs fit)
+bool customShapeFitPath(const BezierPath& source, float x0, float y0, float x1, float y1, bool keepRatio, BezierPath& result) {
+    bool found = false;
+    float bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+    auto include = [&](float x, float y) {
+        if (!std::isfinite(x) || !std::isfinite(y)) return false;
+        if (!found) { bx0 = bx1 = x; by0 = by1 = y; found = true; }
+        else { bx0 = std::min(bx0, x); by0 = std::min(by0, y); bx1 = std::max(bx1, x); by1 = std::max(by1, y); }
+        return true;
+    };
+    for (const Subpath& subpath : source) for (const Knot& knot : subpath.knots)
+        if (!include(knot.ax, knot.ay) || !include(knot.ix, knot.iy) || !include(knot.ox, knot.oy)) return false;
+    if (!found || !std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1)) return false;
+    const float bw = std::max(bx1 - bx0, 1e-9f), bh = std::max(by1 - by0, 1e-9f);
+    float sx = (x1 - x0) / bw, sy = (y1 - y0) / bh;
+    float ox = x0, oy = y0;
+    if (keepRatio) {
+        const float scale = std::min(sx, sy);
+        ox += ((x1 - x0) - bw * scale) * 0.5f;
+        oy += ((y1 - y0) - bh * scale) * 0.5f;
+        sx = sy = scale;
+    }
+    result = source;
+    for (Subpath& subpath : result) for (Knot& knot : subpath.knots) {
+        knot.ax = ox + (knot.ax - bx0) * sx; knot.ay = oy + (knot.ay - by0) * sy;
+        knot.ix = ox + (knot.ix - bx0) * sx; knot.iy = oy + (knot.iy - by0) * sy;
+        knot.ox = ox + (knot.ox - bx0) * sx; knot.oy = oy + (knot.oy - by0) * sy;
+    }
+    return true;
+}
+
+static std::filesystem::path customShapeLibraryFile() {
+    const auto base = prefs.empty() ? std::filesystem::current_path() : prefs;
+    return base / "custom-shapes.chimera";
+}
+
+bool saveCustomShapeLibrary(const std::filesystem::path& file, const std::vector<CustomShapePreset>& presets, std::string& error) {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    if (!out) { error = "Could not write custom shape library: " + file.string(); return false; }
+    out << "CSH1 " << presets.size() << '\n';
+    for (const CustomShapePreset& preset : presets) {
+        Shape shape;
+        shape.kind = SHAPE_PATH;
+        shape.path = preset.path;
+        out << std::quoted(preset.name) << ' ' << std::quoted(shape.save()) << '\n';
+    }
+    out.close();
+    if (!out) { error = "Could not finish writing custom shape library: " + file.string(); return false; }
+    return true;
+}
+
+bool loadCustomShapeLibrary(const std::filesystem::path& file, std::vector<CustomShapePreset>& presets, std::string& error) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) {
+        std::error_code ec;
+        if (!std::filesystem::exists(file, ec) && !ec) return true;
+        error = "Could not read custom shape library: " + file.string();
+        return false;
+    }
+    std::string tag;
+    size_t count = 0;
+    if (!(in >> tag >> count) || tag != "CSH1" || count > 1000) {
+        error = "Invalid custom shape library: " + file.string();
+        return false;
+    }
+    std::vector<CustomShapePreset> loaded;
+    loaded.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        std::string name, blob;
+        Shape shape;
+        if (!(in >> std::quoted(name) >> std::quoted(blob)) || name.empty() || !shape.load(blob) || shape.kind != SHAPE_PATH || shape.path.empty()) {
+            error = "Invalid custom shape entry in: " + file.string();
+            return false;
+        }
+        loaded.push_back({std::move(name), std::move(shape.path)});
+    }
+    presets = std::move(loaded);
+    return true;
+}
+
+static void loadCustomShapePresets() {
+    std::vector<CustomShapePreset> loaded;
+    std::string error;
+    if (loadCustomShapeLibrary(customShapeLibraryFile(), loaded, error)) customShapePresets = std::move(loaded);
+    else std::fprintf(stderr, "%s\n", error.c_str());
+}
+
+static void openPathDefineDialog(const std::string& key) {
+    const BezierPath* path = pathDocumentTarget(doc, key);
+    if (!path || path->empty()) { say("Select a non-empty path first"); return; }
+    std::snprintf(pathDefineShapeName, sizeof(pathDefineShapeName), "Shape %d", (int)customShapePresets.size() + 1);
+    pathDialogName = key;
+    openDlg(D_PATHDEFINE);
+}
+
 static Shape customShapeFromDrag(ImVec2 a, ImVec2 b) {
     // Fit the selected PhotoCraft-style preset path into the drag box without changing its outline.
     Shape sh = shapeNext;
     sh.kind = SHAPE_PATH;
     float x0 = std::min(a.x, b.x), x1 = std::max(a.x, b.x), y0 = std::min(a.y, b.y), y1 = std::max(a.y, b.y);
+    if (customShapePick >= builtinCustomShapeCount()) {
+        const int index = customShapePick - builtinCustomShapeCount();
+        if (index >= 0 && index < (int)customShapePresets.size()) {
+            sh.x0 = x0; sh.y0 = y0; sh.x1 = x1; sh.y1 = y1;
+            if (!customShapeFitPath(customShapePresets[index].path, x0, y0, x1, y1, ImGui::GetIO().KeyShift, sh.path))
+                sh.path.clear();
+            return sh;
+        }
+    }
     if (ImGui::GetIO().KeyShift) {
         const auto& bounds = CUSTOM_SHAPE_POINTS[std::clamp(customShapePick, 0, (int)CUSTOM_SHAPE_POINTS.size() - 1)];
         float bx0 = 100, by0 = 100, bx1 = 0, by1 = 0;
@@ -5551,7 +5701,7 @@ static void canvasInput() {
         case T_SHAPE: {
             const Shape sh = shapeFromDrag(dragStart, c);
             if (std::fabs(sh.x1 - sh.x0) * zoom < 2 && std::fabs(sh.y1 - sh.y0) * zoom < 2) break;
-            remember(Toolbar::current() == Toolbar::CUSTOM_SHAPE ? std::string("New ") + CUSTOM_SHAPE_NAMES[customShapePick] : std::string("New ") + shapeName(sh.kind));
+            remember(Toolbar::current() == Toolbar::CUSTOM_SHAPE ? std::string("New ") + customShapeName(customShapePick) : std::string("New ") + shapeName(sh.kind));
             Fill f; f.kind = FILL_SOLID; for (int k = 0; k < 3; ++k) f.colour[k] = fg[k] / 255.0f;
             addShapeLayer(doc, sh, f);
             changed();
@@ -8358,8 +8508,9 @@ static void optionsBar() {
         if (live) { ImGui::TextDisabled("%s", L.name.c_str()); ImGui::SameLine(0, 14); }
         if (Toolbar::current() == Toolbar::CUSTOM_SHAPE) {
             ImGui::SetNextItemWidth(160);
-            if (ImGui::BeginCombo("Shape", CUSTOM_SHAPE_NAMES[customShapePick], ImGuiComboFlags_HeightLarge)) {
-                for (int i = 0; i < IM_ARRAYSIZE(CUSTOM_SHAPE_NAMES); ++i) {
+            const std::string activeShapeName = customShapeName(customShapePick);
+            if (ImGui::BeginCombo("Shape", activeShapeName.c_str(), ImGuiComboFlags_HeightLarge)) {
+                for (int i = 0; i < customShapeCount(); ++i) {
                     if (i % 4) ImGui::SameLine(0, 4);
                     ImGui::PushID(i);
                     ImGui::Button("##shape", ImVec2(72, 70));
@@ -8370,8 +8521,9 @@ static void optionsBar() {
                     std::vector<ImVec2> icon;
                     for (size_t p = 0; p + 1 < outline.size(); p += 2) icon.push_back(ImVec2(a.x + 9 + outline[p], a.y + 4 + outline[p + 1]));
                     if (icon.size() > 1) ImGui::GetWindowDrawList()->AddPolyline(icon.data(), (int)icon.size(), C_PINK, ImDrawFlags_Closed, 1.5f);
-                    const ImVec2 text = ImGui::CalcTextSize(CUSTOM_SHAPE_NAMES[i]);
-                    ImGui::GetWindowDrawList()->AddText(ImVec2(a.x + (72 - text.x) * 0.5f, b.y - text.y - 4), C_TEXT, CUSTOM_SHAPE_NAMES[i]);
+                    const std::string shapeLabel = customShapeName(i);
+                    const ImVec2 text = ImGui::CalcTextSize(shapeLabel.c_str());
+                    ImGui::GetWindowDrawList()->AddText(ImVec2(a.x + (72 - text.x) * 0.5f, b.y - text.y - 4), C_TEXT, shapeLabel.c_str());
                     if (ImGui::IsItemClicked()) customShapePick = i;
                     ImGui::PopID();
                 }
@@ -8989,11 +9141,13 @@ static void pathsPanel(float height) {
             if (ImGui::BeginPopupContextItem("path-context")) {
                 if (isWork) {
                     if (ImGui::MenuItem("Save Path")) { action = "save"; actionName = name; }
+                    if (ImGui::MenuItem("Define Custom Shape...")) openPathDefineDialog(pathKey);
                     if (ImGui::MenuItem("Fill Path...")) openPathFillDialog(pathKey);
                     if (ImGui::MenuItem("Stroke Path...")) openPathStrokeDialog(pathKey);
                     if (ImGui::MenuItem("Delete Path")) { action = "delete"; actionName = "work"; }
                 } else {
                     if (ImGui::MenuItem("Duplicate Path")) { action = "duplicate"; actionName = name; }
+                    if (ImGui::MenuItem("Define Custom Shape...")) openPathDefineDialog(pathKey);
                     if (ImGui::MenuItem("Fill Path...")) openPathFillDialog(pathKey);
                     if (ImGui::MenuItem("Stroke Path...")) openPathStrokeDialog(pathKey);
                     if (ImGui::MenuItem("Rename Path...")) {
@@ -9822,7 +9976,7 @@ void requestQuit() {
 
 void init(SDL_Window* win, const std::string& prefDir, void (*status)(const char* what, float progress)) {
     auto step = [status](const char* what, float progress) { if (status) status(what, progress); };
-    window = win; prefs = prefDir; cropLoadUserPresets(); loadTypePreferences();
+    window = win; prefs = prefDir; cropLoadUserPresets(); loadTypePreferences(); loadCustomShapePresets();
     step("Applying the theme...", 0.2f);
     applyStyle();
     {   // Filter > Changeling: find Changeling Studio and ask it for the steps now, so the menu is ready
@@ -9853,6 +10007,7 @@ bool busy() { return jobRunning() || Changeling::stepsLoading(); }
 
 void script(const std::string& what) {
     if (what == "paths") {
+        noDoc = false;
         doc = newDoc(640, 420, true); hist = History();
         addLayer(doc, emptyLayer(doc, "Path artwork"));
         Subpath sp; sp.closed = true;
@@ -9860,10 +10015,10 @@ void script(const std::string& what) {
             Knot k; k.ax = x; k.ay = y; k.ix = ix; k.iy = iy; k.ox = ox; k.oy = oy; k.smooth = smooth; return k;
         };
         sp.knots = {
-            knot(100, 220, 100, 160, 170, 125, true),
             knot(320, 95, 250, 95, 390, 95, true),
             knot(535, 220, 535, 145, 535, 295, true),
             knot(320, 325, 410, 325, 220, 325, true),
+            knot(100, 220, 100, 270, 100, 170, true),
         };
         doc.workPath = {sp};
         std::string err;
@@ -9888,8 +10043,8 @@ void script(const std::string& what) {
         fillSelection(doc, fg, 1, BM_Normal);
         doc.sel = savedSelection;
         selChanged(); changed(); fitNext = true;
-        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; fill and stroke rendered\n",
-                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size());
+        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; fill and stroke rendered; visible=%d\n",
+                saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), noDoc ? 0 : 1);
         return;
     }
     if (what == "area") {

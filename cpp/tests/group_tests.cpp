@@ -1,5 +1,6 @@
 // Layer group checks ported from PhotoCraft (crates/doc/src/lib.rs and crates/compose/src/tests.rs).
 #include "doc.h"
+#include "app.h"
 #include "blend.h"
 #include "text.h"
 #include "stylewarp.h"
@@ -48,6 +49,7 @@ bool pathFillApply(Doc& target, const BezierPath& path, const uint8_t rgba[4], f
 bool pathStrokeApply(Doc& target, const BezierPath& path, int tool, float size, float hardness, float opacity,
                      const uint8_t rgb[3], float strength, bool simulatePressure);
 float pathStrokePressureAt(double progress);
+bool customShapeFitPath(const BezierPath& source, float x0, float y0, float x1, float y1, bool keepRatio, BezierPath& result);
 bool typePrepareModifiedDelete(ImGuiInputTextState* state, const std::string& text, bool backspace, bool ctrl, bool alt, bool mac, bool super);
 bool typeApplyClickSelection(ImGuiInputTextState* state, const std::string& text, unsigned count);
 unsigned typeNextClickCount(unsigned previous, unsigned imguiCount);
@@ -207,6 +209,42 @@ static BezierPath rectangularPath(float x0, float y0, float x1, float y1) {
         subpath.knots.push_back(knot);
     }
     return {subpath};
+}
+
+// after PhotoCraft (crates/engine/src/cmd/edit_menu_cmds/presets.rs define_custom_shape)
+static bool customShapePresetsFitAndPreserveBezierGeometry() {
+    const BezierPath original = rectangularPath(10, 20, 20, 40);
+    BezierPath fitted;
+    if (!App::customShapeFitPath(original, 30, 40, 130, 140, false, fitted) ||
+        fitted.size() != 1 || fitted[0].knots.size() != 4 ||
+        fitted[0].knots[0].ax != 30 || fitted[0].knots[0].ay != 40 ||
+        fitted[0].knots[2].ax != 130 || fitted[0].knots[2].ay != 140 ||
+        !fitted[0].closed) return false;
+    BezierPath proportional;
+    if (!App::customShapeFitPath(original, 0, 0, 100, 100, true, proportional) ||
+        proportional[0].knots[0].ax != 25 || proportional[0].knots[0].ay != 0 ||
+        proportional[0].knots[2].ax != 75 || proportional[0].knots[2].ay != 100) return false;
+    if (App::customShapeFitPath({}, 0, 0, 20, 20, false, fitted) ||
+        !App::customShapeFitPath(rectangularPath(5, 5, 5, 20), 0, 0, 20, 20, false, fitted)) return false;
+    return std::all_of(fitted[0].knots.begin(), fitted[0].knots.end(), [](const Knot& knot) { return knot.ax == 0; });
+}
+
+static bool customShapePresetLibraryPersistsNamedPaths() {
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / "chimera-custom-shapes-selftest.chimera";
+    const std::vector<App::CustomShapePreset> source = {
+        {"Rain \"Ring\"", rectangularPath(10.125f, 20.25f, 20.5f, 40.75f)},
+        {"Second shape", rectangularPath(2, 4, 8, 16)}
+    };
+    std::vector<App::CustomShapePreset> loaded;
+    std::string error;
+    bool okay = App::saveCustomShapeLibrary(file, source, error) && App::loadCustomShapeLibrary(file, loaded, error);
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+    if (!okay || loaded.size() != source.size() || loaded[0].name != source[0].name ||
+        loaded[1].name != source[1].name || loaded[0].path.size() != 1 ||
+        loaded[0].path[0].knots.size() != 4 || !loaded[0].path[0].closed) return false;
+    return std::fabs(loaded[0].path[0].knots[2].ax - 20.5f) < 1e-4f &&
+           std::fabs(loaded[0].path[0].knots[2].ay - 40.75f) < 1e-4f;
 }
 
 // after PhotoCraft (crates/engine/src/cmd/vector_cmds/paths.rs path_to_selection)
@@ -2868,6 +2906,8 @@ int runSelfTests() {
         {"named paths and work path project round trip", namedPathsAndWorkPathSurviveProjectRoundTrip},
         {"named path save, duplicate, rename, delete and clipping", namedPathCommandsFollowPhotoshopRules},
         {"Make Selection dialog rendering and operations", pathSelectionDialogRenderingAndOperations},
+        {"Custom shape presets fit and preserve Bezier geometry", customShapePresetsFitAndPreserveBezierGeometry},
+        {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},
         {"Stroke Path pressure tapers both ends", pathStrokeDialogPressureTapersBothEnds},
         {"vector trace contour orientation and bounds", traceContourOrientationAndCount},

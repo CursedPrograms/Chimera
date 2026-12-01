@@ -2,11 +2,14 @@
 #pragma once
 #include "doc.h"
 #include "ops.h"
+#include <filesystem>
 #include <string>
+#include <vector>
 
 struct SDL_Window;
 
 namespace App {
+struct CustomShapePreset { std::string name; BezierPath path; };
 // status: told each loading step (what, 0..1) for the splash; nullptr: no splash
 void init(SDL_Window* win, const std::string& prefDir, void (*status)(const char* what, float progress) = nullptr);
 bool open(const std::string& path);               // a picture or a .chimera project
@@ -17,6 +20,9 @@ void dropFile(const std::string& path);          // a file dropped on the window
 // for --capture: run a little scripted session (open, select subject, mask...) before the screenshot
 void script(const std::string& what);
 bool busy();                                    // a Changeling still running (--capture waits for it)
+bool customShapeFitPath(const BezierPath& source, float x0, float y0, float x1, float y1, bool keepRatio, BezierPath& result);
+bool saveCustomShapeLibrary(const std::filesystem::path& file, const std::vector<CustomShapePreset>& presets, std::string& error);
+bool loadCustomShapeLibrary(const std::filesystem::path& file, std::vector<CustomShapePreset>& presets, std::string& error);
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/ime_edit.rs): SDL2 IME composition events.
 bool imeActive();
 bool imeComposing();
