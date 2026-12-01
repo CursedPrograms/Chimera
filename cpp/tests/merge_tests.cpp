@@ -1381,6 +1381,193 @@ bool testAutoBlendStackFusionAndDepthMap() {
     return true;
 }
 
+// ---------- Photomerge tests (after PhotoCraft crates/engine/src/cmd/photo_cmds/tests.rs) ----------
+
+static Image rgbSceneImage(size_t w, size_t h, uint64_t seed) {
+    uint64_t z = seed;
+    auto rnd = [&]() -> double {
+        z = z * 6364136223846793005ULL + 1442695040888963407ULL;
+        return double(z >> 33) / double(1ULL << 31);
+    };
+    Image im{int(w), int(h)};
+    for (size_t y = 0; y < h; ++y) {
+        for (size_t x = 0; x < w; ++x) {
+            const float fx = float(x) / float(w);
+            uint8_t* p = im.at(int(x), int(y));
+            p[0] = to8(0.3f + 0.2f * fx);
+            p[1] = to8(0.35f);
+            p[2] = to8(0.4f - 0.1f * fx);
+            p[3] = 255;
+        }
+    }
+    for (size_t k = 0; k < (w * h) / 700; ++k) {
+        const double cx = rnd() * double(w), cy = rnd() * double(h), r = 3.0 + rnd() * 9.0;
+        const uint8_t cr = to8(float(rnd())), cg = to8(float(rnd())), cb = to8(float(rnd()));
+        const size_t y0 = size_t((std::max)(cy - r, 0.0));
+        const size_t y1 = (std::min)(size_t(cy + r) + 1, h);
+        const size_t x0 = size_t((std::max)(cx - r, 0.0));
+        const size_t x1 = (std::min)(size_t(cx + r) + 1, w);
+        for (size_t y = y0; y < y1; ++y) {
+            for (size_t x = x0; x < x1; ++x) {
+                if (std::hypot(double(x) - cx, double(y) - cy) < r) {
+                    uint8_t* p = im.at(int(x), int(y));
+                    p[0] = cr; p[1] = cg; p[2] = cb; p[3] = 255;
+                }
+            }
+        }
+    }
+    return im;
+}
+
+static PhotoSource cropSource(const Image& sc, const std::string& name, int x0, int y0, int w, int h, float gain) {
+    PhotoSource s;
+    s.name = name;
+    s.img = Image(w, h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const uint8_t* sp = sc.at(x0 + x, y0 + y);
+            uint8_t* dp = s.img.at(x, y);
+            dp[0] = to8((sp[0] / 255.0f) * gain);
+            dp[1] = to8((sp[1] / 255.0f) * gain);
+            dp[2] = to8((sp[2] / 255.0f) * gain);
+            dp[3] = 255;
+        }
+    }
+    return s;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/photo_cmds/tests.rs photomerge_open_documents_reposition_and_perspective)
+bool testPhotomergeRepositionAndPerspective() {
+    const size_t sw = 520, sh = 220;
+    const Image sc = rgbSceneImage(sw, sh, 5);
+    std::vector<PhotoSource> srcs = {
+        cropSource(sc, "img0", 0, 10, 220, 200, 1.0f),
+        cropSource(sc, "img1", 130, 10, 220, 200, 1.15f),
+        cropSource(sc, "img2", 260, 10, 220, 200, 1.0f),
+    };
+    PhotomergeOpts opts;
+    opts.layout = Layout::Reposition;
+    Doc outDoc;
+    PhotomergeResult res;
+    std::string err;
+    if (!photomerge(srcs, opts, outDoc, res, err)) return false;
+    if (res.placed.size() != 3) return false;
+    if (std::abs(res.width - 480) > 2 || std::abs(res.height - 200) > 2) return false;
+    if (outDoc.layers.size() != 3) return false;
+    for (const auto& l : outDoc.layers) if (!l.hasMask) return false;
+    // Masks partition the panorama: every covered point is shown by one layer.
+    const std::pair<int, int> probes[4] = {{20, 100}, {200, 50}, {380, 150}, {470, 120}};
+    for (const auto& [px, py] : probes) {
+        float shown = 0.0f;
+        for (const auto& l : outDoc.layers) {
+            const int lx = px - l.x, ly = py - l.y;
+            if (lx >= 0 && ly >= 0 && lx < l.img.w && ly < l.img.h) {
+                shown += (l.mask[size_t(ly) * size_t(l.img.w) + size_t(lx)] / 255.0f) * (l.img.at(lx, ly)[3] / 255.0f);
+            }
+        }
+        if (std::fabs(shown - 1.0f) >= 0.02f) return false;
+    }
+    if (res.gains.size() < 2 || res.gains[1][0] <= res.gains[0][0] * 1.05f) return false;
+    Image comp(outDoc.w, outDoc.h);
+    composite(outDoc, comp, Rect{0, 0, outDoc.w, outDoc.h}, false);
+    const float probeG = comp.at(160, 100)[1] / 255.0f;
+    const float truthG = sc.at(160, 110)[1] / 255.0f;
+    if (std::fabs(probeG - truthG) >= 0.08f) return false;
+
+    // Perspective + no blending -> plain unmasked layers.
+    const Image sc8 = rgbSceneImage(sw, sh, 8);
+    std::vector<PhotoSource> psrcs = {
+        cropSource(sc8, "p0", 0, 10, 260, 200, 1.0f),
+        cropSource(sc8, "p1", 180, 10, 260, 200, 1.0f),
+    };
+    PhotomergeOpts popts;
+    popts.layout = Layout::Perspective;
+    popts.blend = false;
+    Doc pdoc;
+    PhotomergeResult pres;
+    if (!photomerge(psrcs, popts, pdoc, pres, err)) return false;
+    if (pres.layout != Layout::Perspective || std::abs(pres.width - 440) > 8) return false;
+    for (const auto& l : pdoc.layers) if (l.hasMask) return false;
+    // Fewer than 2 images refused.
+    if (photomerge({psrcs[0]}, popts, pdoc, pres, err)) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/photo_cmds/tests.rs photomerge_cylindrical_with_fill)
+bool testPhotomergeCylindricalWithFill() {
+    const size_t sw = 900, sh = 260;
+    const Image sc = rgbSceneImage(sw, sh, 21);
+    const double f = 260.0;
+    const int tw = 260, th = 200;
+    const double pans[3] = {-0.45, 0.0, 0.45};
+    std::vector<PhotoSource> srcs;
+    for (int k = 0; k < 3; ++k) {
+        PhotoSource s;
+        s.name = "c" + std::to_string(k);
+        s.img = Image(tw, th);
+        for (int y = 0; y < th; ++y) {
+            for (int x = 0; x < tw; ++x) {
+                const double dx = double(x) - double(tw) * 0.5;
+                const double dy = double(y) - double(th) * 0.5;
+                const double u = double(sw) * 0.5 + f * (std::atan2(dx, f) + pans[k]);
+                const double v = double(sh) * 0.5 + f * dy / std::hypot(dx, f);
+                const int sx = std::clamp(int(std::llround(u)), 0, int(sw) - 1);
+                const int sy = std::clamp(int(std::llround(v)), 0, int(sh) - 1);
+                memcpy(s.img.at(x, y), sc.at(sx, sy), 4);
+            }
+        }
+        srcs.push_back(std::move(s));
+    }
+    PhotomergeOpts opts;
+    opts.layout = Layout::Cylindrical;
+    opts.contentAwareFill = true;
+    Doc outDoc;
+    PhotomergeResult res;
+    std::string err;
+    if (!photomerge(srcs, opts, outDoc, res, err)) return false;
+    if (res.layout != Layout::Cylindrical || res.placed.size() != 3) return false;
+    if (outDoc.layers.empty() || outDoc.layers.back().name != "Content-Aware Fill") return false;
+    const Layer& top = outDoc.layers.back();
+    if (top.img.at(1, 1)[3] < 254 || top.img.at(outDoc.w - 2, outDoc.h - 2)[3] < 254) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/photo_cmds/tests.rs photomerge_estimate_* & budget)
+bool testPhotomergeMemoryBudgetAndEstimates() {
+    const std::vector<std::pair<size_t, size_t>> sizes = {{100, 100}, {100, 100}};
+    const size_t cw = 150, ch = 100, cc = 3, bpp = 4;
+    const size_t band = bandBytesBound(100, 100, cc, (std::min)(blendLevels(cw, ch), size_t(7)), cw, ch);
+    if (band != 150 * 100 * 4 * 12) return false;
+    const auto [peak, fixed] = estimatePhotomergeMemory(sizes, sizes, cw, ch, cc, bpp, true, false);
+    if (fixed != 20000 * 20 + 15000 * 21) return false;
+    if (peak != fixed + band) return false;
+    const auto [noBlendPeak, noBlendFixed] = estimatePhotomergeMemory(sizes, sizes, cw, ch, cc, bpp, false, false);
+    if (noBlendPeak != 160000 || noBlendFixed != 0) return false;
+
+    const std::vector<std::pair<size_t, size_t>> big6(6, {6000, 4000});
+    const auto [peak6, fixed6] = estimatePhotomergeMemory(big6, big6, 27000, 4112, 3, 4, true, false);
+    if (!(peak6 < (size_t(8) << 30) && fixed6 < peak6)) return false;
+
+    // Budget enforcement in photomerge().
+    const Image sc = rgbSceneImage(520, 220, 5);
+    std::vector<PhotoSource> srcs = {
+        cropSource(sc, "img0", 0, 10, 260, 200, 1.0f),
+        cropSource(sc, "img1", 180, 10, 260, 200, 1.0f),
+    };
+    PhotomergeOpts tight;
+    tight.layout = Layout::Reposition;
+    tight.memoryBudget = 1024;
+    Doc d;
+    PhotomergeResult res;
+    std::string err;
+    if (photomerge(srcs, tight, d, res, err)) return false;
+    if (err.find("budget") == std::string::npos) return false;
+
+    tight.memoryBudget = size_t(1) << 30;
+    if (!photomerge(srcs, tight, d, res, err)) return false;
+    return d.layers.size() == 2;
+}
+
 } // namespace
 
 int runMergeSelfTests(int& totalOut) {
@@ -1411,6 +1598,9 @@ int runMergeSelfTests(int& totalOut) {
         {"Merge dff Ring Difference Filter and Depth from Focus map recovery", testDffFocusMeasureAndDepthMap},
         {"Merge Auto-Blend Panorama masks, Background conversion, exposure match, off-canvas and CAF", testAutoBlendPanoramaMasksExposureAndOffCanvas},
         {"Merge Auto-Blend Stack Images fusion, haloControl validation and hidden Depth layer", testAutoBlendStackFusionAndDepthMap},
+        {"Merge Photomerge Reposition gain-compensated partition masks and unblended Perspective", testPhotomergeRepositionAndPerspective},
+        {"Merge Photomerge Cylindrical layout with Content-Aware Fill corners", testPhotomergeCylindricalWithFill},
+        {"Merge Photomerge memory estimation phases and budget enforcement", testPhotomergeMemoryBudgetAndEstimates},
     };
     int failed = 0;
     for (const auto& t : tests) {

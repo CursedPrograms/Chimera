@@ -429,4 +429,54 @@ uint64_t blendBytesPerPixel(uint64_t layers, uint64_t channels, bool fuse);
 // Edit > Auto-Blend Layers (after PhotoCraft crates/engine/src/cmd/align_cmds.rs auto_blend).
 bool autoBlendLayers(Doc& d, const std::vector<int>& selected, const AutoBlendOpts& opts, AutoBlendResult& out, std::string& err);
 
+// ---------- File > Automate > Photomerge (after PhotoCraft crates/engine/src/cmd/photo_cmds.rs) ----------
+
+struct PhotoSource {
+    std::string name;
+    Image img;
+    std::optional<double> focalLength35mm;
+    std::optional<double> exposureFactor; // shutter * iso / f_number^2 (used by Merge to HDR Pro)
+};
+
+PhotoSource photoSourceFromDoc(const Doc& d, const std::string& name);
+bool photoSourceFromFile(const std::string& path, PhotoSource& out, std::string& err);
+
+size_t bandBytesBound(size_t w, size_t h, size_t ch, size_t levels, size_t canvasW, size_t canvasH);
+std::pair<size_t, size_t> estimatePhotomergeMemory(
+    const std::vector<std::pair<size_t, size_t>>& sourceSizes,
+    const std::vector<std::pair<size_t, size_t>>& placedSizes,
+    size_t cw, size_t ch, size_t cc, size_t bpp, bool blend, bool fill);
+
+struct PhotomergeOpts {
+    Layout layout = Layout::Auto;
+    bool blend = true;
+    bool vignetteRemoval = false;
+    bool geometricCorrection = false;
+    bool contentAwareFill = false;
+    double focalLength35 = 0.0; // 0 = auto / EXIF / estimated
+    size_t memoryBudget = 0;    // 0 = default (2 GiB)
+};
+
+struct PhotomergeResult {
+    Layout layout = Layout::Perspective;
+    std::string referenceName;
+    double focalLength35 = 0.0;
+    double geometricK1 = 0.0;
+    double rms = 0.0;
+    std::vector<std::tuple<size_t, size_t, size_t>> pairs;
+    std::vector<std::string> placed;
+    std::vector<std::string> failed;
+    std::vector<std::vector<float>> gains;
+    std::array<double, 2> vignette = {0.0, 0.0};
+    int width = 0, height = 0;
+};
+
+// File > Automate > Photomerge (after PhotoCraft crates/engine/src/cmd/photo_cmds.rs photomerge).
+bool photomerge(
+    const std::vector<PhotoSource>& sources,
+    const PhotomergeOpts& opts,
+    Doc& outDoc,
+    PhotomergeResult& outRes,
+    std::string& err);
+
 } // namespace Merge

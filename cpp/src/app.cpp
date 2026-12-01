@@ -745,6 +745,40 @@ static std::string fileDialog(bool save, const char* filter, const char* defExt,
 #endif
 }
 
+// Multi-file open dialog for Photomerge / Merge to HDR Pro / Stack loading.
+static std::vector<std::string> fileDialogMulti(const char* filter) {
+    std::vector<std::string> out;
+#ifdef _WIN32
+    std::wstring f;
+    for (const char* p = filter; *p; ++p) f += (*p == '|') ? L'\0' : (wchar_t)*p;
+    f += L'\0'; f += L'\0';
+    std::vector<wchar_t> buf(65536, 0);
+    OPENFILENAMEW o{};
+    o.lStructSize = sizeof(o);
+    o.lpstrFilter = f.c_str();
+    o.lpstrFile = buf.data();
+    o.nMaxFile = (DWORD)buf.size();
+    o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+    if (!GetOpenFileNameW(&o)) return out;
+    const wchar_t* p = buf.data();
+    std::wstring first(p);
+    p += first.size() + 1;
+    if (*p == 0) {
+        out.push_back(fromW(first));
+    } else {
+        while (*p != 0) {
+            std::wstring name(p);
+            out.push_back(fromW(first + L"\\" + name));
+            p += name.size() + 1;
+        }
+    }
+#else
+    const std::string one = fileDialog(false, filter, nullptr, "");
+    if (!one.empty()) out.push_back(one);
+#endif
+    return out;
+}
+
 // a Chimera project (.chimera; .ltk is the same format)
 static bool isProject(const std::string& p) {
     auto ends = [&](const char* e) { const size_t n = strlen(e); return p.size() >= n && p.compare(p.size() - n, n, e) == 0; };
@@ -2095,9 +2129,195 @@ static void drawAutoBlend() {
     ImGui::EndPopup();
 }
 
+// ---------- File > Automate > Photomerge (after PhotoCraft crates/engine/src/cmd/photo_cmds.rs) ----------
+struct MergeSourceItem {
+    bool openDoc = false;
+    int tabId = 0;
+    std::string path;
+    std::string label;
+};
+
+static bool pmAsk = false;
+static int pmLayout = 0;           // 0 Auto, 1 Perspective, 2 Cylindrical, 3 Spherical, 4 Collage, 5 Reposition
+static bool pmBlend = true;
+static bool pmVignette = false;
+static bool pmGeometric = false;
+static bool pmFillEdges = false;
+static float pmFocal35 = 0.0f;     // 0 = Auto (EXIF or estimated)
+static std::vector<MergeSourceItem> pmSources;
+static int pmSelected = -1;
+static std::string pmErr;
+
+static std::vector<MergeSourceItem> collectOpenDocItems() {
+    std::vector<MergeSourceItem> out;
+    for (int i = 0; i < (int)tabs.size(); ++i) {
+        const bool empty = (i == curTab) ? noDoc : tabs[i].noDoc;
+        if (empty) continue;
+        const Doc& d = (i == curTab) ? doc : tabs[i].doc;
+        MergeSourceItem item;
+        item.openDoc = true;
+        item.tabId = tabs[i].id;
+        item.path = d.path;
+        item.label = d.path.empty() ? ("Untitled " + std::to_string(tabs[i].id)) : u8path(d.path).filename().u8string();
+        out.push_back(std::move(item));
+    }
+    return out;
+}
+
+static bool loadMergeSources(const std::vector<MergeSourceItem>& items, std::vector<Merge::PhotoSource>& out, std::string& err) {
+    out.clear();
+    for (const auto& it : items) {
+        if (it.openDoc) {
+            bool found = false;
+            for (int i = 0; i < (int)tabs.size(); ++i) {
+                if (tabs[i].id != it.tabId) continue;
+                const bool empty = (i == curTab) ? noDoc : tabs[i].noDoc;
+                if (empty) continue;
+                const Doc& d = (i == curTab) ? doc : tabs[i].doc;
+                out.push_back(Merge::photoSourceFromDoc(d, it.label));
+                found = true;
+                break;
+            }
+            if (!found) { err = "Open document \"" + it.label + "\" is no longer open"; return false; }
+        } else {
+            Merge::PhotoSource ps;
+            if (!Merge::photoSourceFromFile(it.path, ps, err)) return false;
+            out.push_back(std::move(ps));
+        }
+    }
+    return true;
+}
+
+static void openPhotomerge() {
+    pmAsk = true;
+    pmErr.clear();
+    if (pmSources.empty()) {
+        auto openItems = collectOpenDocItems();
+        if (openItems.size() >= 2) pmSources = std::move(openItems);
+    }
+    pmSelected = pmSources.empty() ? -1 : 0;
+}
+
+static void drawPhotomerge() {
+    if (pmAsk) { pmAsk = false; ImGui::OpenPopup("Photomerge"); }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Photomerge", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::BeginGroup();
+    ImGui::TextUnformatted("Layout");
+    const char* layouts[6] = {"Auto", "Perspective", "Cylindrical", "Spherical", "Collage", "Reposition"};
+    for (int i = 0; i < 6; ++i) {
+        if (ImGui::RadioButton(layouts[i], pmLayout == i)) pmLayout = i;
+    }
+    ImGui::EndGroup();
+    ImGui::SameLine(0.0f, 18.0f);
+    ImGui::BeginGroup();
+    ImGui::TextUnformatted("Source Files");
+    ImGui::BeginChild("##pm_files", ImVec2(280, 150), true);
+    for (int i = 0; i < (int)pmSources.size(); ++i) {
+        const std::string rowLabel = pmSources[i].label + (pmSources[i].openDoc ? " [open]" : "") + "##pm" + std::to_string(i);
+        if (ImGui::Selectable(rowLabel.c_str(), pmSelected == i)) pmSelected = i;
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    if (ImGui::Button("Browse...", ImVec2(118, 0))) {
+        for (const auto& path : fileDialogMulti(OPEN_FILTER)) {
+            bool dup = false;
+            for (const auto& s : pmSources) if (!s.openDoc && s.path == path) { dup = true; break; }
+            if (!dup) {
+                MergeSourceItem it;
+                it.openDoc = false;
+                it.path = path;
+                it.label = u8path(path).filename().u8string();
+                pmSources.push_back(std::move(it));
+            }
+        }
+    }
+    const auto openDocs = collectOpenDocItems();
+    ImGui::BeginDisabled(openDocs.empty());
+    if (ImGui::Button("Add Open Files", ImVec2(118, 0))) {
+        for (const auto& od : openDocs) {
+            bool dup = false;
+            for (const auto& s : pmSources) if (s.openDoc && s.tabId == od.tabId) { dup = true; break; }
+            if (!dup) pmSources.push_back(od);
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(pmSelected < 0 || pmSelected >= (int)pmSources.size());
+    if (ImGui::Button("Remove", ImVec2(118, 0))) {
+        pmSources.erase(pmSources.begin() + pmSelected);
+        if (pmSelected >= (int)pmSources.size()) pmSelected = (int)pmSources.size() - 1;
+    }
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(pmSources.empty());
+    if (ImGui::Button("Clear", ImVec2(118, 0))) { pmSources.clear(); pmSelected = -1; }
+    ImGui::EndDisabled();
+    ImGui::EndGroup();
+    ImGui::EndGroup();
+
+    ImGui::Separator();
+    ImGui::Checkbox("Blend Images Together", &pmBlend);
+    ImGui::BeginDisabled(!pmBlend);
+    ImGui::Checkbox("Vignette Removal", &pmVignette);
+    ImGui::EndDisabled();
+    ImGui::Checkbox("Geometric Distortion Correction", &pmGeometric);
+    ImGui::BeginDisabled(!pmBlend);
+    ImGui::Checkbox("Content-Aware Fill Transparent Areas", &pmFillEdges);
+    ImGui::EndDisabled();
+    ImGui::PushItemWidth(240);
+    ImGui::SliderFloat("Focal Length (35mm, 0=Auto)", &pmFocal35, 0.0f, 200.0f, pmFocal35 <= 0.5f ? "Auto" : "%.0f mm");
+    ImGui::PopItemWidth();
+
+    if (!pmErr.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", pmErr.c_str());
+    }
+    ImGui::Separator();
+    ImGui::BeginDisabled(pmSources.size() < 2);
+    if (ImGui::Button("OK", ImVec2(110, 0))) {
+        std::vector<Merge::PhotoSource> loaded;
+        std::string err;
+        if (!loadMergeSources(pmSources, loaded, err)) {
+            pmErr = err;
+        } else {
+            Merge::PhotomergeOpts opts;
+            const Merge::Layout lmap[6] = {
+                Merge::Layout::Auto, Merge::Layout::Perspective, Merge::Layout::Cylindrical,
+                Merge::Layout::Spherical, Merge::Layout::Collage, Merge::Layout::Reposition
+            };
+            opts.layout = lmap[std::clamp(pmLayout, 0, 5)];
+            opts.blend = pmBlend;
+            opts.vignetteRemoval = pmBlend && pmVignette;
+            opts.geometricCorrection = pmGeometric;
+            opts.contentAwareFill = pmBlend && pmFillEdges;
+            opts.focalLength35 = pmFocal35 > 0.5f ? double(pmFocal35) : 0.0;
+            Doc outDoc;
+            Merge::PhotomergeResult res;
+            if (Merge::photomerge(loaded, opts, outDoc, res, err)) {
+                newTab();
+                doc = std::move(outDoc);
+                fresh();
+                doc.dirty = true;
+                setTitle();
+                say("Photomerge stitched " + std::to_string(res.placed.size()) + " image(s) (" + Merge::layoutLabel(res.layout) + ", " +
+                    std::to_string(res.width) + " x " + std::to_string(res.height) + ")");
+                pmErr.clear();
+                ImGui::CloseCurrentPopup();
+            } else {
+                pmErr = err;
+            }
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) { pmErr.clear(); ImGui::CloseCurrentPopup(); }
+    ImGui::EndPopup();
+}
+
 static void drawMergeDialogs() {
     drawAutoAlign();
     drawAutoBlend();
+    drawPhotomerge();
 }
 // ---------- Filter > Style Transfer: repainted in a painting's style (four ready styles, or any picture's) ----------
 static bool stAsk = false;
@@ -10519,6 +10739,10 @@ static void menus() {
         if (item("New...", "Ctrl+N")) openDlg(D_NEW);
         if (item("Open...", "Ctrl+O")) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) open(p); }
         if (item("Place as Layer...", "Ctrl+Shift+O", !noDoc)) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) placeAsLayer(p); }
+        if (ImGui::BeginMenu("Automate")) {
+            if (item("Photomerge...")) openPhotomerge();
+            ImGui::EndMenu();
+        }
         ImGui::Separator();
         if (item("Save Project", "Ctrl+S", !noDoc)) save();
         if (item("Save Project As...", nullptr, !noDoc)) saveAs(true);

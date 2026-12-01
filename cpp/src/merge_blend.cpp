@@ -2239,4 +2239,253 @@ bool autoBlendLayers(Doc& d, const std::vector<int>& selected, const AutoBlendOp
     return true;
 }
 
+// ---------- File > Automate > Photomerge (after PhotoCraft crates/engine/src/cmd/photo_cmds.rs) ----------
+
+PhotoSource photoSourceFromDoc(const Doc& d, const std::string& name) {
+    PhotoSource s;
+    s.name = name;
+    s.img = Image(d.w, d.h);
+    composite(d, s.img, Rect{0, 0, d.w, d.h}, false);
+    return s;
+}
+
+bool photoSourceFromFile(const std::string& path, PhotoSource& out, std::string& err) {
+    Doc d;
+    if (!openDoc(path, d, err)) return false;
+    size_t slash = path.find_last_of("/\\");
+    std::string name = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    out = photoSourceFromDoc(d, name);
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/panorama/blend.rs band_bytes_bound)
+size_t bandBytesBound(size_t w, size_t h, size_t ch, size_t levels, size_t canvasW, size_t canvasH) {
+    const size_t shift = (std::min)((levels > 0 ? levels - 1 : size_t(0)), size_t(30));
+    const size_t align = size_t(1) << shift;
+    const size_t margin = satMul(align, 4);
+    auto extent = [&](size_t n, size_t canvas) -> size_t {
+        const uint64_t v = satAdd(satAdd(uint64_t(n), satMul(uint64_t(margin), 2)), uint64_t(align));
+        return size_t((std::max)(uint64_t(1), (std::min)(v, uint64_t(canvas))));
+    };
+    const uint64_t bytes = satMul(satMul(satMul(uint64_t(extent(w, canvasW)), uint64_t(extent(h, canvasH))), satAdd(uint64_t(ch), 1)), 12);
+    return size_t((std::min)(bytes, uint64_t((std::numeric_limits<size_t>::max)())));
+}
+
+// after PhotoCraft (crates/engine/src/cmd/photo_cmds.rs estimate_photomerge_memory)
+std::pair<size_t, size_t> estimatePhotomergeMemory(
+    const std::vector<std::pair<size_t, size_t>>& sourceSizes,
+    const std::vector<std::pair<size_t, size_t>>& placedSizes,
+    size_t cw, size_t ch, size_t cc, size_t bpp, bool blend, bool fill) {
+    auto pxSum = [](const std::vector<std::pair<size_t, size_t>>& sz) -> uint64_t {
+        uint64_t acc = 0;
+        for (const auto& [w, h] : sz) acc = satAdd(acc, satMul(uint64_t(w), uint64_t(h)));
+        return acc;
+    };
+    const uint64_t sources = satMul(pxSum(sourceSizes), uint64_t(bpp));
+    const uint64_t roiPx = pxSum(placedSizes);
+    const uint64_t warped = satMul(roiPx, uint64_t(bpp));
+    if (!blend) {
+        return {size_t((std::max)(satAdd(sources, warped), warped)), 0};
+    }
+    const uint64_t roisWeights = satMul(roiPx, uint64_t((cc + 2) * 4));
+    const uint64_t canvasPx = satMul(uint64_t(cw), uint64_t(ch));
+    const uint64_t accumulators = satMul(canvasPx, uint64_t((cc + 1) * 4 * 4 / 3));
+    const uint64_t blendOut = satMul(canvasPx, uint64_t((cc + 1) * 4));
+    const uint64_t outputLayers = satMul(roiPx, uint64_t(bpp + 1));
+    const uint64_t compositeBytes = satMul(canvasPx, uint64_t(bpp));
+    const uint64_t fillBytes = fill ? satAdd(compositeBytes, 24ULL << 20) : 0;
+
+    const size_t levels = (std::min)(blendLevels(cw, ch), size_t(7));
+    uint64_t maxBandCost = 0;
+    for (const auto& [pw, ph] : placedSizes) {
+        maxBandCost = (std::max)(maxBandCost, uint64_t(bandBytesBound(pw, ph, cc, levels, cw, ch)));
+    }
+    const uint64_t fixedDuringBands = satAdd(roisWeights, accumulators);
+    const uint64_t phases[6] = {
+        satAdd(sources, warped),
+        satAdd(roisWeights, warped),
+        satAdd(fixedDuringBands, maxBandCost),
+        satAdd(fixedDuringBands, satMul(canvasPx, uint64_t(cc * 4))),
+        satAdd(satAdd(satAdd(roisWeights, blendOut), compositeBytes), outputLayers),
+        satAdd(satAdd(outputLayers, compositeBytes), fillBytes),
+    };
+    uint64_t peak = 0;
+    for (uint64_t ph : phases) peak = (std::max)(peak, ph);
+    return {size_t(peak), size_t(fixedDuringBands)};
+}
+
+// after PhotoCraft (crates/engine/src/cmd/photo_cmds.rs photomerge)
+bool photomerge(
+    const std::vector<PhotoSource>& sources,
+    const PhotomergeOpts& opts,
+    Doc& outDoc,
+    PhotomergeResult& outRes,
+    std::string& err) {
+    if (sources.size() < 2) {
+        err = "Photomerge needs two or more images";
+        return false;
+    }
+    std::vector<Layer> srcLayers;
+    srcLayers.reserve(sources.size());
+    std::vector<LayerSlice> slices;
+    slices.reserve(sources.size());
+    std::vector<double> exifFocals;
+    for (const auto& s : sources) {
+        if (s.img.w <= 0 || s.img.h <= 0) {
+            err = "source image \"" + s.name + "\" is empty";
+            return false;
+        }
+        Layer l;
+        l.name = s.name;
+        l.x = 0; l.y = 0;
+        l.img = s.img;
+        srcLayers.push_back(std::move(l));
+        if (s.focalLength35mm && *s.focalLength35mm > 0.0) exifFocals.push_back(*s.focalLength35mm);
+    }
+    for (size_t i = 0; i < srcLayers.size(); ++i) {
+        slices.push_back(LayerSlice{&srcLayers[i], Rect{0, 0, srcLayers[i].img.w, srcLayers[i].img.h}});
+    }
+
+    std::optional<double> focal35;
+    if (opts.focalLength35 > 0.0) {
+        focal35 = opts.focalLength35;
+    } else if (!exifFocals.empty()) {
+        std::sort(exifFocals.begin(), exifFocals.end());
+        focal35 = exifFocals[exifFocals.size() / 2];
+    }
+
+    auto alOpt = registerLayers(slices, opts.layout, std::nullopt, opts.geometricCorrection, focal35);
+    if (!alOpt) {
+        err = "Photomerge couldn't find enough matching detail between the images";
+        return false;
+    }
+    const Alignment& al = *alOpt;
+
+    std::vector<size_t> placed;
+    std::vector<Placement> placements;
+    std::vector<std::string> failed;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        if (i < al.placements.size() && al.placements[i]) {
+            placed.push_back(i);
+            placements.push_back(*al.placements[i]);
+        } else {
+            failed.push_back(sources[i].name);
+        }
+    }
+    if (placed.size() < 2) {
+        err = "Photomerge couldn't find enough matching detail between the images";
+        return false;
+    }
+
+    double x0 = (std::numeric_limits<double>::max)();
+    double y0 = (std::numeric_limits<double>::max)();
+    double x1 = (std::numeric_limits<double>::lowest)();
+    double y1 = (std::numeric_limits<double>::lowest)();
+    std::vector<std::pair<double, double>> extents;
+    extents.reserve(placed.size());
+    for (size_t k = 0; k < placed.size(); ++k) {
+        const size_t i = placed[k];
+        const auto b = placements[k].bounds(double(sources[i].img.w), double(sources[i].img.h));
+        extents.push_back({b[2] - b[0], b[3] - b[1]});
+        x0 = (std::min)(x0, b[0]);
+        y0 = (std::min)(y0, b[1]);
+        x1 = (std::max)(x1, b[2]);
+        y1 = (std::max)(y1, b[3]);
+    }
+    const double cwF = std::ceil(x1 - x0);
+    const double chF = std::ceil(y1 - y0);
+    if (!std::isfinite(cwF) || !std::isfinite(chF) || cwF <= 0.0 || chF <= 0.0 || cwF > 30000.0 || chF > 30000.0 || cwF * chF > 6.0e8) {
+        err = "the panorama would be too large; try another layout";
+        return false;
+    }
+    const int cw = int(cwF), ch = int(chF);
+    const Rect canvas{0, 0, cw, ch};
+    const std::pair<double, double> offset{-std::floor(x0), -std::floor(y0)};
+
+    std::vector<std::pair<size_t, size_t>> sizes, warpedSizes;
+    sizes.reserve(placed.size());
+    warpedSizes.reserve(placed.size());
+    for (size_t k = 0; k < placed.size(); ++k) {
+        const size_t i = placed[k];
+        sizes.push_back({size_t(sources[i].img.w), size_t(sources[i].img.h)});
+        const size_t ww = size_t((std::min)((std::max)(std::ceil(extents[k].first) + 1.0, 0.0), cwF));
+        const size_t wh = size_t((std::min)((std::max)(std::ceil(extents[k].second) + 1.0, 0.0), chF));
+        warpedSizes.push_back({ww, wh});
+    }
+    const size_t budget = opts.memoryBudget > 0 ? opts.memoryBudget : (size_t(2) << 30);
+    const auto [estNeeded, fixedDuringBands] = estimatePhotomergeMemory(sizes, warpedSizes, size_t(cw), size_t(ch), 3, 4, opts.blend, opts.contentAwareFill);
+    (void)fixedDuringBands;
+    if (estNeeded > budget) {
+        err = "not enough memory for Photomerge: estimated memory exceeds the budget";
+        return false;
+    }
+
+    std::vector<Layer> warped;
+    warped.reserve(placed.size());
+    for (size_t k = 0; k < placed.size(); ++k) {
+        const size_t i = placed[k];
+        const Rect srcRect{0, 0, srcLayers[i].img.w, srcLayers[i].img.h};
+        Layer wLayer;
+        if (!warpPlacedLayer(srcLayers[i], srcRect, {0.0, 0.0}, placements[k], offset, Interp::Bicubic, nullptr, wLayer, err)) {
+            return false;
+        }
+        warped.push_back(std::move(wLayer));
+    }
+
+    Doc doc;
+    doc.w = cw;
+    doc.h = ch;
+    doc.active = 0;
+
+    size_t refPos = 0;
+    for (size_t k = 0; k < placed.size(); ++k) {
+        if (placed[k] == al.reference) { refPos = k; break; }
+    }
+
+    outRes = PhotomergeResult{};
+    if (opts.blend) {
+        const auto order = seamOrder(warped, refPos);
+        BlendGeometry geo;
+        geo.placements = &placements;
+        geo.sizes = &sizes;
+        geo.offset = offset;
+        SeamBlendOpts sopt;
+        sopt.seamless = true;
+        sopt.gains = true;
+        sopt.geometry = opts.vignetteRemoval ? &geo : nullptr;
+        SeamBlendResult sres;
+        if (!seamBlend(warped, canvas, order, sopt, sres, err)) return false;
+        for (size_t k = 0; k < sres.layers.size(); ++k) {
+            sres.layers[k].name = sources[placed[k]].name;
+            doc.layers.push_back(std::move(sres.layers[k]));
+        }
+        outRes.gains = std::move(sres.gains);
+        outRes.vignette = sres.vignette;
+        if (opts.contentAwareFill) {
+            doc.layers.push_back(contentAwareFillComposite(sres.composite, canvas));
+        }
+    } else {
+        for (size_t k = 0; k < warped.size(); ++k) {
+            warped[k].name = sources[placed[k]].name;
+            doc.layers.push_back(std::move(warped[k]));
+        }
+    }
+    doc.active = int(doc.layers.size()) - 1;
+
+    size_t maxSide = 1;
+    for (const auto& s : sources) maxSide = (std::max)(maxSide, size_t((std::max)(s.img.w, s.img.h)));
+    outRes.layout = al.layout;
+    outRes.referenceName = sources[al.reference].name;
+    outRes.focalLength35 = al.focal / double(maxSide) * 36.0;
+    outRes.geometricK1 = al.k1;
+    outRes.rms = al.rms;
+    outRes.pairs = al.pairs;
+    for (size_t i : placed) outRes.placed.push_back(sources[i].name);
+    outRes.failed = std::move(failed);
+    outRes.width = cw;
+    outRes.height = ch;
+    outDoc = std::move(doc);
+    return true;
+}
+
 } // namespace Merge
