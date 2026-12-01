@@ -99,6 +99,15 @@ struct Layer {
     float fillOpacity = 1.0f;                    // Fill: the layer's own pixels only, not its effects
     bool blendInterior = false;                  // Blend Interior Effects as Group
     bool transparencyShapes = true;              // Transparency Shapes Layer
+    // Blending Options > Blend If, after PhotoCraft (crates/doc/src/blend_if.rs): per channel (0 Gray, 1 R, 2 G, 3 B),
+    // This Layer and Underlying Layer ranges as Photoshop stores them: black low, black high, white low, white high
+    // (0..255). Below the black point or above the white point is hidden; across a split point it fades.
+    uint8_t blendIf[4][2][4] = {{{0, 0, 255, 255}, {0, 0, 255, 255}}, {{0, 0, 255, 255}, {0, 0, 255, 255}},
+                                {{0, 0, 255, 255}, {0, 0, 255, 255}}, {{0, 0, 255, 255}, {0, 0, 255, 255}}};
+    bool blendIfDefault() const {
+        for (const auto& ch : blendIf) for (const auto& r : ch) if (r[0] || r[1] || r[2] != 255 || r[3] != 255) return false;
+        return true;
+    }
 };
 
 struct Doc {
@@ -159,7 +168,14 @@ bool layerHasEffects(const Layer& l);            // an enabled effect, and the l
 int effectsMargin(const Layer& l);               // how far its effects reach past its pixels
 // the layer and its effects composited onto buf (float RGBA, straight alpha, over r); cov: a clipped layer's base
 void drawLayerWithEffects(const Layer& l, std::vector<float>& buf, Rect r, const GlobalLight& light, const float* cov);
-void rasterizeLayerStyle(const Doc& d, Layer& l);   // bake its effects (and Fill) into canvas-sized pixels; merges do this too
+void rasterizeLayerStyle(const Doc& d, Layer& l);
+// Blend If (PhotoCraft blend_if.rs / compose composite.rs): how much of a pixel at level v (0..255) a range lets show,
+// a channel value on Blend If's scale, Photoshop's Gray, and how much of a layer's pixel shows over the one beneath
+// (this / under: straight RGBA 0..1, or null where there's nothing)
+float blendIfRangeWeight(const uint8_t r[4], float v);
+float blendIfLevel(float x);
+float blendIfGray(float r, float g, float b);
+float blendIfWeight(const Layer& l, const float* thisPx, const float* underPx);   // bake its effects (and Fill) into canvas-sized pixels; merges do this too
 
 // ---- artboards, after PhotoCraft (crates/engine/src/cmd/artboard_cmds.rs and ui-egui/src/tools/artboard_tool.rs).
 // A board is a group (Doc::artboards[i].groupId) masked to its rect, with a "Background" rectangle at its base.

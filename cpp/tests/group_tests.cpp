@@ -2332,6 +2332,76 @@ static bool artboardGrowCanvasKeepsEverythingAligned() {
            d.ruler[0] == 31 && d.ruler[3] == 14 && d.layers.back().x == 33 && d.layers.back().y == 10;
 }
 
+// ---- Blend If, after PhotoCraft (crates/doc/src/blend_if.rs tests and crates/compose/src/tests.rs blend_if_*)
+static void setRange(uint8_t r[4], int bl, int bh, int wl, int wh) { r[0] = (uint8_t)bl; r[1] = (uint8_t)bh; r[2] = (uint8_t)wl; r[3] = (uint8_t)wh; }
+static bool blendIfRangesWeighAsPhotoshop() {
+    uint8_t full[4], hard[4], split[4];
+    setRange(full, 0, 0, 255, 255); setRange(hard, 50, 50, 200, 200); setRange(split, 0, 100, 155, 255);
+    for (float v : {0.0f, 0.5f, 127.0f, 254.9f, 255.0f}) if (blendIfRangeWeight(full, v) != 1) return false;
+    // full_range_shows_everything, unsplit_points_are_hard_thresholds, split_points_ramp_linearly
+    if (blendIfRangeWeight(hard, 49) != 0 || blendIfRangeWeight(hard, 49.9f) != 0 || blendIfRangeWeight(hard, 50) != 1 ||
+        blendIfRangeWeight(hard, 200) != 1 || blendIfRangeWeight(hard, 200.1f) != 0) return false;
+    if (blendIfRangeWeight(split, 0) != 0 || std::fabs(blendIfRangeWeight(split, 50) - 0.5f) > 1e-6f || blendIfRangeWeight(split, 100) != 1 ||
+        blendIfRangeWeight(split, 155) != 1 || std::fabs(blendIfRangeWeight(split, 205) - 0.5f) > 1e-6f || blendIfRangeWeight(split, 255) != 0) return false;
+    // #9522: Gray is (30 R + 59 G + 11 B) / 100 rounded half down on whole levels
+    if (blendIfGray(255, 0, 0) != 76 || blendIfGray(123, 126, 151) != 128 || blendIfGray(120, 129, 149) != 128) return false;
+    // a level-20 value a few millionths off still counts as 20
+    return blendIfLevel(20.0f / 255.0f - 1e-7f) == 20;
+}
+static Layer solidLayer(const Doc& d, const char* name, Rect r, float red, float green, float blue) {
+    Layer l = emptyLayer(d, name);
+    for (int y = r.y0; y < r.y1; ++y) for (int x = r.x0; x < r.x1; ++x) {
+        uint8_t* p = l.img.at(x, y); p[0] = (uint8_t)std::lround(red * 255); p[1] = (uint8_t)std::lround(green * 255); p[2] = (uint8_t)std::lround(blue * 255); p[3] = 255;
+    }
+    return l;
+}
+static bool blendIfHidesByThisAndUnderlying() {
+    // blend_if_this_layer_hides_by_the_layers_own_value: mid grey under a layer black left, white right
+    Doc d = newDoc(8, 8, true);
+    d.layers.push_back(solidLayer(d, "grey", {0, 0, 8, 8}, 0.5f, 0.5f, 0.5f));
+    Layer bw = solidLayer(d, "bw", {0, 0, 4, 8}, 0, 0, 0);
+    for (int y = 0; y < 8; ++y) for (int x = 4; x < 8; ++x) { uint8_t* p = bw.img.at(x, y); p[0] = p[1] = p[2] = 255; p[3] = 255; }
+    setRange(bw.blendIf[0][0], 50, 50, 255, 255);   // Gray > This Layer: black point at 50 hides the blacks
+    d.layers.push_back(bw);
+    Image out;
+    composite(d, out, {0, 0, 8, 8}, false);
+    if (std::abs(out.at(1, 1)[0] - 128) > 1 || out.at(6, 1)[0] != 255) return false;
+    setRange(d.layers.back().blendIf[0][0], 50, 50, 200, 200);   // white point at 200 hides the whites too
+    composite(d, out, {0, 0, 8, 8}, false);
+    if (std::abs(out.at(6, 1)[0] - 128) > 1) return false;
+    setRange(d.layers.back().blendIf[0][0], 0, 0, 255, 255);
+    if (!d.layers.back().blendIfDefault()) return false;
+    composite(d, out, {0, 0, 8, 8}, false);
+    if (out.at(1, 1)[0] != 0) return false;
+    // blend_if_underlying_layer_hides_by_the_backdrop_value: red only over the darks (white point at 128 Underlying)
+    Doc e = newDoc(8, 8, true);
+    e.layers.push_back(solidLayer(e, "black", {0, 0, 4, 8}, 0, 0, 0));
+    Layer red = solidLayer(e, "red", {0, 0, 8, 8}, 1, 0, 0);
+    setRange(red.blendIf[0][1], 0, 0, 128, 128);
+    e.layers.push_back(red);
+    composite(e, out, {0, 0, 8, 8}, false);
+    if (!(out.at(1, 1)[0] == 255 && out.at(1, 1)[1] == 0) || !(out.at(6, 1)[0] == 255 && out.at(6, 1)[1] == 255)) return false;
+    // blend_if_hard_point_includes_its_own_level (over a part-transparent backdrop too)
+    for (int k = 0; k <= 255; k += 17) {
+        Doc f = newDoc(2, 1, false);
+        Layer under = solidLayer(f, "under", {0, 0, 2, 1}, k / 255.0f, k / 255.0f, k / 255.0f);
+        for (int x = 0; x < 2; ++x) under.img.at(x, 0)[3] = 184;
+        f.layers.push_back(under);
+        Layer top = solidLayer(f, "top", {0, 0, 2, 1}, 1, 0, 0);
+        setRange(top.blendIf[1][1], k, k, 255, 255);
+        f.layers.push_back(top);
+        composite(f, out, {0, 0, 2, 1}, false);
+        if (!(out.at(0, 0)[0] == 255 && out.at(0, 0)[1] == 0 && out.at(0, 0)[3] == 255)) return false;
+    }
+    // saved and read back
+    std::string err;
+    const std::string path = (std::filesystem::temp_directory_path() / "chimera-blendif.chimera").u8string();
+    Doc back;
+    if (!saveProject(e, path, err) || !openDoc(path, back, err)) return false;
+    std::filesystem::remove(std::filesystem::u8path(path));
+    return memcmp(back.layers.back().blendIf, e.layers.back().blendIf, 32) == 0 && back.layers.front().blendIfDefault();
+}
+
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -2465,6 +2535,8 @@ int runSelfTests() {
         {"layer style glows, shadows, noise and satin match Photoshop's readings", LayerFxTests::glowsShadowsAndSatin},
         {"layer style inside Stroke Emboss blends with the layer", LayerFxTests::strokeEmbossCountsInside},
         {"layer style stack composites: shadow, Fill 0 % stroke, overlay, switch, round trip", LayerFxTests::compositesOverBackdrop},
+        {"Blend If ranges, Gray and levels weigh as Photoshop", blendIfRangesWeighAsPhotoshop},
+        {"Blend If hides by This Layer and Underlying Layer, hard points inclusive, saved", blendIfHidesByThisAndUnderlying},
     };
     int total = (int)(sizeof(tests) / sizeof(tests[0]));
     int failed = 0;

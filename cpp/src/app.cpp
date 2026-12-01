@@ -6121,6 +6121,7 @@ static std::string layerStyleText(const Layer& l) {
     std::string s = std::to_string(l.effectsOn) + " " + std::to_string(l.fillOpacity) + " " + std::to_string(l.blendInterior) + " " +
                     std::to_string(l.transparencyShapes) + " " + std::to_string(l.blend) + " " + std::to_string(l.opacity) + "\n";
     for (const LayerEffect& e : l.effects) s += e.save() + "\n";
+    s.append((const char*)&l.blendIf[0][0][0], 32);
     return s;
 }
 static void ensureBuiltinPatterns() {   // the built-in ones: checks, stripes, dots, bricks
@@ -6354,6 +6355,67 @@ static bool lsEffectControls(LayerEffect& e) {
     if (ImGui::Button("Reset to Default")) { const bool on = e.enabled; e = defaultEffect(e.kind); e.enabled = on; ed = true; }
     return ed;
 }
+// Blend If's bar (after PhotoCraft dialogs/layer_style.rs blend_if): a gradient with the black point and the white
+// point as triangles; drag one, or Alt-drag to split it into two halves (between them the layer fades)
+static int lsBifHandle = -1;   // 0 black low, 1 black high, 2 white low, 3 white high, 4 both black, 5 both white
+static bool lsBlendIfBar(const char* id, uint8_t r[4], int channel) {
+    const float w = 300, h = 14, pad = 8;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 ends[4][2] = {{IM_COL32(0, 0, 0, 255), IM_COL32(255, 255, 255, 255)}, {IM_COL32(0, 0, 0, 255), IM_COL32(255, 0, 0, 255)},
+                              {IM_COL32(0, 0, 0, 255), IM_COL32(0, 255, 0, 255)}, {IM_COL32(0, 0, 0, 255), IM_COL32(0, 0, 255, 255)}};
+    dl->AddRectFilledMultiColor(ImVec2(p.x + pad, p.y), ImVec2(p.x + pad + w, p.y + h), ends[channel][0], ends[channel][1], ends[channel][1], ends[channel][0]);
+    dl->AddRect(ImVec2(p.x + pad, p.y), ImVec2(p.x + pad + w, p.y + h), C_LINE);
+    auto xOf = [&](float v) { return p.x + pad + v / 255.0f * w; };
+    // the triangles under the bar: a split point shows as two half triangles
+    auto tri = [&](float v, ImU32 fill, int half) {   // half: 0 whole, -1 left half, 1 right half
+        const float x = xOf(v), y = p.y + h + 1;
+        const ImVec2 a(x, y), b(half > 0 ? x : x - 6, y + 10), c(half < 0 ? x : x + 6, y + 10);
+        dl->AddTriangleFilled(a, b, c, fill);
+        dl->AddTriangle(a, b, c, C_PINK);
+    };
+    const ImU32 dark = IM_COL32(20, 20, 20, 255), light = IM_COL32(240, 240, 240, 255);
+    if (r[0] == r[1]) tri(r[0], dark, 0); else { tri(r[0], dark, -1); tri(r[1], dark, 1); }
+    if (r[2] == r[3]) tri(r[2], light, 0); else { tri(r[2], light, -1); tri(r[3], light, 1); }
+    ImGui::SetCursorScreenPos(p);
+    ImGui::InvisibleButton(id, ImVec2(w + 2 * pad, h + 13));
+    bool changed = false;
+    const ImGuiIO& io = ImGui::GetIO();
+    const float v = std::clamp((io.MousePos.x - p.x - pad) / w * 255.0f, 0.0f, 255.0f);
+    if (ImGui::IsItemActivated()) {
+        const float black = (r[0] + r[1]) * 0.5f, white = (r[2] + r[3]) * 0.5f;
+        const bool isBlack = std::fabs(v - black) <= std::fabs(v - white) && !(r[0] == 255 && r[2] == 255);
+        const int lo = isBlack ? 0 : 2;
+        if (r[lo] != r[lo + 1]) lsBifHandle = lo + (std::fabs(v - r[lo]) <= std::fabs(v - r[lo + 1]) ? 0 : 1);   // a split point: the nearer half
+        else if (io.KeyAlt) lsBifHandle = lo + (v < r[lo] ? 0 : 1);                                               // Alt: split it
+        else lsBifHandle = isBlack ? 4 : 5;
+    }
+    if (ImGui::IsItemActive() && lsBifHandle >= 0) {
+        const uint8_t n = (uint8_t)std::lround(v);
+        uint8_t q[4] = {r[0], r[1], r[2], r[3]};
+        switch (lsBifHandle) {
+        case 4: q[0] = q[1] = n; break;
+        case 5: q[2] = q[3] = n; break;
+        default: q[lsBifHandle] = n; break;
+        }
+        // the black point stays left of the white point, each low half left of its high half
+        if (lsBifHandle == 0 || lsBifHandle == 4) q[0] = std::min(q[0], q[2]);
+        if (lsBifHandle == 1 || lsBifHandle == 4) q[1] = std::min(q[1], q[2]);
+        if (lsBifHandle == 2 || lsBifHandle == 5) q[2] = std::max(q[2], q[1]);
+        if (lsBifHandle == 3 || lsBifHandle == 5) q[3] = std::max(q[3], q[1]);
+        if (q[0] > q[1]) std::swap(q[0], q[1]);
+        if (q[2] > q[3]) std::swap(q[2], q[3]);
+        if (memcmp(q, r, 4)) { memcpy(r, q, 4); changed = true; }
+    }
+    if (ImGui::IsItemDeactivated()) lsBifHandle = -1;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drag the black or white point; Alt-drag splits it so the layer fades between the halves");
+    ImGui::SameLine(0, 10);
+    char txt[48];
+    if (r[0] == r[1] && r[2] == r[3]) snprintf(txt, sizeof txt, "%d  %d", r[0], r[2]);
+    else snprintf(txt, sizeof txt, "%d/%d  %d/%d", r[0], r[1], r[2], r[3]);
+    ImGui::TextUnformatted(txt);
+    return changed;
+}
 static void drawLayerStyle() {
     syncFxPatterns();
     if (lsAsk) {
@@ -6425,6 +6487,17 @@ static void drawLayerStyle() {
         ed |= ImGui::Checkbox("Blend Interior Effects as Group", &l.blendInterior);
         ed |= ImGui::Checkbox("Transparency Shapes Layer", &l.transparencyShapes);
         ed |= ImGui::Checkbox("Show Effects", &l.effectsOn);
+        ImGui::Spacing(); ImGui::Separator();
+        static int bifChannel = 0;
+        static const char* channels[] = {"Gray", "Red", "Green", "Blue"};
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Blend If"); ImGui::SameLine(0, 5);
+        ImGui::SetNextItemWidth(120); ImGui::Combo("##bifChannel", &bifChannel, channels, 4);
+        ImGui::SameLine(0, 10);
+        if (ImGui::SmallButton("Reset##bif")) { for (auto& ch : l.blendIf) for (auto& rr : ch) { rr[0] = rr[1] = 0; rr[2] = rr[3] = 255; } ed = true; }
+        ImGui::TextUnformatted("This Layer");
+        ed |= lsBlendIfBar("##bifThis", l.blendIf[bifChannel][0], bifChannel);
+        ImGui::TextUnformatted("Underlying Layer");
+        ed |= lsBlendIfBar("##bifUnder", l.blendIf[bifChannel][1], bifChannel);
         ImGui::Spacing();
         ImGui::TextUnformatted("Global Light");
         ImGui::SetNextItemWidth(220); ed |= sliderF("Angle##global", &doc.light.angle, -180, 180, "%.0f deg");
@@ -9859,7 +9932,7 @@ void script(const std::string& what) {
         changed();
         return;
     }
-    if (what == "layer-style" || what == "layer-style-dialog") {
+    if (what == "layer-style" || what == "layer-style-dialog" || what == "layer-style-blending") {
         // after PhotoCraft's layer style dialog: four shapes over a mid grey, each with a different stack (drop shadow +
         // inner bevel, outer glow + stroke, gradient overlay + satin + inner shadow, emboss + pattern overlay), saved and
         // read back; -dialog opens Layer Style on the first with Bevel & Emboss picked
@@ -9904,6 +9977,7 @@ void script(const std::string& what) {
         const bool shadow = under[0] < 120;
         fprintf(stderr, "layer-style: %s; saved=%d same settings=%d same pixels=%d shadow=%d\n", saved && same && pixels && shadow ? "passed" : "failed", saved, same, pixels, shadow);
         if (what == "layer-style-dialog") { doc.active = 1; openLayerStyle(FX_BEVEL); }
+        if (what == "layer-style-blending") { doc.active = 1; doc.layers[1].blendIf[0][1][2] = 150; doc.layers[1].blendIf[0][1][3] = 220; changed(); openLayerStyle(-1); }
         changed();
         return;
     }

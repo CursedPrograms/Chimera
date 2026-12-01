@@ -700,6 +700,72 @@ void expandToCanvas(Doc& d, Layer& l) {
     l.x = x0; l.y = y0;
 }
 
+// ---- Blend If, after PhotoCraft (crates/doc/src/blend_if.rs BlendRange::weight, crates/compose/src/composite.rs)
+float blendIfRangeWeight(const uint8_t r[4], float v) {
+    auto ramp = [](float lo, float hi, float x) { return hi <= lo ? (x >= lo ? 1.0f : 0.0f) : std::clamp((x - lo) / (hi - lo), 0.0f, 1.0f); };
+    const float lo = ramp(r[0], r[1], v);
+    // mirrored for the white point: 1 at or below its low half, 0 above its high half
+    const float hi = ramp(255.0f - r[3], 255.0f - r[2], 255.0f - v);
+    return lo * hi;
+}
+// a channel value on Blend If's 0..255 scale: Photoshop compares at 16-bit precision, so a value on a whole level's
+// step is exactly that level (which also absorbs compositing's few millionths of drift)
+float blendIfLevel(float x) {
+    x = std::clamp(x, 0.0f, 1.0f);
+    const float v = x * 255.0f, level = std::round(v);
+    return std::round(x * 32768.0f) == std::round(level * 32768.0f / 255.0f) ? level : v;
+}
+// Photoshop's Gray: (30 R + 59 G + 11 B) / 100, rounded half down on whole levels
+float blendIfGray(float r, float g, float b) {
+    const float sum = 30 * r + 59 * g + 11 * b;
+    if (r == std::floor(r) && g == std::floor(g) && b == std::floor(b)) return std::floor((sum + 49) / 100);
+    return sum / 100;
+}
+float blendIfWeight(const Layer& l, const float* thisPx, const float* underPx) {
+    float k = 1;
+    const float* sides[2] = {thisPx, underPx};
+    for (int side = 0; side < 2; ++side) {
+        const float* p = sides[side];
+        if (!p) continue;
+        const float v[3] = {blendIfLevel(p[0]), blendIfLevel(p[1]), blendIfLevel(p[2])};
+        k *= blendIfRangeWeight(l.blendIf[0][side], blendIfGray(v[0], v[1], v[2]));
+        for (int c = 0; c < 3; ++c) k *= blendIfRangeWeight(l.blendIf[c + 1][side], v[c]);
+        if (k <= 0) return 0;
+    }
+    return k;
+}
+// the layer's Blend If on a finished composite: buf (the backdrop with the layer drawn) mixed back towards before
+// (without it) where the ranges hide the layer. "This Layer" is the layer's own colour; an adjustment layer is
+// judged by its result at full strength
+static void applyBlendIf(const Layer& l, const std::vector<float>& before, std::vector<float>& buf, Rect r) {
+    const int rw = r.x1 - r.x0;
+    AdjPrepared* prep = l.isAdjust() ? adjPrepare(l.adj) : nullptr;
+    for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x) {
+            const size_t i = ((size_t)(y - r.y0) * rw + (x - r.x0)) * 4;
+            const float* b = &before[i];
+            float* p = &buf[i];
+            float own[4];
+            const float* thisPx = nullptr;
+            if (l.isAdjust()) {
+                if (b[3] > 0) { own[0] = b[0]; own[1] = b[1]; own[2] = b[2]; own[3] = 1; adjApply(l.adj, prep, own, x, y); thisPx = own; }
+            } else {
+                const int lx = x - l.x, ly = y - l.y;
+                if (lx >= 0 && ly >= 0 && lx < l.img.w && ly < l.img.h) {
+                    const uint8_t* q = l.img.at(lx, ly);
+                    if (q[3]) { own[0] = q[0] / 255.0f; own[1] = q[1] / 255.0f; own[2] = q[2] / 255.0f; own[3] = q[3] / 255.0f; thisPx = own; }
+                }
+            }
+            const float k = blendIfWeight(l, thisPx, b[3] > 0 ? b : nullptr);
+            if (k >= 1) continue;
+            const float a = b[3] + (p[3] - b[3]) * k;
+            if (a <= 0) { p[0] = p[1] = p[2] = p[3] = 0; continue; }
+            for (int c = 0; c < 3; ++c) p[c] = std::clamp((b[c] * b[3] + (p[c] * p[3] - b[c] * b[3]) * k) / a, 0.0f, 1.0f);
+            p[3] = a;
+        }
+    if (prep) adjFree(prep);
+}
+
 // one layer onto a float RGBA buffer covering the rect r (row length r.x1 - r.x0)
 static void drawLayer(const Layer& l, std::vector<float>& buf, Rect r, int mode, float opacity, const float* cov = nullptr) {
     const int lx0 = std::max(r.x0, l.x), ly0 = std::max(r.y0, l.y);
@@ -802,9 +868,12 @@ static void compositeFlat(const Doc& d, Image& out, Rect r, bool showMask, bool 
                 p[3] = alpha;
             }
         }
+        std::vector<float> beforeBlendIf;
+        if (!l.blendIfDefault()) beforeBlendIf = buf;
         if (l.isAdjust()) drawAdjust(l, buf, r, l.blend, l.opacity, c);
         else if (layerHasEffects(l)) drawLayerWithEffects(l, buf, r, d.light, c);   // its layer style (layerfx.cpp)
         else drawLayer(l, buf, r, l.blend, l.opacity * std::clamp(l.fillOpacity, 0.0f, 1.0f), c);
+        if (!beforeBlendIf.empty()) applyBlendIf(l, beforeBlendIf, buf, r);
         if (startsClipBase) clipFloor = buf;
         if (i == 0 && !isolated) floor = buf;
     }
@@ -1250,6 +1319,13 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                     }
                 }
             }
+            if (r.ok && r.i < b.size()) {
+                if (r.i + 8 > b.size() || memcmp(b.data() + r.i, "BIF1", 4)) { err = "The project has an unknown extension"; return false; }
+                r.i += 4;
+                const uint32_t count = r.u32();
+                if (count != n.layers.size() || r.i + (size_t)count * 32 > b.size()) r.ok = false;
+                for (uint32_t i = 0; i < count && r.ok; ++i) { memcpy(&n.layers[i].blendIf[0][0][0], b.data() + r.i, 32); r.i += 32; }
+            }
             for (const LayerGroup& g : n.groups) {
                 if (g.stackIndex < 0 || g.stackIndex > (int)n.layers.size()) { r.ok = false; break; }
                 int parent = g.parentId;
@@ -1418,6 +1494,10 @@ bool saveProject(const Doc& d, const std::string& path, std::string& err) {
         putU32(o, (uint32_t)l.effects.size());
         for (const LayerEffect& e : l.effects) { const std::string t = e.save(); putBytes(o, (const uint8_t*)t.data(), t.size()); }
     }
+    // Blend If: 32 bytes per layer (Gray, R, G, B x This / Underlying x black low, black high, white low, white high)
+    o.insert(o.end(), {'B', 'I', 'F', '1'});
+    putU32(o, (uint32_t)d.layers.size());
+    for (const Layer& l : d.layers) o.insert(o.end(), &l.blendIf[0][0][0], &l.blendIf[0][0][0] + 32);
     if (!writeFile(path, o)) { err = "Can't write " + path; return false; }
     return true;
 }
