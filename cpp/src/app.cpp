@@ -5272,6 +5272,27 @@ bool dragPenOutHandle(Knot& knot, float x, float y, bool standardPen, bool altHe
     return false;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen.rs pen_grab_handle)
+bool penHandleAt(const Knot& knot, float x, float y, float zoom, bool& incoming) {
+    if (knot.ox == knot.ax && knot.oy == knot.ay) return false;
+    const float tolerance = 6.0f / std::max(zoom, 0.01f);
+    const float anchorDistance = std::hypot(knot.ax - x, knot.ay - y);
+    const float incomingDistance = std::hypot(knot.ix - x, knot.iy - y);
+    const float outgoingDistance = std::hypot(knot.ox - x, knot.oy - y);
+    const bool incomingHit = (knot.ix != knot.ax || knot.iy != knot.ay) &&
+                             incomingDistance < tolerance && incomingDistance < anchorDistance;
+    const bool outgoingHit = outgoingDistance < tolerance && outgoingDistance < anchorDistance;
+    if (outgoingHit && outgoingDistance <= incomingDistance) {
+        incoming = false;
+        return true;
+    }
+    if (incomingHit) {
+        incoming = true;
+        return true;
+    }
+    return false;
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee)
 std::vector<std::array<int, 2>> pathAnchorsInRect(const BezierPath& path, float x0, float y0, float x1, float y1) {
     std::vector<std::array<int, 2>> anchors;
@@ -7263,6 +7284,19 @@ static void canvasInput() {
                         }
                         changed();
                         if (action == App::AUTO_ANCHOR_DELETED) dragging = false;
+                        break;
+                    }
+                }
+                if (pm == PN_PEN && io.KeyAlt && penSub >= 0 && penSub < (int)activePath.size() &&
+                    !activePath[penSub].knots.empty()) {
+                    Subpath& sp = activePath[penSub];
+                    bool incoming = false;
+                    if (App::penHandleAt(sp.knots.back(), c.x, c.y, zoom, incoming)) {
+                        const int last = (int)sp.knots.size() - 1;
+                        remember("Pen");
+                        sp.knots[last].smooth = false;
+                        penGrabSub = penSub; penGrabKnot = last; penGrabPart = incoming ? 1 : 2;
+                        changed();
                         break;
                     }
                 }

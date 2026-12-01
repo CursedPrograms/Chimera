@@ -883,6 +883,19 @@ static bool penAltBreaksTheOutHandleWithoutMovingTheIncomingCurve() {
            linked.ix == 5 && linked.iy == 0 && linked.smooth;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen.rs pen_grab_handle)
+static bool penAltGrabsTheLastAnchorHandlesIndependently() {
+    Knot knot; knot.ax = 100; knot.ay = 20; knot.ix = 80; knot.iy = 0;
+    knot.ox = 120; knot.oy = 40; knot.smooth = true;
+    bool incoming = false;
+    if (!App::penHandleAt(knot, 80, 0, 1, incoming) || !incoming ||
+        !App::penHandleAt(knot, 120, 40, 1, incoming) || incoming) return false;
+    if (App::penHandleAt(knot, 114, 40, 1, incoming) || App::penHandleAt(knot, 100, 20, 1, incoming))
+        return false;
+    knot.ox = knot.ax; knot.oy = knot.ay;
+    return !App::penHandleAt(knot, 80, 0, 1, incoming);
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/anchor_tools.rs pen_auto)
 static bool penAutoAddDeleteEditsSegmentsAndInteriorAnchors() {
     BezierPath path = rectangularPath(10, 10, 30, 30);
@@ -3525,6 +3538,7 @@ int runSelfTests() {
         {"Freeform Pen fits curves and applies close tolerance", freeformPenFitsCurvesAndUsesPhotoShopCloseTolerance},
         {"Pen Rubber Band preview defaults off without hiding other pens", penRubberBandPreviewDefaultsOffAndLeavesOtherPensOn},
         {"Pen Alt breaks the outgoing handle", penAltBreaksTheOutHandleWithoutMovingTheIncomingCurve},
+        {"Pen Alt grabs the last anchor's handles independently", penAltGrabsTheLastAnchorHandlesIndependently},
         {"Pen Auto Add/Delete edits segments and interior anchors", penAutoAddDeleteEditsSegmentsAndInteriorAnchors},
         {"Pen resumes open paths from either endpoint", penResumesOpenPathsFromEitherEndpoint},
         {"Curvature Pen uses chordal handles and reflows", curvaturePenUsesChordalHandlesAndReflowsTheLoop},

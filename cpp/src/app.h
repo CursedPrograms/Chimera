@@ -53,6 +53,7 @@ bool stepPenFinishHistory(Doc& doc, History& history, std::vector<PenFinishRecor
 bool fitFreeformPenPath(const std::vector<std::array<double, 2>>& points, float zoom, double tolerance, Subpath& result);
 bool penPreviewLineVisible(bool standardPen, bool rubberBandEnabled);
 bool dragPenOutHandle(Knot& knot, float x, float y, bool standardPen, bool altHeld, bool alreadyBroken, bool forceLinked);
+bool penHandleAt(const Knot& knot, float x, float y, float zoom, bool& incoming);
 enum AutoAnchorEdit { AUTO_ANCHOR_NONE, AUTO_ANCHOR_ADDED, AUTO_ANCHOR_DELETED };
 AutoAnchorEdit autoAddDeletePathAnchor(BezierPath& path, float x, float y, float zoom, bool enabled, bool shiftHeld,
                                        int& affectedSubpath, int& affectedKnot);
