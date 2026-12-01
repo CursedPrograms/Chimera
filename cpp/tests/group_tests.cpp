@@ -673,6 +673,26 @@ static bool penAltBreaksTheOutHandleWithoutMovingTheIncomingCurve() {
            linked.ix == 5 && linked.iy == 0 && linked.smooth;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/anchor_tools.rs pen_auto)
+static bool penAutoAddDeleteEditsSegmentsAndInteriorAnchors() {
+    BezierPath path = rectangularPath(10, 10, 30, 30);
+    int sub = -1, knot = -1;
+    if (App::autoAddDeletePathAnchor(path, 20, 10, 1, true, false, sub, knot) != App::AUTO_ANCHOR_ADDED ||
+        sub != 0 || knot != 1 || path[0].knots.size() != 5 || !path[0].knots[1].smooth ||
+        path[0].knots[1].ax != 20 || path[0].knots[1].ay != 10) return false;
+    if (App::autoAddDeletePathAnchor(path, 20, 10, 1, true, false, sub, knot) != App::AUTO_ANCHOR_DELETED ||
+        sub != 0 || knot != 1 || path[0].knots.size() != 4) return false;
+    const BezierPath unchanged = path;
+    if (App::autoAddDeletePathAnchor(path, 20, 10, 1, false, false, sub, knot) != App::AUTO_ANCHOR_NONE ||
+        path[0].knots.size() != unchanged[0].knots.size() ||
+        App::autoAddDeletePathAnchor(path, 20, 10, 1, true, true, sub, knot) != App::AUTO_ANCHOR_NONE ||
+        path[0].knots.size() != unchanged[0].knots.size()) return false;
+    BezierPath open = rectangularPath(10, 10, 30, 30);
+    open[0].closed = false;
+    return App::autoAddDeletePathAnchor(open, 10, 10, 1, true, false, sub, knot) == App::AUTO_ANCHOR_NONE &&
+           open[0].knots.size() == 4;
+}
+
 // after PhotoCraft (crates/vector/src/trace.rs corners_have_bounded_work_for_many_tiny_segments)
 static bool pathCornerDetectionWorkIsBounded() {
     std::vector<VectorTrace::Point> points;
@@ -3180,6 +3200,7 @@ int runSelfTests() {
         {"Freeform Pen fits curves and applies close tolerance", freeformPenFitsCurvesAndUsesPhotoShopCloseTolerance},
         {"Pen Rubber Band preview defaults off without hiding other pens", penRubberBandPreviewDefaultsOffAndLeavesOtherPensOn},
         {"Pen Alt breaks the outgoing handle", penAltBreaksTheOutHandleWithoutMovingTheIncomingCurve},
+        {"Pen Auto Add/Delete edits segments and interior anchors", penAutoAddDeleteEditsSegmentsAndInteriorAnchors},
         {"path corner detection has bounded work", pathCornerDetectionWorkIsBounded},
         {"path tracing rejects invalid masks", pathContoursRejectInvalidMasks},
         {"deep knockout uses the Background floor", deepKnockoutUsesBackgroundFloor},

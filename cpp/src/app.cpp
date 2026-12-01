@@ -3468,6 +3468,7 @@ static std::vector<float> penFree;      // the Freeform Pen's points as it's dra
 static float penStrokeWidth = 4;
 static float penCurveFit = 2;
 static bool penRubberBand = false;
+static bool penAutoAddDelete = true;
 static bool penOptionsScriptOpen = false;
 static int penPathOperation = PATH_COMBINE;
 static float penMergeTolerance = 0.1f;
@@ -3525,22 +3526,25 @@ static void smoothKnot(Subpath& sp, int i) {
 }
 static void smoothAll(Subpath& sp) { for (int i = 0; i < (int)sp.knots.size(); ++i) smoothKnot(sp, i); }
 // what's under the mouse: an anchor or a handle (part 0/1/2), within px screen pixels
-static bool penHit(ImVec2 c, float px, int& sub, int& knot, int& part, bool handles) {
-    for (int s2 = (int)doc.workPath.size() - 1; s2 >= 0; --s2)
-        for (int k = 0; k < (int)doc.workPath[s2].knots.size(); ++k) {
-            const Knot& kn = doc.workPath[s2].knots[k];
+static bool penHit(const BezierPath& path, ImVec2 c, float px, float viewZoom, int& sub, int& knot, int& part, bool handles) {
+    for (int s2 = (int)path.size() - 1; s2 >= 0; --s2)
+        for (int k = 0; k < (int)path[s2].knots.size(); ++k) {
+            const Knot& kn = path[s2].knots[k];
             const float pts[3][2] = {{kn.ax, kn.ay}, {kn.ix, kn.iy}, {kn.ox, kn.oy}};
             for (int q = handles ? 2 : 0; q >= 0; --q)
-                if (std::hypot(pts[q][0] - c.x, pts[q][1] - c.y) * zoom <= px) { sub = s2; knot = k; part = q; return true; }
+                if (std::hypot(pts[q][0] - c.x, pts[q][1] - c.y) * viewZoom <= px) { sub = s2; knot = k; part = q; return true; }
         }
     return false;
 }
+static bool penHit(ImVec2 c, float px, int& sub, int& knot, int& part, bool handles) {
+    return penHit(doc.workPath, c, px, zoom, sub, knot, part, handles);
+}
 // the nearest point on a segment of the path: its subpath, the segment (from knot i) and t along it
-static bool penNearSegment(ImVec2 c, float px, int& sub, int& seg, float& tOut) {
-    float best = px / std::max(zoom, 1e-3f);
+static bool penNearSegment(const BezierPath& path, ImVec2 c, float px, float viewZoom, int& sub, int& seg, float& tOut) {
+    float best = px / std::max(viewZoom, 1e-3f);
     bool found = false;
-    for (int s2 = 0; s2 < (int)doc.workPath.size(); ++s2) {
-        const Subpath& sp = doc.workPath[s2];
+    for (int s2 = 0; s2 < (int)path.size(); ++s2) {
+        const Subpath& sp = path[s2];
         const int n = (int)sp.knots.size(), segs = sp.closed ? n : n - 1;
         for (int i = 0; i < segs; ++i) {
             const Knot& a = sp.knots[i]; const Knot& b = sp.knots[(i + 1) % n];
@@ -3555,6 +3559,9 @@ static bool penNearSegment(ImVec2 c, float px, int& sub, int& seg, float& tOut) 
     }
     return found;
 }
+static bool penNearSegment(ImVec2 c, float px, int& sub, int& seg, float& tOut) {
+    return penNearSegment(doc.workPath, c, px, zoom, sub, seg, tOut);
+}
 // a knot put in at t along segment i (de Casteljau: the curve keeps its shape)
 static void penSplit(Subpath& sp, int i, float t) {
     const int n = (int)sp.knots.size();
@@ -3565,6 +3572,31 @@ static void penSplit(Subpath& sp, int i, float t) {
     Knot m; m.ax = L(p012x, p123x); m.ay = L(p012y, p123y); m.ix = p012x; m.iy = p012y; m.ox = p123x; m.oy = p123y; m.smooth = true;
     a.ox = p01x; a.oy = p01y; b.ix = p23x; b.iy = p23y;
     sp.knots.insert(sp.knots.begin() + i + 1, m);
+}
+// after PhotoCraft (crates/ui-egui/src/tools/anchor_tools.rs pen_auto)
+AutoAnchorEdit autoAddDeletePathAnchor(BezierPath& path, float x, float y, float viewZoom, bool enabled, bool shiftHeld,
+                                       int& affectedSubpath, int& affectedKnot) {
+    affectedSubpath = affectedKnot = -1;
+    if (!enabled || shiftHeld || !std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(viewZoom) || viewZoom <= 0) return AUTO_ANCHOR_NONE;
+    int sub = -1, knot = -1, part = 0;
+    if (penHit(path, ImVec2(x, y), 8, viewZoom, sub, knot, part, false)) {
+        Subpath& target = path[sub];
+        if (!target.closed && (knot == 0 || knot + 1 == (int)target.knots.size())) return AUTO_ANCHOR_NONE;
+        affectedSubpath = sub;
+        affectedKnot = knot;
+        target.knots.erase(target.knots.begin() + knot);
+        if (target.knots.empty()) path.erase(path.begin() + sub);
+        else if (target.knots.size() < 3) target.closed = false;
+        return AUTO_ANCHOR_DELETED;
+    }
+    int segment = -1;
+    float t = 0;
+    if (!penNearSegment(path, ImVec2(x, y), 8, viewZoom, sub, segment, t)) return AUTO_ANCHOR_NONE;
+    penSplit(path[sub], segment, t);
+    affectedSubpath = sub;
+    affectedKnot = segment + 1;
+    return AUTO_ANCHOR_ADDED;
 }
 static std::vector<uint8_t> pathSelection(const BezierPath& path, int width, int height) {
     std::vector<float> cov; pathCoverage(path, width, height, cov);
@@ -5927,7 +5959,31 @@ static void canvasInput() {
                     if (sp.knots.size() >= 2 && std::hypot(sp.knots[0].ax - c.x, sp.knots[0].ay - c.y) * zoom <= 8) {   // on the first: closed
                         remember("Close Path"); sp.closed = true; if (pm == PN_CURVE) smoothAll(sp); penSub = -1; dragging = false; changed(); break;
                     }
-                } else if (penHit(c, 7, sb, kn, part, false)) {   // on an existing anchor with nothing open: drag it
+                }
+                if (pm == PN_PEN && !io.KeyAlt && !io.KeyCtrl) {
+                    BezierPath edited = doc.workPath;
+                    int affectedSubpath = -1, affectedKnot = -1;
+                    const AutoAnchorEdit action = App::autoAddDeletePathAnchor(
+                        edited, c.x, c.y, zoom, penAutoAddDelete, io.KeyShift, affectedSubpath, affectedKnot);
+                    if (action != App::AUTO_ANCHOR_NONE) {
+                        const size_t oldCount = doc.workPath.size();
+                        remember(action == App::AUTO_ANCHOR_ADDED ? "Add Anchor Point" : "Delete Anchor Point");
+                        doc.workPath = std::move(edited);
+                        if (action == App::AUTO_ANCHOR_DELETED && doc.workPath.size() < oldCount) {
+                            if (penSub == affectedSubpath) penSub = -1;
+                            else if (penSub > affectedSubpath) --penSub;
+                        }
+                        if (action == App::AUTO_ANCHOR_ADDED) {
+                            penGrabSub = affectedSubpath;
+                            penGrabKnot = affectedKnot;
+                            penGrabPart = 0;
+                        }
+                        changed();
+                        if (action == App::AUTO_ANCHOR_DELETED) dragging = false;
+                        break;
+                    }
+                }
+                if (penHit(c, 7, sb, kn, part, false)) {   // on an existing anchor with nothing open: drag it
                     remember("Move Anchor"); penGrabSub = sb; penGrabKnot = kn; penGrabPart = 0; break;
                 }
                 remember(pm == PN_CURVE ? "Curvature Pen" : "Pen");
@@ -9035,6 +9091,8 @@ static void optionsBar() {
                 ImGui::Checkbox("Rubber Band", &penRubberBand);
                 ImGui::EndPopup();
             }
+            ImGui::SameLine(0, 6);
+            ImGui::Checkbox("Auto Add/Delete", &penAutoAddDelete);
         }
         size_t componentCount = 0;
         bool closedComponents = true;
