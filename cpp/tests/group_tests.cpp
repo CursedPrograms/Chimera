@@ -693,6 +693,35 @@ static bool penAutoAddDeleteEditsSegmentsAndInteriorAnchors() {
            open[0].knots.size() == 4;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen.rs resume_at, resumed)
+static bool penResumesOpenPathsFromEitherEndpoint() {
+    BezierPath path = rectangularPath(10, 10, 30, 30);
+    path[0].closed = false;
+    Subpath second = path[0];
+    for (Knot& knot : second.knots) {
+        knot.ax += 100; knot.ix += 100; knot.ox += 100;
+    }
+    path.push_back(second);
+    int sub = -1;
+    bool reverse = false;
+    if (!App::findOpenPathEndpoint(path, 111, 10, 1, sub, reverse) || sub != 1 || !reverse) return false;
+    if (!App::findOpenPathEndpoint(path, 10, 30, 1, sub, reverse) || sub != 0 || reverse) return false;
+    if (App::findOpenPathEndpoint(path, 1000, 1000, 1, sub, reverse)) return false;
+    const Subpath original = path[1];
+    App::reversePathSubpath(path[1]);
+    if (path[1].knots.size() != original.knots.size()) return false;
+    for (size_t i = 0; i < original.knots.size(); ++i) {
+        const Knot& before = original.knots[original.knots.size() - 1 - i];
+        const Knot& after = path[1].knots[i];
+        if (after.ax != before.ax || after.ay != before.ay ||
+            after.ix != before.ox || after.iy != before.oy ||
+            after.ox != before.ix || after.oy != before.iy) return false;
+    }
+    path[0].closed = true;
+    return !App::findOpenPathEndpoint(path, 10, 10, 1, sub, reverse) &&
+           App::findOpenPathEndpoint(path, 110, 30, 1, sub, reverse) && sub == 1 && reverse;
+}
+
 // after PhotoCraft (crates/vector/src/trace.rs corners_have_bounded_work_for_many_tiny_segments)
 static bool pathCornerDetectionWorkIsBounded() {
     std::vector<VectorTrace::Point> points;
@@ -3201,6 +3230,7 @@ int runSelfTests() {
         {"Pen Rubber Band preview defaults off without hiding other pens", penRubberBandPreviewDefaultsOffAndLeavesOtherPensOn},
         {"Pen Alt breaks the outgoing handle", penAltBreaksTheOutHandleWithoutMovingTheIncomingCurve},
         {"Pen Auto Add/Delete edits segments and interior anchors", penAutoAddDeleteEditsSegmentsAndInteriorAnchors},
+        {"Pen resumes open paths from either endpoint", penResumesOpenPathsFromEitherEndpoint},
         {"path corner detection has bounded work", pathCornerDetectionWorkIsBounded},
         {"path tracing rejects invalid masks", pathContoursRejectInvalidMasks},
         {"deep knockout uses the Background floor", deepKnockoutUsesBackgroundFloor},

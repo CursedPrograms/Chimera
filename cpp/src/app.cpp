@@ -3598,6 +3598,37 @@ AutoAnchorEdit autoAddDeletePathAnchor(BezierPath& path, float x, float y, float
     affectedKnot = segment + 1;
     return AUTO_ANCHOR_ADDED;
 }
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen.rs resume_at)
+bool findOpenPathEndpoint(const BezierPath& path, float x, float y, float viewZoom, int& subpath, bool& reverse) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(viewZoom) || viewZoom <= 0) return false;
+    float best = 6.0f / viewZoom;
+    bool found = false;
+    for (int i = 0; i < (int)path.size(); ++i) {
+        const Subpath& candidate = path[i];
+        if (candidate.closed || candidate.knots.empty()) continue;
+        const Knot* ends[2] = {&candidate.knots.back(), &candidate.knots.front()};
+        const bool reversed[2] = {false, true};
+        for (int e = 0; e < 2; ++e) {
+            const float distance = std::hypot(ends[e]->ax - x, ends[e]->ay - y);
+            if (distance < best) {
+                best = distance;
+                subpath = i;
+                reverse = reversed[e];
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/pen.rs resumed)
+void reversePathSubpath(Subpath& subpath) {
+    std::reverse(subpath.knots.begin(), subpath.knots.end());
+    for (Knot& knot : subpath.knots) {
+        std::swap(knot.ix, knot.ox);
+        std::swap(knot.iy, knot.oy);
+    }
+}
 static std::vector<uint8_t> pathSelection(const BezierPath& path, int width, int height) {
     std::vector<float> cov; pathCoverage(path, width, height, cov);
     std::vector<uint8_t> m(cov.size()); for (size_t i = 0; i < cov.size(); ++i) m[i] = to8(cov[i]);
@@ -5958,6 +5989,24 @@ static void canvasInput() {
                     Subpath& sp = doc.workPath[penSub];
                     if (sp.knots.size() >= 2 && std::hypot(sp.knots[0].ax - c.x, sp.knots[0].ay - c.y) * zoom <= 8) {   // on the first: closed
                         remember("Close Path"); sp.closed = true; if (pm == PN_CURVE) smoothAll(sp); penSub = -1; dragging = false; changed(); break;
+                    }
+                }
+                if (pm == PN_PEN && (penSub < 0 || penSub >= (int)doc.workPath.size()) && selectedPath == "work") {
+                    int resumeSubpath = -1;
+                    bool reverse = false;
+                    if (App::findOpenPathEndpoint(doc.workPath, c.x, c.y, zoom, resumeSubpath, reverse)) {
+                        remember("Resume Path");
+                        if (reverse) App::reversePathSubpath(doc.workPath[resumeSubpath]);
+                        penSub = resumeSubpath;
+                        penGrabSub = resumeSubpath;
+                        penGrabKnot = (int)doc.workPath[resumeSubpath].knots.size() - 1;
+                        Knot& endpoint = doc.workPath[resumeSubpath].knots[penGrabKnot];
+                        endpoint.ox = endpoint.ax;
+                        endpoint.oy = endpoint.ay;
+                        endpoint.smooth = false;
+                        penGrabPart = 5;
+                        changed();
+                        break;
                     }
                 }
                 if (pm == PN_PEN && !io.KeyAlt && !io.KeyCtrl) {
