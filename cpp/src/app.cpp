@@ -3700,6 +3700,109 @@ bool arrangePathComponents(BezierPath& path, const std::vector<int>& componentHe
     return true;
 }
 
+struct PathComponentBounds { int head; double left, top, right, bottom; };
+static bool pathComponentBounds(const BezierPath& path, const std::vector<int>& componentHeads,
+                                std::vector<PathComponentBounds>& bounds) {
+    bounds.clear();
+    if (componentHeads.empty()) return false;
+    std::vector<int> heads = componentHeads;
+    std::sort(heads.begin(), heads.end());
+    heads.erase(std::unique(heads.begin(), heads.end()), heads.end());
+    for (int head : heads) {
+        if (head < 0 || head >= (int)path.size() || (head > 0 && path[head].op == PATH_JOIN)) return false;
+        size_t end = (size_t)head + 1;
+        while (end < path.size() && path[end].op == PATH_JOIN) ++end;
+        const BezierPath component(path.begin() + head, path.begin() + end);
+        const auto lines = flattenPath(component);
+        PathComponentBounds box{head, 0, 0, 0, 0};
+        bool hasPoint = false;
+        auto include = [&](float x, float y) {
+            if (!std::isfinite(x) || !std::isfinite(y)) return false;
+            if (!hasPoint) { box.left = box.right = x; box.top = box.bottom = y; hasPoint = true; }
+            else {
+                box.left = std::min(box.left, (double)x); box.right = std::max(box.right, (double)x);
+                box.top = std::min(box.top, (double)y); box.bottom = std::max(box.bottom, (double)y);
+            }
+            return true;
+        };
+        for (const auto& line : lines)
+            for (size_t i = 0; i + 1 < line.size(); i += 2)
+                if (!include(line[i], line[i + 1])) return false;
+        if (!hasPoint)
+            for (size_t s = (size_t)head; s < end; ++s)
+                for (const Knot& knot : path[s].knots)
+                    if (!include(knot.ax, knot.ay)) return false;
+        if (!hasPoint) return false;
+        bounds.push_back(box);
+    }
+    return bounds.size() >= 2;
+}
+
+bool alignPathComponents(BezierPath& path, const std::vector<int>& componentHeads, PathAlign alignment) {
+    std::vector<PathComponentBounds> bounds;
+    if (!pathComponentBounds(path, componentHeads, bounds)) return false;
+    double left = bounds[0].left, top = bounds[0].top, right = bounds[0].right, bottom = bounds[0].bottom;
+    for (const auto& box : bounds) {
+        left = std::min(left, box.left); top = std::min(top, box.top);
+        right = std::max(right, box.right); bottom = std::max(bottom, box.bottom);
+    }
+    double target = 0;
+    switch (alignment) {
+    case PATH_ALIGN_LEFT: target = left; break;
+    case PATH_ALIGN_HORIZONTAL_CENTERS: target = (left + right) * 0.5; break;
+    case PATH_ALIGN_RIGHT: target = right; break;
+    case PATH_ALIGN_TOP: target = top; break;
+    case PATH_ALIGN_VERTICAL_CENTERS: target = (top + bottom) * 0.5; break;
+    case PATH_ALIGN_BOTTOM: target = bottom; break;
+    default: return false;
+    }
+    for (const auto& box : bounds) {
+        const double centerX = (box.left + box.right) * 0.5, centerY = (box.top + box.bottom) * 0.5;
+        const double dx = alignment == PATH_ALIGN_LEFT ? target - box.left :
+                          alignment == PATH_ALIGN_RIGHT ? target - box.right :
+                          alignment == PATH_ALIGN_HORIZONTAL_CENTERS ? target - centerX : 0;
+        const double dy = alignment == PATH_ALIGN_TOP ? target - box.top :
+                          alignment == PATH_ALIGN_BOTTOM ? target - box.bottom :
+                          alignment == PATH_ALIGN_VERTICAL_CENTERS ? target - centerY : 0;
+        if (!std::isfinite(dx) || !std::isfinite(dy) ||
+            !movePathComponents(path, {box.head}, (float)dx, (float)dy)) return false;
+    }
+    return true;
+}
+
+bool distributePathComponents(BezierPath& path, const std::vector<int>& componentHeads, PathDistribute distribution) {
+    std::vector<PathComponentBounds> bounds;
+    if (!pathComponentBounds(path, componentHeads, bounds)) return false;
+    const bool horizontal = distribution == PATH_DISTRIBUTE_LEFT || distribution == PATH_DISTRIBUTE_HORIZONTAL_CENTERS ||
+                            distribution == PATH_DISTRIBUTE_RIGHT;
+    const bool vertical = distribution == PATH_DISTRIBUTE_TOP || distribution == PATH_DISTRIBUTE_VERTICAL_CENTERS ||
+                          distribution == PATH_DISTRIBUTE_BOTTOM;
+    if ((!horizontal && !vertical) || bounds.size() < 3) return false;
+    const auto position = [&](const PathComponentBounds& box) {
+        if (distribution == PATH_DISTRIBUTE_LEFT) return box.left;
+        if (distribution == PATH_DISTRIBUTE_HORIZONTAL_CENTERS) return (box.left + box.right) * 0.5;
+        if (distribution == PATH_DISTRIBUTE_RIGHT) return box.right;
+        if (distribution == PATH_DISTRIBUTE_TOP) return box.top;
+        if (distribution == PATH_DISTRIBUTE_VERTICAL_CENTERS) return (box.top + box.bottom) * 0.5;
+        return box.bottom;
+    };
+    std::vector<size_t> order(bounds.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const double pa = position(bounds[a]), pb = position(bounds[b]);
+        return pa == pb ? bounds[a].head < bounds[b].head : pa < pb;
+    });
+    const double first = position(bounds[order.front()]), last = position(bounds[order.back()]);
+    for (size_t i = 1; i + 1 < order.size(); ++i) {
+        const PathComponentBounds& box = bounds[order[i]];
+        const double delta = first + (last - first) * (double)i / (order.size() - 1) - position(box);
+        const double dx = horizontal ? delta : 0, dy = vertical ? delta : 0;
+        if (!std::isfinite(dx) || !std::isfinite(dy) ||
+            !movePathComponents(path, {box.head}, (float)dx, (float)dy)) return false;
+    }
+    return true;
+}
+
 // after PhotoCraft (crates/engine/src/cmd/vector_cmds/shape.rs bake_path)
 bool mergePathComponents(const BezierPath& path, double tolerance, BezierPath& merged, std::string& error) {
     merged.clear();
@@ -8866,12 +8969,65 @@ static void optionsBar() {
         }
         ImGui::SameLine(); if (ImGui::Button("Delete Path")) { remember("Delete Path"); doc.workPath.clear(); penSub = -1; changed(); }
         ImGui::EndDisabled();
+        validatePenPathSelection();
+        const bool canAlign = penMode() == PN_PATHSEL && penPathSelectedComponents.size() >= 2;
+        const bool canDistribute = penMode() == PN_PATHSEL && penPathSelectedComponents.size() >= 3;
+        ImGui::SameLine(0, 6);
+        ImGui::BeginDisabled(!canAlign);
+        if (ImGui::BeginCombo("##pathAlign", "Align")) {
+            const auto align = [&](PathAlign action) {
+                BezierPath aligned = doc.workPath;
+                if (!App::alignPathComponents(aligned, penPathSelectedComponents, action)) {
+                    say("The selected paths could not be aligned");
+                    return;
+                }
+                if (penPathSignature(aligned) == penPathSignature(doc.workPath)) return;
+                remember("Align Path Components");
+                doc.workPath = std::move(aligned);
+                penPathSelectionSignature = penPathSignature(doc.workPath);
+                changed();
+            };
+            if (ImGui::MenuItem("Left Edges")) align(PATH_ALIGN_LEFT);
+            if (ImGui::MenuItem("Horizontal Centers")) align(PATH_ALIGN_HORIZONTAL_CENTERS);
+            if (ImGui::MenuItem("Right Edges")) align(PATH_ALIGN_RIGHT);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Top Edges")) align(PATH_ALIGN_TOP);
+            if (ImGui::MenuItem("Vertical Centers")) align(PATH_ALIGN_VERTICAL_CENTERS);
+            if (ImGui::MenuItem("Bottom Edges")) align(PATH_ALIGN_BOTTOM);
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine(0, 6);
+        ImGui::BeginDisabled(!canDistribute);
+        if (ImGui::BeginCombo("##pathDistribute", "Distribute")) {
+            const auto distribute = [&](PathDistribute action) {
+                BezierPath distributed = doc.workPath;
+                if (!App::distributePathComponents(distributed, penPathSelectedComponents, action)) {
+                    say("The selected paths could not be distributed");
+                    return;
+                }
+                if (penPathSignature(distributed) == penPathSignature(doc.workPath)) return;
+                remember("Distribute Path Components");
+                doc.workPath = std::move(distributed);
+                penPathSelectionSignature = penPathSignature(doc.workPath);
+                changed();
+            };
+            if (ImGui::MenuItem("Left Edges")) distribute(PATH_DISTRIBUTE_LEFT);
+            if (ImGui::MenuItem("Horizontal Centers")) distribute(PATH_DISTRIBUTE_HORIZONTAL_CENTERS);
+            if (ImGui::MenuItem("Right Edges")) distribute(PATH_DISTRIBUTE_RIGHT);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Top Edges")) distribute(PATH_DISTRIBUTE_TOP);
+            if (ImGui::MenuItem("Vertical Centers")) distribute(PATH_DISTRIBUTE_VERTICAL_CENTERS);
+            if (ImGui::MenuItem("Bottom Edges")) distribute(PATH_DISTRIBUTE_BOTTOM);
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
         ImGui::SameLine(0, 14);
         const char* tips[] = {"Click for corners, drag for curves; click the first point to close it, Enter ends it open",
                               "Drag to draw a path freehand", "Click points: the curve runs smoothly through them; click the first to close",
                               "Click on the path to add a point", "Click a point to take it away", "Click a point: smooth <-> corner; drag a handle to break it",
                               "Drag a path to move it; Alt-drag to copy", "Drag a point or a handle to change the curve"};
-        ImGui::TextDisabled("%s", tips[penMode()]);
+        if (penMode() != PN_PATHSEL) ImGui::TextDisabled("%s", tips[penMode()]);
         break;
     }
     case T_TYPE: {
@@ -10635,11 +10791,16 @@ void script(const std::string& what) {
         else fprintf(stderr, "paths merge: %s\n", mergeError.c_str());
         const int accessoryHead = App::pathComponentAt(doc.workPath, 70, 70, 1, 0);
         std::vector<int> copiedHeads;
-        const bool copiedPath = accessoryHead >= 0 &&
+        bool copiedPath = accessoryHead >= 0 &&
             App::copyPathComponents(doc.workPath, {accessoryHead}, copiedHeads) &&
             App::movePathComponents(doc.workPath, copiedHeads, 70, 0);
+        std::vector<int> moreCopiedHeads;
+        if (copiedPath)
+            copiedPath = App::copyPathComponents(doc.workPath, copiedHeads, moreCopiedHeads) &&
+                         App::movePathComponents(doc.workPath, moreCopiedHeads, 70, 0);
         Toolbar::select(Toolbar::PATH_SELECTION); syncTool();
-        penPathSelectedComponents = copiedPath ? copiedHeads : std::vector<int>{};
+        penPathSelectedComponents.clear();
+        if (copiedPath) penPathSelectedComponents = {accessoryHead, copiedHeads.front(), moreCopiedHeads.front()};
         penPathSelectionSignature = penPathSelectedComponents.empty() ? 0 : penPathSignature(doc.workPath);
         selChanged(); changed(); fitNext = true;
         fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; combined %zu paths; merged=%d; copied component=%d; tool=%s; fill and stroke rendered; visible=%d\n",

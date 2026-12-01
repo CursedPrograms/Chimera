@@ -30,6 +30,10 @@ bool movePathComponents(BezierPath& path, const std::vector<int>& componentHeads
 bool copyPathComponents(BezierPath& path, const std::vector<int>& componentHeads, std::vector<int>& copiedHeads);
 enum PathArrange { PATH_SEND_TO_BACK, PATH_SEND_BACKWARD, PATH_BRING_FORWARD, PATH_BRING_TO_FRONT, PATH_REVERSE_COMPONENTS };
 bool arrangePathComponents(BezierPath& path, const std::vector<int>& componentHeads, PathArrange action, std::vector<int>& arrangedHeads);
+enum PathAlign { PATH_ALIGN_LEFT, PATH_ALIGN_HORIZONTAL_CENTERS, PATH_ALIGN_RIGHT, PATH_ALIGN_TOP, PATH_ALIGN_VERTICAL_CENTERS, PATH_ALIGN_BOTTOM };
+enum PathDistribute { PATH_DISTRIBUTE_LEFT, PATH_DISTRIBUTE_HORIZONTAL_CENTERS, PATH_DISTRIBUTE_RIGHT, PATH_DISTRIBUTE_TOP, PATH_DISTRIBUTE_VERTICAL_CENTERS, PATH_DISTRIBUTE_BOTTOM };
+bool alignPathComponents(BezierPath& path, const std::vector<int>& componentHeads, PathAlign alignment);
+bool distributePathComponents(BezierPath& path, const std::vector<int>& componentHeads, PathDistribute distribution);
 bool mergePathComponents(const BezierPath& path, double tolerance, BezierPath& merged, std::string& error);
 std::vector<std::array<int, 2>> pathAnchorsInRect(const BezierPath& path, float x0, float y0, float x1, float y1);
 bool movePathAnchors(BezierPath& path, const std::vector<std::array<int, 2>>& anchors, float dx, float dy);

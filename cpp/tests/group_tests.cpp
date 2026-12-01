@@ -365,6 +365,47 @@ static bool pathComponentsCanBeArrangedAsUnits() {
            apply(App::PATH_REVERSE_COMPONENTS, {2}, {1}, {PATH_INTERSECT, PATH_SUBTRACT, PATH_COMBINE, PATH_JOIN}, {40, 20, 2, 4});
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/path_components.rs selected components)
+static bool selectedPathComponentsAlignAndDistribute() {
+    BezierPath source = rectangularPath(10, 10, 20, 20);
+    BezierPath middle = rectangularPath(35, 30, 55, 50);
+    middle[0].op = PATH_SUBTRACT;
+    source.push_back(middle[0]);
+    BezierPath last = rectangularPath(100, 0, 110, 10);
+    last[0].op = PATH_INTERSECT;
+    source.push_back(last[0]);
+    BezierPath untouched = rectangularPath(150, 150, 160, 160);
+    source.push_back(untouched[0]);
+    const auto near = [](float actual, float expected) { return std::fabs(actual - expected) < 0.001f; };
+    auto applyAlign = [&](App::PathAlign align, std::array<float, 3> lefts, std::array<float, 3> tops) {
+        BezierPath path = source;
+        if (!App::alignPathComponents(path, {0, 1, 2}, align)) return false;
+        for (size_t i = 0; i < lefts.size(); ++i)
+            if (!near(path[i].knots[0].ax, lefts[i]) || !near(path[i].knots[0].ay, tops[i])) return false;
+        return near(path[3].knots[0].ax, 150) && path[0].op == PATH_COMBINE &&
+               path[1].op == PATH_SUBTRACT && path[2].op == PATH_INTERSECT;
+    };
+    auto applyDistribute = [&](App::PathDistribute distribution, std::array<float, 3> lefts) {
+        BezierPath path = source;
+        if (!App::distributePathComponents(path, {0, 1, 2}, distribution)) return false;
+        for (size_t i = 0; i < lefts.size(); ++i)
+            if (!near(path[i].knots[0].ax, lefts[i])) return false;
+        return near(path[3].knots[0].ax, 150);
+    };
+    BezierPath fewer = source;
+    BezierPath vertical = source;
+    return applyAlign(App::PATH_ALIGN_LEFT, {10, 10, 10}, {10, 30, 0}) &&
+           applyAlign(App::PATH_ALIGN_HORIZONTAL_CENTERS, {55, 50, 55}, {10, 30, 0}) &&
+           applyAlign(App::PATH_ALIGN_TOP, {10, 35, 100}, {0, 0, 0}) &&
+           applyAlign(App::PATH_ALIGN_VERTICAL_CENTERS, {10, 35, 100}, {20, 15, 20}) &&
+           applyDistribute(App::PATH_DISTRIBUTE_HORIZONTAL_CENTERS, {10, 50, 100}) &&
+           applyDistribute(App::PATH_DISTRIBUTE_LEFT, {10, 55, 100}) &&
+           App::distributePathComponents(vertical, {0, 1, 2}, App::PATH_DISTRIBUTE_VERTICAL_CENTERS) &&
+           near(vertical[0].knots[0].ay, 17.5f) && near(vertical[1].knots[0].ay, 30) && near(vertical[2].knots[0].ay, 0) &&
+           !App::distributePathComponents(fewer, {0, 1}, App::PATH_DISTRIBUTE_LEFT) &&
+           !App::alignPathComponents(fewer, {0, 99}, App::PATH_ALIGN_LEFT);
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee and anchor drag)
 static bool directSelectionMarqueePicksAndMovesAnchors() {
     BezierPath path = rectangularPath(2, 2, 20, 20);
@@ -3066,6 +3107,7 @@ int runSelfTests() {
         {"Path components can be copied for Alt-drag", pathComponentsCanBeCopiedForAltDrag},
         {"Path components merge their coverage", pathComponentsMergeTheirCoverage},
         {"Path components can be arranged as units", pathComponentsCanBeArrangedAsUnits},
+        {"Selected path components align and distribute", selectedPathComponentsAlignAndDistribute},
         {"Direct Selection marquee picks and moves anchors", directSelectionMarqueePicksAndMovesAnchors},
         {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},
