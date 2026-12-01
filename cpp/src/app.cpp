@@ -3638,6 +3638,68 @@ bool copyPathComponents(BezierPath& path, const std::vector<int>& componentHeads
     return true;
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/path_components.rs component selection)
+bool arrangePathComponents(BezierPath& path, const std::vector<int>& componentHeads, PathArrange action, std::vector<int>& arrangedHeads) {
+    arrangedHeads.clear();
+    if (componentHeads.empty()) return false;
+    struct Component { size_t start, end; bool selected; };
+    std::vector<Component> components;
+    for (size_t start = 0; start < path.size();) {
+        size_t end = start + 1;
+        while (end < path.size() && path[end].op == PATH_JOIN) ++end;
+        components.push_back({start, end, false});
+        start = end;
+    }
+    if (components.empty()) return false;
+    std::vector<int> heads = componentHeads;
+    std::sort(heads.begin(), heads.end());
+    heads.erase(std::unique(heads.begin(), heads.end()), heads.end());
+    for (int head : heads) {
+        if (head < 0 || head >= (int)path.size()) return false;
+        auto component = std::find_if(components.begin(), components.end(),
+            [&](const Component& c) { return c.start == (size_t)head; });
+        if (component == components.end()) return false;
+        component->selected = true;
+    }
+
+    std::vector<size_t> order(components.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    switch (action) {
+    case PATH_SEND_TO_BACK:
+        std::stable_partition(order.begin(), order.end(), [&](size_t i) { return components[i].selected; });
+        break;
+    case PATH_SEND_BACKWARD:
+        for (size_t i = 1; i < order.size(); ++i)
+            if (components[order[i]].selected && !components[order[i - 1]].selected) std::swap(order[i], order[i - 1]);
+        break;
+    case PATH_BRING_FORWARD:
+        for (size_t i = order.size(); i > 1; --i)
+            if (components[order[i - 2]].selected && !components[order[i - 1]].selected) std::swap(order[i - 2], order[i - 1]);
+        break;
+    case PATH_BRING_TO_FRONT:
+        std::stable_partition(order.begin(), order.end(), [&](size_t i) { return !components[i].selected; });
+        break;
+    case PATH_REVERSE_COMPONENTS:
+        std::reverse(order.begin(), order.end());
+        break;
+    default:
+        return false;
+    }
+
+    BezierPath reordered;
+    reordered.reserve(path.size());
+    std::vector<int> newHeads;
+    for (size_t i : order) {
+        const Component& component = components[i];
+        const int head = (int)reordered.size();
+        reordered.insert(reordered.end(), path.begin() + component.start, path.begin() + component.end);
+        if (component.selected) newHeads.push_back(head);
+    }
+    path = std::move(reordered);
+    arrangedHeads = std::move(newHeads);
+    return true;
+}
+
 // after PhotoCraft (crates/engine/src/cmd/vector_cmds/shape.rs bake_path)
 bool mergePathComponents(const BezierPath& path, double tolerance, BezierPath& merged, std::string& error) {
     merged.clear();
@@ -8748,6 +8810,34 @@ static void optionsBar() {
         ImGui::SameLine(0, 6);
         ImGui::SetNextItemWidth(125);
         ImGui::SliderFloat("##mergeTolerance", &penMergeTolerance, 0.05f, 10.0f, "Tolerance %.2f px");
+        validatePenPathSelection();
+        const bool canArrange = penMode() == PN_PATHSEL && !penPathSelectedComponents.empty();
+        ImGui::SameLine(0, 6);
+        ImGui::BeginDisabled(!canArrange);
+        if (ImGui::BeginCombo("##pathArrange", "Arrange")) {
+            const auto arrange = [&](PathArrange action) {
+                BezierPath reordered = doc.workPath;
+                std::vector<int> heads;
+                if (!App::arrangePathComponents(reordered, penPathSelectedComponents, action, heads)) {
+                    say("The selected path components could not be arranged");
+                    return;
+                }
+                if (penPathSignature(reordered) == penPathSignature(doc.workPath)) return;
+                remember("Arrange Path Components");
+                doc.workPath = std::move(reordered);
+                penPathSelectedComponents = std::move(heads);
+                penPathSelectionSignature = penPathSignature(doc.workPath);
+                changed();
+            };
+            if (ImGui::MenuItem("Bring to Front")) arrange(PATH_BRING_TO_FRONT);
+            if (ImGui::MenuItem("Bring Forward")) arrange(PATH_BRING_FORWARD);
+            if (ImGui::MenuItem("Send Backward")) arrange(PATH_SEND_BACKWARD);
+            if (ImGui::MenuItem("Send to Back")) arrange(PATH_SEND_TO_BACK);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Reverse")) arrange(PATH_REVERSE_COMPONENTS);
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
         ImGui::SameLine(0, 14);
         ImGui::BeginDisabled(!any);
         if (ImGui::Button("Make Selection")) openPathSelectionDialog("work");

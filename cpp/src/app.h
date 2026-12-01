@@ -28,6 +28,8 @@ bool pathContextHit(const BezierPath& path, float x, float y, float zoom, float 
 int pathComponentAt(const BezierPath& path, float x, float y, float zoom, float tolerancePixels);
 bool movePathComponents(BezierPath& path, const std::vector<int>& componentHeads, float dx, float dy);
 bool copyPathComponents(BezierPath& path, const std::vector<int>& componentHeads, std::vector<int>& copiedHeads);
+enum PathArrange { PATH_SEND_TO_BACK, PATH_SEND_BACKWARD, PATH_BRING_FORWARD, PATH_BRING_TO_FRONT, PATH_REVERSE_COMPONENTS };
+bool arrangePathComponents(BezierPath& path, const std::vector<int>& componentHeads, PathArrange action, std::vector<int>& arrangedHeads);
 bool mergePathComponents(const BezierPath& path, double tolerance, BezierPath& merged, std::string& error);
 std::vector<std::array<int, 2>> pathAnchorsInRect(const BezierPath& path, float x0, float y0, float x1, float y1);
 bool movePathAnchors(BezierPath& path, const std::vector<std::array<int, 2>>& anchors, float dx, float dy);

@@ -336,6 +336,35 @@ static bool pathComponentsMergeTheirCoverage() {
     return App::mergePathComponents({}, 0.1, merged, error) && merged.empty() && error.empty();
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/path_components.rs component selection)
+static bool pathComponentsCanBeArrangedAsUnits() {
+    BezierPath source = rectangularPath(2, 2, 12, 12);
+    BezierPath joined = rectangularPath(4, 4, 8, 8);
+    joined[0].op = PATH_JOIN;
+    source.push_back(joined[0]);
+    BezierPath second = rectangularPath(20, 2, 30, 12);
+    second[0].op = PATH_SUBTRACT;
+    source.push_back(second[0]);
+    BezierPath third = rectangularPath(40, 2, 50, 12);
+    third[0].op = PATH_INTERSECT;
+    source.push_back(third[0]);
+    auto apply = [&](App::PathArrange action, std::vector<int> selection, std::vector<int> expectedHeads,
+                     std::vector<int> expectedOps, std::vector<float> expectedXs) {
+        BezierPath path = source;
+        std::vector<int> arranged;
+        if (!App::arrangePathComponents(path, selection, action, arranged) || arranged != expectedHeads ||
+            path.size() != expectedOps.size() || path.size() != expectedXs.size()) return false;
+        for (size_t i = 0; i < path.size(); ++i)
+            if (path[i].op != expectedOps[i] || path[i].knots[0].ax != expectedXs[i]) return false;
+        return true;
+    };
+    return apply(App::PATH_BRING_FORWARD, {0}, {1}, {PATH_SUBTRACT, PATH_COMBINE, PATH_JOIN, PATH_INTERSECT}, {20, 2, 4, 40}) &&
+           apply(App::PATH_SEND_BACKWARD, {3}, {2}, {PATH_COMBINE, PATH_JOIN, PATH_INTERSECT, PATH_SUBTRACT}, {2, 4, 40, 20}) &&
+           apply(App::PATH_SEND_TO_BACK, {3}, {0}, {PATH_INTERSECT, PATH_COMBINE, PATH_JOIN, PATH_SUBTRACT}, {40, 2, 4, 20}) &&
+           apply(App::PATH_BRING_TO_FRONT, {0}, {2}, {PATH_SUBTRACT, PATH_INTERSECT, PATH_COMBINE, PATH_JOIN}, {20, 40, 2, 4}) &&
+           apply(App::PATH_REVERSE_COMPONENTS, {2}, {1}, {PATH_INTERSECT, PATH_SUBTRACT, PATH_COMBINE, PATH_JOIN}, {40, 20, 2, 4});
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee and anchor drag)
 static bool directSelectionMarqueePicksAndMovesAnchors() {
     BezierPath path = rectangularPath(2, 2, 20, 20);
@@ -3036,6 +3065,7 @@ int runSelfTests() {
         {"Path components can be picked and moved", pathComponentsCanBePickedAndMoved},
         {"Path components can be copied for Alt-drag", pathComponentsCanBeCopiedForAltDrag},
         {"Path components merge their coverage", pathComponentsMergeTheirCoverage},
+        {"Path components can be arranged as units", pathComponentsCanBeArrangedAsUnits},
         {"Direct Selection marquee picks and moves anchors", directSelectionMarqueePicksAndMovesAnchors},
         {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},
