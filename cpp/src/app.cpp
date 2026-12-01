@@ -5760,6 +5760,7 @@ static void canvasInput() {
             if (penMode() == PN_FREE && penFree.size() >= 6) {   // the dragged line as a smooth path (a point every few pixels)
                 remember("Freeform Pen");
                 Subpath sp;
+                sp.op = doc.workPath.empty() ? PATH_COMBINE : penPathOperation;
                 const float step = 12 / std::max(zoom, 0.05f);
                 float lx = penFree[0], ly = penFree[1];
                 Knot k0; k0.ax = lx; k0.ay = ly; sp.knots.push_back(k0);
