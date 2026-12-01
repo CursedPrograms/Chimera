@@ -137,6 +137,7 @@ static float pencilSize = 4, pencilOpacity = 1.0f;
 static float rtSize = 60, rtHard = 0.5f, rtStrength[RT_COUNT] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 1.0f, 0.25f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 // Pattern Stamp's patterns (built in, and Edit > Define Pattern), the History Brush's source, and the others' settings
 static std::vector<std::pair<std::string, Image>> patterns;
+static void ensureBuiltinPatterns();
 static int patternPick = 0;
 static int customShapePick = 0;
 
@@ -1898,13 +1899,7 @@ static RetouchOpts retouchOpts() {
     if (o.mode == RT_REPLACE) o.tolerance = replaceTol;
     o.fg = fg; o.replaceMode = replaceMode; o.wet = mixWet; o.load = mixLoad; o.mix = mixMix; o.artStyle = artStyle; o.artArea = artArea;
     if (o.mode == RT_PATTERN) {
-        if (patterns.empty()) {   // the built-in ones: checks, stripes, dots, bricks
-            auto make = [](const char* name, int w, int h, auto f) { Image im(w, h); for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) { uint8_t* q = im.at(x, y); const float v = f(x, y); q[0] = q[1] = q[2] = (uint8_t)(v * 255); q[3] = 255; } patterns.push_back({name, im}); };
-            make("Checks", 32, 32, [](int x, int y) { return ((x / 16 + y / 16) & 1) ? 0.85f : 0.3f; });
-            make("Stripes", 24, 24, [](int x, int y) { return ((x + y) / 6) & 1 ? 0.9f : 0.2f; });
-            make("Dots", 20, 20, [](int x, int y) { const float dx = x - 9.5f, dy = y - 9.5f; return dx * dx + dy * dy < 25 ? 0.15f : 0.9f; });
-            make("Bricks", 40, 20, [](int x, int y) { const int xs = (y / 10) & 1 ? x + 20 : x; return (y % 10 == 0 || xs % 40 == 0) ? 0.35f : 0.75f; });
-        }
+        ensureBuiltinPatterns();
         patternPick = std::clamp(patternPick, 0, (int)patterns.size() - 1);
         o.pattern = &patterns[patternPick].second;
     }
@@ -5457,13 +5452,362 @@ static void toolsPanel() {
 }
 
 static bool sliderF(const char* label, float* v, float lo, float hi, const char* fmt, ImGuiSliderFlags f = 0) {
-    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label); ImGui::SameLine(0, 5);
+    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label, strstr(label, "##")); ImGui::SameLine(0, 5);
     ImGui::PushID(label); const bool r = ImGui::SliderFloat("##v", v, lo, hi, fmt, f); ImGui::PopID(); return r;
 }
 static bool sliderI(const char* label, int* v, int lo, int hi) {
-    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label); ImGui::SameLine(0, 5);
+    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label, strstr(label, "##")); ImGui::SameLine(0, 5);
     ImGui::PushID(label); const bool r = ImGui::SliderInt("##v", v, lo, hi); ImGui::PopID(); return r;
 }
+
+// ---------- Layer > Layer Style: Photoshop's Layer Style dialog, after PhotoCraft (crates/ui-egui/src/dialogs/layer_style.rs).
+// Blending Options and the ten effects on the left (a click picks one, the box switches it on and off, + adds another
+// of the kinds Photoshop allows several of), its settings on the right as sliders. The canvas previews every change;
+// OK keeps them as one undo step, Cancel puts the layer back.
+static bool lsAsk = false, lsOpen = false;
+static int lsLayer = -1, lsSel = -1;          // lsSel: -1 Blending Options, else an index into the layer's effects
+static int lsPickKind = -1;                   // a kind to pick when the dialog opens (Layer > Layer Style > Drop Shadow...)
+static std::string lsBefore;                  // the style as it was, to tell whether anything changed
+// Photoshop's list order, top to bottom
+static const int LS_ORDER[FX_KIND_COUNT] = {FX_BEVEL, FX_STROKE, FX_INNER_SHADOW, FX_INNER_GLOW, FX_SATIN, FX_COLOR_OVERLAY,
+                                            FX_GRADIENT_OVERLAY, FX_PATTERN_OVERLAY, FX_OUTER_GLOW, FX_DROP_SHADOW};
+static bool lsMany(int kind) {   // the kinds a layer can have several of
+    return kind == FX_STROKE || kind == FX_INNER_SHADOW || kind == FX_COLOR_OVERLAY || kind == FX_GRADIENT_OVERLAY || kind == FX_DROP_SHADOW;
+}
+static std::string layerStyleText(const Layer& l) {
+    std::string s = std::to_string(l.effectsOn) + " " + std::to_string(l.fillOpacity) + " " + std::to_string(l.blendInterior) + " " +
+                    std::to_string(l.transparencyShapes) + " " + std::to_string(l.blend) + " " + std::to_string(l.opacity) + "\n";
+    for (const LayerEffect& e : l.effects) s += e.save() + "\n";
+    return s;
+}
+static void ensureBuiltinPatterns() {   // the built-in ones: checks, stripes, dots, bricks
+    if (!patterns.empty()) return;
+    auto make = [](const char* name, int w, int h, auto f) { Image im(w, h); for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) { uint8_t* q = im.at(x, y); const float v = f(x, y); q[0] = q[1] = q[2] = (uint8_t)(v * 255); q[3] = 255; } patterns.push_back({name, im}); };
+    make("Checks", 32, 32, [](int x, int y) { return ((x / 16 + y / 16) & 1) ? 0.85f : 0.3f; });
+    make("Stripes", 24, 24, [](int x, int y) { return ((x + y) / 6) & 1 ? 0.9f : 0.2f; });
+    make("Dots", 20, 20, [](int x, int y) { const float dx = x - 9.5f, dy = y - 9.5f; return dx * dx + dy * dy < 25 ? 0.15f : 0.9f; });
+    make("Bricks", 40, 20, [](int x, int y) { const int xs = (y / 10) & 1 ? x + 20 : x; return (y % 10 == 0 || xs % 40 == 0) ? 0.35f : 0.75f; });
+}
+// the layer styles see the Pattern Stamp's patterns (built in and Edit > Define Pattern)
+static void syncFxPatterns() {
+    static size_t synced = (size_t)-1;
+    ensureBuiltinPatterns();
+    if (synced == patterns.size()) return;
+    std::vector<FxPatternRef> refs;
+    for (const auto& p : patterns) refs.push_back({p.first, p.second});
+    setEffectPatterns(refs);
+    synced = patterns.size();
+}
+// Layer > Layer Style > ...: open the dialog on the active layer (kind >= 0: that effect, switched on)
+static void openLayerStyle(int kind) {
+    if (noDoc || doc.layers.empty() || doc.cur().isAdjust()) { say("Layer styles go on pixel, fill, shape and text layers"); return; }
+    lsAsk = true; lsLayer = doc.active; lsPickKind = kind;
+}
+static int lsFind(const Layer& l, int kind) {
+    for (size_t i = 0; i < l.effects.size(); ++i) if (l.effects[i].kind == kind) return (int)i;
+    return -1;
+}
+static bool lsBlend(const char* label, int* mode) {
+    bool changedMode = false;
+    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label, strstr(label, "##")); ImGui::SameLine(0, 5);
+    ImGui::SetNextItemWidth(150);
+    ImGui::PushID(label);
+    if (ImGui::BeginCombo("##blend", blendName(*mode))) {
+        for (int m = 0; m < BM_Count; ++m) {
+            if (blendGroupStart(m) && m) ImGui::Separator();
+            if (ImGui::Selectable(blendName(m), m == *mode)) { *mode = m; changedMode = true; }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::PopID();
+    return changedMode;
+}
+static bool lsPercent(const char* label, float* v, float lo = 0, float hi = 100) {
+    float p = *v * 100;
+    ImGui::SetNextItemWidth(220);
+    if (!sliderF(label, &p, lo, hi, "%.0f %%")) return false;
+    *v = p / 100;
+    return true;
+}
+static bool lsPixels(const char* label, float* v, float lo, float hi) { ImGui::SetNextItemWidth(220); return sliderF(label, v, lo, hi, "%.0f px"); }
+static bool lsColour(const char* id, float* rgb) { return ImGui::ColorEdit3(id, rgb, ImGuiColorEditFlags_NoInputs); }
+static bool lsContour(const char* label, FxContour* c) {
+    bool picked = false;
+    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label, strstr(label, "##")); ImGui::SameLine(0, 5);
+    ImGui::SetNextItemWidth(220);
+    ImGui::PushID(label);
+    if (ImGui::BeginCombo("##contour", c->name.c_str())) {
+        for (int i = 0; i < fxContourPresetCount(); ++i) {
+            const FxContour p = fxContourPreset(i);
+            if (ImGui::Selectable(p.name.c_str(), p.name == c->name)) { *c = p; picked = true; }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::PopID();
+    return picked;
+}
+// angle and Use Global Light: with it on, the angle (and the bevel's altitude) are the document's
+static bool lsLight(LayerEffect& e, bool altitude) {
+    bool ed = false;
+    float* a = e.globalLight ? &doc.light.angle : &e.angle;
+    ImGui::SetNextItemWidth(220); ed |= sliderF("Angle", a, -180, 180, "%.0f deg");
+    ImGui::SameLine(0, 10); ed |= ImGui::Checkbox("Use Global Light", &e.globalLight);
+    if (altitude) { float* al = e.globalLight ? &doc.light.altitude : &e.altitude; ImGui::SetNextItemWidth(220); ed |= sliderF("Altitude", al, 0, 90, "%.0f deg"); }
+    return ed;
+}
+static bool lsPattern(LayerEffect& e) {
+    bool ed = false;
+    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Pattern"); ImGui::SameLine(0, 5);
+    ImGui::SetNextItemWidth(220);
+    if (ImGui::BeginCombo("##pattern", e.pattern.empty() ? "(none)" : e.pattern.c_str())) {
+        for (const auto& p : patterns) if (ImGui::Selectable(p.first.c_str(), p.first == e.pattern)) { e.pattern = p.first; ed = true; }
+        ImGui::EndCombo();
+    }
+    float sc = e.patternScale * 100;
+    ImGui::SetNextItemWidth(220);
+    if (sliderF("Scale", &sc, 1, 1000, "%.0f %%", ImGuiSliderFlags_Logarithmic)) { e.patternScale = sc / 100; ed = true; }
+    ed |= ImGui::Checkbox("Link with Layer", &e.link);
+    ImGui::SameLine(0, 10);
+    if (ImGui::Button("Snap to Origin")) { e.phase[0] = e.phase[1] = 0; ed = true; }
+    return ed;
+}
+// the gradient: its end colours (the stops between keep their places), style, angle, scale, Reverse, Align with Layer
+static bool lsGradient(FxGradient& g, bool geometry) {
+    bool ed = false;
+    if (g.stops.size() < 8) g.stops = {0, 0, 0, 0, 1, 1, 1, 1};
+    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Gradient"); ImGui::SameLine(0, 5);
+    ed |= lsColour("##g0", &g.stops[1]); ImGui::SameLine(0, 4);
+    ed |= lsColour("##g1", &g.stops[g.stops.size() - 3]);
+    ImGui::SameLine(0, 10); ed |= ImGui::Checkbox("Reverse", &g.reverse);
+    if (!geometry) return ed;
+    static const char* styles[] = {"Linear", "Radial", "Angle", "Reflected", "Diamond"};
+    ImGui::SetNextItemWidth(150); ed |= ImGui::Combo("Style", &g.style, styles, IM_ARRAYSIZE(styles));
+    ImGui::SameLine(0, 10); ed |= ImGui::Checkbox("Align with Layer", &g.align);
+    ImGui::SetNextItemWidth(220); ed |= sliderF("Angle", &g.angle, -180, 180, "%.0f deg");
+    float sc = g.scale * 100;
+    ImGui::SetNextItemWidth(220);
+    if (sliderF("Scale", &sc, 10, 150, "%.0f %%")) { g.scale = sc / 100; ed = true; }
+    return ed;
+}
+// what a stroke or glow paints with: a colour, a gradient or (strokes) a pattern
+static bool lsPaint(LayerEffect& e, bool pattern) {
+    bool ed = false;
+    ed |= ImGui::RadioButton("Colour", &e.paint, FXP_COLOR); ImGui::SameLine();
+    ed |= ImGui::RadioButton("Gradient", &e.paint, FXP_GRADIENT);
+    if (pattern) { ImGui::SameLine(); ed |= ImGui::RadioButton("Pattern", &e.paint, FXP_PATTERN); }
+    if (e.paint == FXP_COLOR) { ImGui::SameLine(0, 10); ed |= lsColour("##paint", e.color); }
+    else if (e.paint == FXP_GRADIENT) ed |= lsGradient(e.gradient, pattern);
+    else ed |= lsPattern(e);
+    return ed;
+}
+// the settings of one effect, Photoshop's controls in Photoshop's order
+static bool lsEffectControls(LayerEffect& e) {
+    bool ed = false;
+    ImGui::TextUnformatted(effectName(e.kind));
+    ImGui::Separator();
+    switch (e.kind) {
+    case FX_DROP_SHADOW: case FX_INNER_SHADOW: {
+        const bool drop = e.kind == FX_DROP_SHADOW;
+        ed |= lsBlend("Blend Mode", &e.blend); ImGui::SameLine(0, 10); ed |= lsColour("##c", e.color);
+        ed |= lsPercent("Opacity", &e.opacity);
+        ed |= lsLight(e, false);
+        ed |= lsPixels("Distance", &e.distance, 0, 1000);
+        ed |= lsPercent(drop ? "Spread" : "Choke", &e.spread);
+        ed |= lsPixels("Size", &e.size, 0, 250);
+        ed |= lsContour("Contour", &e.contour); ImGui::SameLine(0, 10); ed |= ImGui::Checkbox("Anti-aliased", &e.antiAlias);
+        ed |= lsPercent("Noise", &e.noise);
+        if (drop) ed |= ImGui::Checkbox("Layer Knocks Out Drop Shadow", &e.knocksOut);
+        break;
+    }
+    case FX_OUTER_GLOW: case FX_INNER_GLOW: {
+        const bool inner = e.kind == FX_INNER_GLOW;
+        ed |= lsBlend("Blend Mode", &e.blend);
+        ed |= lsPercent("Opacity", &e.opacity);
+        ed |= lsPercent("Noise", &e.noise);
+        ed |= lsPaint(e, false);
+        static const char* techniques[] = {"Softer", "Precise"};
+        ImGui::SetNextItemWidth(150); ed |= ImGui::Combo("Technique", &e.technique, techniques, 2);
+        if (inner) { ImGui::TextUnformatted("Source"); ImGui::SameLine(); ed |= ImGui::RadioButton("Center", &e.source, GLOW_CENTER); ImGui::SameLine(); ed |= ImGui::RadioButton("Edge", &e.source, GLOW_EDGE); }
+        ed |= lsPercent(inner ? "Choke" : "Spread", &e.spread);
+        ed |= lsPixels("Size", &e.size, 0, 250);
+        ed |= lsContour("Contour", &e.contour); ImGui::SameLine(0, 10); ed |= ImGui::Checkbox("Anti-aliased", &e.antiAlias);
+        ed |= lsPercent("Range", &e.range, 1, 100);
+        ed |= lsPercent("Jitter", &e.jitter);
+        break;
+    }
+    case FX_BEVEL: {
+        static const char* styles[] = {"Outer Bevel", "Inner Bevel", "Emboss", "Pillow Emboss", "Stroke Emboss"};
+        static const char* techniques[] = {"Smooth", "Chisel Hard", "Chisel Soft"};
+        ImGui::SetNextItemWidth(150); ed |= ImGui::Combo("Style", &e.bevelStyle, styles, IM_ARRAYSIZE(styles));
+        ImGui::SetNextItemWidth(150); ed |= ImGui::Combo("Technique", &e.bevelTechnique, techniques, IM_ARRAYSIZE(techniques));
+        ed |= lsPercent("Depth", &e.depth, 1, 1000);
+        ImGui::TextUnformatted("Direction"); ImGui::SameLine();
+        if (ImGui::RadioButton("Up", e.up)) { e.up = true; ed = true; } ImGui::SameLine();
+        if (ImGui::RadioButton("Down", !e.up)) { e.up = false; ed = true; }
+        ed |= lsPixels("Size", &e.size, 0, 250);
+        ed |= lsPixels("Soften", &e.soften, 0, 16);
+        ImGui::Separator(); ImGui::TextUnformatted("Shading");
+        ed |= lsLight(e, true);
+        ed |= lsContour("Gloss Contour", &e.gloss); ImGui::SameLine(0, 10); ed |= ImGui::Checkbox("Anti-aliased##gloss", &e.glossAntiAlias);
+        ed |= lsBlend("Highlight Mode", &e.hiBlend); ImGui::SameLine(0, 10); ed |= lsColour("##hi", e.hiColor);
+        ed |= lsPercent("Highlight Opacity", &e.hiOpacity);
+        ed |= lsBlend("Shadow Mode", &e.shBlend); ImGui::SameLine(0, 10); ed |= lsColour("##sh", e.shColor);
+        ed |= lsPercent("Shadow Opacity", &e.shOpacity);
+        ImGui::Separator();
+        ed |= ImGui::Checkbox("Contour", &e.hasBevelContour);
+        if (e.hasBevelContour) {
+            ImGui::Indent();
+            ed |= lsContour("Contour##bevel", &e.bevelContour); ImGui::SameLine(0, 10); ed |= ImGui::Checkbox("Anti-aliased##bc", &e.bevelContourAntiAlias);
+            ed |= lsPercent("Range", &e.bevelContourRange, 1, 100);
+            ImGui::Unindent();
+        }
+        ed |= ImGui::Checkbox("Texture", &e.hasTexture);
+        if (e.hasTexture) {
+            ImGui::Indent();
+            ed |= lsPattern(e);
+            ed |= lsPercent("Depth##texture", &e.textureDepth, -1000, 1000);
+            ed |= ImGui::Checkbox("Invert", &e.textureInvert);
+            ImGui::Unindent();
+        }
+        break;
+    }
+    case FX_SATIN:
+        ed |= lsBlend("Blend Mode", &e.blend); ImGui::SameLine(0, 10); ed |= lsColour("##c", e.color);
+        ed |= lsPercent("Opacity", &e.opacity);
+        ImGui::SetNextItemWidth(220); ed |= sliderF("Angle", &e.angle, -180, 180, "%.0f deg");
+        ed |= lsPixels("Distance", &e.distance, 1, 250);
+        ed |= lsPixels("Size", &e.size, 0, 250);
+        ed |= lsContour("Contour", &e.contour); ImGui::SameLine(0, 10); ed |= ImGui::Checkbox("Anti-aliased", &e.antiAlias);
+        ed |= ImGui::Checkbox("Invert", &e.invert);
+        break;
+    case FX_COLOR_OVERLAY:
+        ed |= lsBlend("Blend Mode", &e.blend); ImGui::SameLine(0, 10); ed |= lsColour("##c", e.color);
+        ed |= lsPercent("Opacity", &e.opacity);
+        break;
+    case FX_GRADIENT_OVERLAY:
+        ed |= lsBlend("Blend Mode", &e.blend); ImGui::SameLine(0, 10); ed |= ImGui::Checkbox("Dither", &e.dither);
+        ed |= lsPercent("Opacity", &e.opacity);
+        ed |= lsGradient(e.gradient, true);
+        break;
+    case FX_PATTERN_OVERLAY:
+        ed |= lsBlend("Blend Mode", &e.blend);
+        ed |= lsPercent("Opacity", &e.opacity);
+        ImGui::SetNextItemWidth(220); ed |= sliderF("Angle", &e.patternAngle, -180, 180, "%.0f deg");
+        ed |= lsPattern(e);
+        break;
+    case FX_STROKE: {
+        ed |= lsPixels("Size", &e.size, 1, 250);
+        static const char* positions[] = {"Outside", "Inside", "Center"};
+        ImGui::SetNextItemWidth(150); ed |= ImGui::Combo("Position", &e.position, positions, 3);
+        ed |= lsBlend("Blend Mode", &e.blend);
+        ed |= lsPercent("Opacity", &e.opacity);
+        ed |= ImGui::Checkbox("Overprint", &e.overprint);
+        ImGui::TextUnformatted("Fill Type"); ImGui::SameLine();
+        ed |= lsPaint(e, true);
+        break;
+    }
+    }
+    ImGui::Spacing();
+    if (ImGui::Button("Reset to Default")) { const bool on = e.enabled; e = defaultEffect(e.kind); e.enabled = on; ed = true; }
+    return ed;
+}
+static void drawLayerStyle() {
+    syncFxPatterns();
+    if (lsAsk) {
+        lsAsk = false;
+        if (lsLayer >= 0 && lsLayer < (int)doc.layers.size()) {
+            Layer& l = doc.layers[lsLayer];
+            lsBefore = layerStyleText(l);
+            remember("Layer Style");
+            lsSel = -1;
+            if (lsPickKind >= 0) {
+                int i = lsFind(l, lsPickKind);
+                if (i < 0) { l.effects.push_back(defaultEffect(lsPickKind)); i = (int)l.effects.size() - 1; }
+                l.effects[i].enabled = true; l.effectsOn = true; lsSel = i;
+                changed();
+            }
+            lsOpen = true;
+            ImGui::OpenPopup("Layer Style");
+        }
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(820, 600), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal("Layer Style", nullptr, 0)) { lsOpen = false; return; }
+    if (lsLayer < 0 || lsLayer >= (int)doc.layers.size()) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); lsOpen = false; return; }
+    Layer& l = doc.layers[lsLayer];
+    bool ed = false;
+    // the list
+    ImGui::BeginChild("styles", ImVec2(210, -40), true);
+    if (ImGui::Selectable("Blending Options", lsSel == -1)) lsSel = -1;
+    ImGui::Separator();
+    for (int kind : LS_ORDER) {
+        std::vector<int> found;
+        for (size_t i = 0; i < l.effects.size(); ++i) if (l.effects[i].kind == kind) found.push_back((int)i);
+        if (found.empty()) found.push_back(-1);
+        for (size_t n = 0; n < found.size(); ++n) {
+            const int i = found[n];
+            ImGui::PushID(kind * 1000 + (int)n);
+            bool on = i >= 0 && l.effects[i].enabled;
+            if (ImGui::Checkbox("##on", &on)) {
+                if (i < 0) { LayerEffect e = defaultEffect(kind); e.enabled = true; l.effects.push_back(e); lsSel = (int)l.effects.size() - 1; }
+                else l.effects[i].enabled = on;
+                l.effectsOn = true; ed = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Selectable(effectName(kind), i >= 0 && lsSel == i, 0, ImVec2(lsMany(kind) ? 120.0f : 0.0f, 0))) {
+                // picking an effect that isn't there yet adds it, switched on (as Photoshop does)
+                if (i < 0) { LayerEffect e = defaultEffect(kind); l.effects.push_back(e); lsSel = (int)l.effects.size() - 1; l.effectsOn = true; ed = true; }
+                else lsSel = i;
+            }
+            if (lsMany(kind) && i >= 0) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("+")) { LayerEffect copy = l.effects[i]; l.effects.insert(l.effects.begin() + i, copy); lsSel = i; ed = true; }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Add another %s", effectName(kind));
+            }
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    // the settings
+    ImGui::BeginChild("settings", ImVec2(0, -40), true);
+    if (lsSel < 0 || lsSel >= (int)l.effects.size()) {
+        lsSel = -1;
+        ImGui::TextUnformatted("Blending Options"); ImGui::Separator();
+        ed |= lsBlend("Blend Mode", &l.blend);
+        ed |= lsPercent("Opacity", &l.opacity);
+        ed |= lsPercent("Fill Opacity", &l.fillOpacity);
+        ImGui::TextDisabled("Fill fades the layer's own pixels but keeps its effects");
+        ImGui::Spacing();
+        ed |= ImGui::Checkbox("Blend Interior Effects as Group", &l.blendInterior);
+        ed |= ImGui::Checkbox("Transparency Shapes Layer", &l.transparencyShapes);
+        ed |= ImGui::Checkbox("Show Effects", &l.effectsOn);
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Global Light");
+        ImGui::SetNextItemWidth(220); ed |= sliderF("Angle##global", &doc.light.angle, -180, 180, "%.0f deg");
+        ImGui::SetNextItemWidth(220); ed |= sliderF("Altitude##global", &doc.light.altitude, 0, 90, "%.0f deg");
+    } else {
+        ed |= lsEffectControls(l.effects[lsSel]);
+        ImGui::Spacing();
+        if (ImGui::Button("Delete Effect")) { l.effects.erase(l.effects.begin() + lsSel); lsSel = -1; ed = true; }
+    }
+    ImGui::EndChild();
+    if (ed) changed();
+    auto close = [&](bool keep) {
+        if (!keep || layerStyleText(l) == lsBefore) { forgetLastStep(); changed(); }   // nothing to keep: no undo step either
+        ImGui::CloseCurrentPopup(); lsOpen = false;
+    };
+    if (ImGui::Button("OK", ImVec2(100, 0)) || ImGui::IsKeyPressed(ImGuiKey_Enter)) close(true);
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(100, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) close(false);
+    ImGui::SameLine(0, 20);
+    ImGui::TextDisabled("Double-click a layer's thumbnail to open this; the fx badge switches its effects on and off");
+    ImGui::EndPopup();
+}
+// Layer > Layer Style's Copy / Paste / Clear
+static std::vector<LayerEffect> lsClipboard;
+static bool lsClipboardFull = false;
+static float lsClipboardFill = 1; static bool lsClipboardInterior = false, lsClipboardShapes = true;
 
 // after PhotoCraft (crates/ui-egui/src/tools/type_tool/fonts.rs, panel.rs): font family picker
 // with recent families + search, paired with a style dropdown listing the family's own face files.
@@ -5740,7 +6084,7 @@ static void drawTypeSections(Text& text, bool live, bool& ch) {
     const char* idPfx = live ? "p" : "d";
     const float full = ImGui::GetContentRegionAvail().x;
     auto sliderRow = [&](const char* label, const char* id, float* v, float lo, float hi, const char* fmt, ImGuiSliderFlags flags = 0) {
-        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label); ImGui::SameLine(0, 5);
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label, strstr(label, "##")); ImGui::SameLine(0, 5);
         ImGui::PushID(id);
         ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - 24.0f));
         const bool r = ImGui::SliderFloat("##v", v, lo, hi, fmt, flags);
@@ -6994,6 +7338,7 @@ static void layersPanel(float height) {
         } else if (i < (int)thumbs.size() && thumbs[i]) dl->AddImage((ImTextureID)(intptr_t)thumbs[i], tp, ImVec2(tp.x + 40, tp.y + 40));
         ImGui::SetCursorScreenPos(tp);
         if (ImGui::InvisibleButton("px", ImVec2(40, 40))) { selectLayer(i); doc.editMask = l.isAdjust() && l.hasMask; if (showMask) { showMask = false; changed(); } }
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !l.isAdjust()) { doc.active = i; openLayerStyle(-1); }
         if (l.isAdjust() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s adjustment: its settings are in Properties above", adjName(l.adj.kind));
         if (l.isFill() && ImGui::IsItemHovered()) ImGui::SetTooltip("Fill layer: its colours are in Properties above; paint its mask");
         if (active && !doc.editMask) dl->AddRect(ImVec2(tp.x - 2, tp.y - 2), ImVec2(tp.x + 42, tp.y + 42), C_PINK, 0, 0, 2);
@@ -7023,6 +7368,18 @@ static void layersPanel(float height) {
         char info[64];
         snprintf(info, sizeof info, "%s%s", l.blend ? blendName(l.blend) : "", l.opacity < 1 ? (std::string(l.blend ? ", " : "") + std::to_string((int)std::lround(l.opacity * 100)) + "%").c_str() : "");
         dl->AddText(ImVec2(nameX, a.y + 26), C_DIM, info);
+        if (!l.effects.empty()) {   // its layer style: the fx badge switches the effects on and off, double-click edits them
+            const ImVec2 fp(a.x + w - 30, a.y + 14);
+            ImGui::SetCursorScreenPos(fp);
+            if (ImGui::InvisibleButton("fx", ImVec2(24, 20))) { remember(l.effectsOn ? "Hide Effects" : "Show Effects"); l.effectsOn = !l.effectsOn; changed(); }
+            if (ImGui::IsItemHovered()) {
+                std::string tip = "Layer style (click: show / hide, double-click: edit):";
+                for (const LayerEffect& e : l.effects) tip += std::string("\n  ") + (e.enabled ? "" : "(off) ") + effectName(e.kind);
+                ImGui::SetTooltip("%s", tip.c_str());
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { doc.active = i; openLayerStyle(-1); }
+            }
+            dl->AddText(ImGui::GetFont(), 15, ImVec2(fp.x + 3, fp.y + 1), l.effectsOn ? C_TEXT : C_DIM, "fx");
+        }
         ImGui::SetCursorScreenPos(ImVec2(a.x, a.y + h + 1));
         ImGui::PopID();
     }
@@ -7156,6 +7513,33 @@ static void menus() {
         if (ImGui::BeginMenu("New Adjustment Layer")) { newAdjustmentMenu(); ImGui::EndMenu(); }
         if (ImGui::BeginMenu("Layer Colour")) { labelMenu(); ImGui::EndMenu(); }
         ImGui::Separator();
+        if (ImGui::BeginMenu("Layer Style", !doc.cur().isAdjust())) {
+            Layer& L = doc.cur();
+            if (item("Blending Options...")) openLayerStyle(-1);
+            ImGui::Separator();
+            for (int kind : LS_ORDER) if (item((std::string(effectName(kind)) + "...").c_str())) openLayerStyle(kind);
+            ImGui::Separator();
+            if (item("Copy Layer Style", nullptr, !L.effects.empty())) {
+                lsClipboard = L.effects; lsClipboardFull = true; lsClipboardFill = L.fillOpacity; lsClipboardInterior = L.blendInterior; lsClipboardShapes = L.transparencyShapes;
+            }
+            if (item("Paste Layer Style", nullptr, lsClipboardFull)) {
+                remember("Paste Layer Style");
+                for (int idx : layerSelection.empty() ? std::vector<int>{doc.active} : layerSelection) {
+                    if (idx < 0 || idx >= (int)doc.layers.size() || doc.layers[idx].isAdjust()) continue;
+                    Layer& T = doc.layers[idx];
+                    T.effects = lsClipboard; T.effectsOn = true; T.fillOpacity = lsClipboardFill; T.blendInterior = lsClipboardInterior; T.transparencyShapes = lsClipboardShapes;
+                }
+                changed();
+            }
+            if (item("Clear Layer Style", nullptr, !L.effects.empty() || L.fillOpacity < 1)) {
+                remember("Clear Layer Style"); L.effects.clear(); L.effectsOn = true; L.fillOpacity = 1; L.blendInterior = false; L.transparencyShapes = true; changed();
+            }
+            ImGui::Separator();
+            if (item("Global Light...")) openLayerStyle(-1);
+            if (item(L.effectsOn ? "Hide All Effects" : "Show All Effects", nullptr, !L.effects.empty())) { remember("Show Effects"); L.effectsOn = !L.effectsOn; changed(); }
+            if (item("Rasterize Layer Style", nullptr, layerHasEffects(L))) { remember("Rasterize Layer Style"); rasterizeLayerStyle(doc, L); changed(); }
+            ImGui::EndMenu();
+        }
         if (ImGui::BeginMenu("Layer Mask")) {
             if (item("Reveal All", nullptr, !mask)) { remember("Add Mask"); addMask(doc, 0); changed(); }
             if (item("Hide All", nullptr, !mask)) { remember("Add Mask"); addMask(doc, 1); changed(); }
@@ -7576,6 +7960,7 @@ void frame() {
     drawMimic();
     drawStyle();
     drawWarpText();
+    drawLayerStyle();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -8305,6 +8690,54 @@ void script(const std::string& what) {
         const bool ok = saved && rendered && boardPixel && boardPixel[0] > 245 && boardPixel[1] > 245 && boardPixel[2] > 245 && roundTrip.artboards.size() == 2 && roundTrip.artboards[0].name == "Artboard 1" && roundTrip.artboards[1].background == 1 &&
                         nested != roundTrip.groups.end() && nestedRendered && nestedPixel && nestedPixel[0] > 180 && nestedPixel[1] < 100 && nestedPixel[2] < 100 && movedAsAUnit;
         fprintf(stderr, "artboard: %s; nested group contents, group movement, board render and project round trip=%d\n", ok ? "passed" : err.c_str(), saved);
+        changed();
+        return;
+    }
+    if (what == "layer-style" || what == "layer-style-dialog") {
+        // after PhotoCraft's layer style dialog: four shapes over a mid grey, each with a different stack (drop shadow +
+        // inner bevel, outer glow + stroke, gradient overlay + satin + inner shadow, emboss + pattern overlay), saved and
+        // read back; -dialog opens Layer Style on the first with Bevel & Emboss picked
+        Fill grey; grey.kind = FILL_SOLID; grey.colour[0] = grey.colour[1] = grey.colour[2] = 0.55f;
+        doc.layers[0].fill = grey; renderFill(doc, doc.layers[0]);
+        auto shape = [&](int kind, float x0, float y0, float x1, float y1, float r, float g, float b) {
+            Shape sh; sh.kind = kind; sh.x0 = x0; sh.y0 = y0; sh.x1 = x1; sh.y1 = y1; sh.sides = 5; sh.radius = kind == SHAPE_RECT ? 40 : 0;
+            Fill f; f.kind = FILL_SOLID; f.colour[0] = r; f.colour[1] = g; f.colour[2] = b;
+            addShapeLayer(doc, sh, f);
+            return &doc.cur();
+        };
+        Layer* a = shape(SHAPE_RECT, 120, 160, 520, 480, 0.85f, 0.2f, 0.25f);
+        LayerEffect ds = defaultEffect(FX_DROP_SHADOW); ds.distance = 18; ds.size = 24; a->effects.push_back(ds);
+        LayerEffect bv = defaultEffect(FX_BEVEL); bv.size = 24; bv.depth = 1.5f; a->effects.push_back(bv);
+        Layer* b = shape(SHAPE_STAR, 640, 140, 1000, 500, 1.0f, 0.85f, 0.2f);
+        LayerEffect og = defaultEffect(FX_OUTER_GLOW); og.size = 40; og.color[0] = 1; og.color[1] = 0.6f; og.color[2] = 0.1f; b->effects.push_back(og);
+        LayerEffect st = defaultEffect(FX_STROKE); st.size = 8; st.position = STROKE_OUTSIDE; st.color[0] = 0.1f; st.color[1] = 0.1f; st.color[2] = 0.3f; b->effects.push_back(st);
+        Layer* c = shape(SHAPE_ELLIPSE, 1100, 160, 1480, 480, 0.2f, 0.5f, 0.9f);
+        LayerEffect go = defaultEffect(FX_GRADIENT_OVERLAY); go.gradient.stops = {0, 0.0f, 0.48f, 0.72f, 1, 0.9f, 1.0f, 1.0f}; go.gradient.angle = 90; go.blend = BM_Normal; c->effects.push_back(go);
+        LayerEffect sa = defaultEffect(FX_SATIN); c->effects.push_back(sa);
+        LayerEffect is = defaultEffect(FX_INNER_SHADOW); is.distance = 10; is.size = 20; c->effects.push_back(is);
+        Layer* d = shape(SHAPE_RECT, 360, 600, 1240, 900, 0.9f, 0.9f, 0.9f);
+        ensureBuiltinPatterns(); syncFxPatterns();
+        LayerEffect po = defaultEffect(FX_PATTERN_OVERLAY); po.pattern = "Bricks"; po.blend = BM_Multiply; po.patternScale = 2; d->effects.push_back(po);
+        LayerEffect em = defaultEffect(FX_BEVEL); em.bevelStyle = BEVEL_PILLOW; em.size = 20; d->effects.push_back(em);
+        d->fillOpacity = 0.8f;
+        std::string err;
+        const std::string project = scriptPath("layer-style-roundtrip.chimera").u8string();
+        Doc back;
+        const bool saved = saveProject(doc, project, err) && openDoc(project, back, err);
+        bool same = saved && back.layers.size() == doc.layers.size();
+        for (size_t i = 0; same && i < doc.layers.size(); ++i) {
+            same = back.layers[i].effects.size() == doc.layers[i].effects.size() && std::fabs(back.layers[i].fillOpacity - doc.layers[i].fillOpacity) < 1e-6f;
+            for (size_t k = 0; same && k < doc.layers[i].effects.size(); ++k) same = back.layers[i].effects[k].save() == doc.layers[i].effects[k].save();
+        }
+        Image before, after;
+        composite(doc, before, {0, 0, doc.w, doc.h}, false);
+        composite(back, after, {0, 0, doc.w, doc.h}, false);
+        const bool pixels = before.px == after.px;
+        // below the first shape: its drop shadow darkens the grey
+        const uint8_t* under = before.at(330, 495);
+        const bool shadow = under[0] < 120;
+        fprintf(stderr, "layer-style: %s; saved=%d same settings=%d same pixels=%d shadow=%d\n", saved && same && pixels && shadow ? "passed" : "failed", saved, same, pixels, shadow);
+        if (what == "layer-style-dialog") { doc.active = 1; openLayerStyle(FX_BEVEL); }
         changed();
         return;
     }

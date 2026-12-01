@@ -185,6 +185,8 @@ static std::vector<float> curveLut(const std::vector<float>& xy) {
     return out;
 }
 
+std::vector<float> curveSplineLut(const std::vector<float>& xy) { return curveLut(xy); }
+
 static float posterize(float v, int levels) {
     const float n = (float)std::clamp(levels, 2, 255);
     const float x = std::round(std::clamp(v, 0.0f, 1.0f) * 255.0f);

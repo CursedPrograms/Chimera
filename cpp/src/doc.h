@@ -4,6 +4,7 @@
 #include "shape.h"
 #include "text.h"
 #include "adjust.h"
+#include "layerfx.h"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -92,6 +93,12 @@ struct Layer {
     Text text; bool hasText = false;             // a text layer (a fill layer only where its letters are)
     bool isText() const { return hasText; }
     uint8_t maskAt(int lx, int ly) const { return hasMask && maskOn ? mask[(size_t)ly * img.w + lx] : 255; }
+    // its layer style (Photoshop's layer effects, layerfx.h) and the Blending Options that go with it
+    std::vector<LayerEffect> effects;
+    bool effectsOn = true;                       // the Layers panel's eye on "Effects"
+    float fillOpacity = 1.0f;                    // Fill: the layer's own pixels only, not its effects
+    bool blendInterior = false;                  // Blend Interior Effects as Group
+    bool transparencyShapes = true;              // Transparency Shapes Layer
 };
 
 struct Doc {
@@ -113,6 +120,7 @@ struct Doc {
     // the History Brush's source: the layers as they were when it opened (or Set Source); shared, so undo's copies
     // of the document don't copy it
     std::shared_ptr<const std::vector<Layer>> historyState;
+    GlobalLight light;                           // Layer Style's Use Global Light
     bool dirty = false;
 
     Layer& cur() { return layers[active]; }
@@ -143,6 +151,15 @@ bool layerShown(const Doc& d, int layerIndex); // the layer and each containing 
 int maxGroupDepth(const Doc& d);
 bool groupLocked(const Doc& d, int groupId);
 void moveGroupContents(Doc& d, int groupId, int dx, int dy);
+
+// ---- layer styles (layerfx.cpp)
+struct FxPatternRef { std::string name; Image img; };   // a copy: the app's list may move
+void setEffectPatterns(const std::vector<FxPatternRef>& patterns);   // the patterns Pattern Overlay & co. can use
+bool layerHasEffects(const Layer& l);            // an enabled effect, and the layer's effects switched on
+int effectsMargin(const Layer& l);               // how far its effects reach past its pixels
+// the layer and its effects composited onto buf (float RGBA, straight alpha, over r); cov: a clipped layer's base
+void drawLayerWithEffects(const Layer& l, std::vector<float>& buf, Rect r, const GlobalLight& light, const float* cov);
+void rasterizeLayerStyle(const Doc& d, Layer& l);   // bake its effects (and Fill) into canvas-sized pixels; merges do this too
 
 // ---- artboards, after PhotoCraft (crates/engine/src/cmd/artboard_cmds.rs and ui-egui/src/tools/artboard_tool.rs).
 // A board is a group (Doc::artboards[i].groupId) masked to its rect, with a "Background" rectangle at its base.

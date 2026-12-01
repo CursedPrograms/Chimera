@@ -803,7 +803,8 @@ static void compositeFlat(const Doc& d, Image& out, Rect r, bool showMask, bool 
             }
         }
         if (l.isAdjust()) drawAdjust(l, buf, r, l.blend, l.opacity, c);
-        else drawLayer(l, buf, r, l.blend, l.opacity, c);
+        else if (layerHasEffects(l)) drawLayerWithEffects(l, buf, r, d.light, c);   // its layer style (layerfx.cpp)
+        else drawLayer(l, buf, r, l.blend, l.opacity * std::clamp(l.fillOpacity, 0.0f, 1.0f), c);
         if (startsClipBase) clipFloor = buf;
         if (i == 0 && !isolated) floor = buf;
     }
@@ -818,7 +819,7 @@ static void compositeFlat(const Doc& d, Image& out, Rect r, bool showMask, bool 
 static void appendTreeLayers(const Doc& source, int parent, std::vector<Layer>& output, Rect r);
 
 static Layer renderGroupLayer(const Doc& source, const LayerGroup& group, Rect r) {
-    Doc children; children.w = source.w; children.h = source.h; children.active = 0;
+    Doc children; children.w = source.w; children.h = source.h; children.active = 0; children.light = source.light;
     appendTreeLayers(source, group.id, children.layers, r);
     if (children.layers.empty()) children.layers.push_back(emptyLayer(source, group.name));
     children.layers.front().clip = false;
@@ -871,7 +872,7 @@ void composite(const Doc& d, Image& out, Rect r, bool showMask) {
         }
         return;
     }
-    Doc flat; flat.w = d.w; flat.h = d.h; flat.active = 0;
+    Doc flat; flat.w = d.w; flat.h = d.h; flat.active = 0; flat.light = d.light;
     appendTreeLayers(d, 0, flat.layers, r);
     if (flat.layers.empty()) flat.layers.push_back(emptyLayer(d, "Empty"));
     flat.layers.front().clip = false;
@@ -884,7 +885,7 @@ bool renderArtboard(const Doc& d, int groupId, Image& out) {
     if (board == d.artboards.end() || board->rect.empty()) return false;
     // after PhotoCraft (crates/doc/src/comps.rs artboard rendering): flatten the board subtree in stack order;
     // nested groups and their own blend/mask settings stay inside the board composite.
-    Doc content; content.w = d.w; content.h = d.h; content.active = 0;
+    Doc content; content.w = d.w; content.h = d.h; content.active = 0; content.light = d.light;
     appendTreeLayers(d, groupId, content.layers, board->rect);
     if (content.layers.empty()) return false;
     content.layers.front().clip = false;
@@ -899,8 +900,39 @@ bool renderArtboard(const Doc& d, int groupId, Image& out) {
     return true;
 }
 
-// merge layer `top` into `bottom` (both canvas-covering), keeping bottom's blend
-static void mergeInto(Doc& d, Layer& bottom, const Layer& top) {
+// after PhotoCraft (Layer > Rasterize > Layer Style): the layer with its effects and Fill rendered over nothing, as its
+// pixels; its opacity and blend mode stay as they were
+void rasterizeLayerStyle(const Doc& d, Layer& l) {
+    if (!layerHasEffects(l) && l.fillOpacity >= 1) return;
+    const Rect r{0, 0, d.w, d.h};
+    std::vector<float> buf((size_t)d.w * d.h * 4, 0.0f);
+    Layer src = l;
+    src.opacity = 1; src.blend = BM_Normal;
+    if (layerHasEffects(src)) drawLayerWithEffects(src, buf, r, d.light, nullptr);
+    else {   // only Fill below 100 %
+        for (int y = 0; y < l.img.h; ++y) for (int x = 0; x < l.img.w; ++x) {
+            const int cx = x + l.x, cy = y + l.y;
+            if (cx < 0 || cy < 0 || cx >= d.w || cy >= d.h) continue;
+            const uint8_t* p = l.img.at(x, y);
+            float* b = &buf[((size_t)cy * d.w + cx) * 4];
+            b[0] = p[0] / 255.0f; b[1] = p[1] / 255.0f; b[2] = p[2] / 255.0f;
+            b[3] = p[3] / 255.0f * l.maskAt(x, y) / 255.0f * std::clamp(l.fillOpacity, 0.0f, 1.0f);
+        }
+    }
+    Image out(d.w, d.h);
+    for (size_t i = 0; i < buf.size(); ++i) out.px[i] = to8(buf[i]);
+    l.img = std::move(out); l.x = l.y = 0;
+    l.hasMask = false; l.mask.clear();
+    l.effects.clear(); l.effectsOn = true; l.fillOpacity = 1; l.blendInterior = false;
+    l.fill = Fill(); l.shape = Shape(); l.hasText = false;
+}
+
+// merge layer `top` into `bottom` (both canvas-covering), keeping bottom's blend; a layer style is baked in first
+static void mergeInto(Doc& d, Layer& bottom, const Layer& topIn) {
+    Layer baked;
+    const bool bake = layerHasEffects(topIn) || topIn.fillOpacity < 1;
+    if (bake) { baked = topIn; rasterizeLayerStyle(d, baked); }
+    const Layer& top = bake ? baked : topIn;
     expandToCanvas(d, bottom);
     if (top.isAdjust()) {
         AdjPrepared* prep = adjPrepare(top.adj);
@@ -1194,6 +1226,30 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                 r.i += 4; n.dpi = r.f();
                 if (!std::isfinite(n.dpi) || n.dpi < 1.0f || n.dpi > 30000.0f) r.ok = false;
             }
+            if (r.ok && r.i < b.size()) {
+                if (r.i + 8 > b.size() || memcmp(b.data() + r.i, "LFX1", 4)) { err = "The project has an unknown extension"; return false; }
+                r.i += 4;
+                n.light.angle = r.f(); n.light.altitude = r.f();
+                if (!std::isfinite(n.light.angle) || !std::isfinite(n.light.altitude)) r.ok = false;
+                const uint32_t count = r.u32();
+                if (count != n.layers.size()) r.ok = false;
+                for (uint32_t i = 0; i < count && r.ok; ++i) {
+                    Layer& l = n.layers[i];
+                    l.fillOpacity = r.f();
+                    if (!std::isfinite(l.fillOpacity)) r.ok = false;
+                    l.fillOpacity = std::clamp(l.fillOpacity, 0.0f, 1.0f);
+                    const uint32_t flags = r.u32();
+                    l.effectsOn = flags & 1; l.blendInterior = flags & 2; l.transparencyShapes = flags & 4;
+                    const uint32_t effects = r.u32();
+                    if (effects > 1000) { r.ok = false; break; }
+                    for (uint32_t k = 0; k < effects && r.ok; ++k) {
+                        const std::vector<uint8_t> t = r.bytes();
+                        LayerEffect e;
+                        if (!e.load(std::string(t.begin(), t.end()))) r.ok = false;
+                        else l.effects.push_back(e);
+                    }
+                }
+            }
             for (const LayerGroup& g : n.groups) {
                 if (g.stackIndex < 0 || g.stackIndex > (int)n.layers.size()) { r.ok = false; break; }
                 int parent = g.parentId;
@@ -1352,6 +1408,16 @@ bool saveProject(const Doc& d, const std::string& path, std::string& err) {
     putU32(o, (uint32_t)d.artboards.size());
     for (const Artboard& a : d.artboards) putU32(o, (uint32_t)a.groupId);
     o.insert(o.end(), {'D', 'P', 'I', '1'}); putF(o, std::clamp(d.dpi, 1.0f, 30000.0f));
+    // layer styles: the global light, then per layer its Blending Options and effects (layerfx.cpp's text form)
+    o.insert(o.end(), {'L', 'F', 'X', '1'});
+    putF(o, d.light.angle); putF(o, d.light.altitude);
+    putU32(o, (uint32_t)d.layers.size());
+    for (const Layer& l : d.layers) {
+        putF(o, l.fillOpacity);
+        putU32(o, (l.effectsOn ? 1u : 0u) | (l.blendInterior ? 2u : 0u) | (l.transparencyShapes ? 4u : 0u));
+        putU32(o, (uint32_t)l.effects.size());
+        for (const LayerEffect& e : l.effects) { const std::string t = e.save(); putBytes(o, (const uint8_t*)t.data(), t.size()); }
+    }
     if (!writeFile(path, o)) { err = "Can't write " + path; return false; }
     return true;
 }

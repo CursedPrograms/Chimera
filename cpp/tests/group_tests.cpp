@@ -15,6 +15,10 @@
 #include <numeric>
 #include <vector>
 
+namespace LayerFxTests {
+bool distancesAndBlurs(); bool gradientsAndLight(); bool bevelsMatchPhotoCraft(); bool glowsShadowsAndSatin();
+bool strokeEmbossCountsInside(); bool compositesOverBackdrop();
+}
 namespace App {
 bool typeMoveDocumentEdge(ImGuiInputTextState* state, bool end, int cursor, int anchor, bool hadSelection, bool extend);
 bool typeMoveVerticalCaret(ImGuiInputTextState* state, const std::string& text, int cursor, int selectionStart, int selectionEnd, int selectionAnchor, bool hadSelection, int direction, bool extend);
@@ -2455,6 +2459,12 @@ int runSelfTests() {
         {"artboard resize keeps contents and shapes stay whole", artboardResizeKeepsContentsAndShapesStayWhole},
         {"artboard duplicate copies nested groups", artboardDuplicateCopiesNestedGroups},
         {"artboard canvas growth keeps everything aligned", artboardGrowCanvasKeepsEverythingAligned},
+        {"layer style distances, chamfer, spread and tent blurs match PhotoCraft", LayerFxTests::distancesAndBlurs},
+        {"layer style gradients snap and sample corners; light offsets", LayerFxTests::gradientsAndLight},
+        {"layer style bevels: smooth, chisel facets, emboss and pillow", LayerFxTests::bevelsMatchPhotoCraft},
+        {"layer style glows, shadows, noise and satin match Photoshop's readings", LayerFxTests::glowsShadowsAndSatin},
+        {"layer style inside Stroke Emboss blends with the layer", LayerFxTests::strokeEmbossCountsInside},
+        {"layer style stack composites: shadow, Fill 0 % stroke, overlay, switch, round trip", LayerFxTests::compositesOverBackdrop},
     };
     int failed = 0;
     for (const Test& test : tests) {

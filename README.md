@@ -184,6 +184,12 @@ Mimic is installed, or in a Mimic folder nearby; otherwise use **Filter > Mimic 
 - **Healing:** Spot Healing, Remove, Healing Brush, Patch, Content-Aware Move and **Edit > Content-Aware Fill**
   (PatchMatch, after PhotoCraft).
 - **Selections:** Quick Selection (min-cut, as Photoshop's brush) and **Magnetic Lasso** (the live wire).
+- **Layer styles** (Layer > Layer Style, or double-click a layer's thumbnail): Drop Shadow, Inner Shadow, Outer and
+  Inner Glow, Bevel & Emboss (inner, outer, emboss, pillow, stroke emboss; smooth or chiselled; gloss contour, Contour
+  and Texture), Satin, Color, Gradient and Pattern Overlay and Stroke (colour, gradient or pattern), with Photoshop's
+  contour presets, the global light, Fill opacity, Blend Interior Effects as Group, several strokes / shadows /
+  overlays per layer, Copy / Paste / Clear Layer Style and Rasterize Layer Style. The fx badge on a layer switches its
+  effects on and off. Ported from PhotoCraft's renderer, checked against Photoshop's own readings.
 - **Artboards:** draw boards, drag one to move it with everything on it, drag its handles to resize it (Shift keeps
   the proportions), and click a "+" beside it for a new board of the same size (Alt: a copy with its contents). The
   canvas grows in any direction to hold every board. Size presets (iPhone, iPad, web, Instagram, Letter, A4), Make

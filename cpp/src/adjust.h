@@ -53,3 +53,5 @@ AdjPrepared* adjPrepare(const Adjustment& a);
 void adjFree(AdjPrepared* p);
 // one pixel, straight RGB 0..1, in place; x, y: canvas place (Gradient Map's dither)
 void adjApply(const Adjustment& a, const AdjPrepared* p, float rgb[3], int x, int y);
+// Curves' natural cubic spline through x, y pairs (0..1), as a 4096-entry table (layer style contours use it too)
+std::vector<float> curveSplineLut(const std::vector<float>& xy);
