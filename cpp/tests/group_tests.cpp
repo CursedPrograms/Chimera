@@ -406,6 +406,21 @@ static bool selectedPathComponentsAlignAndDistribute() {
            !App::alignPathComponents(fewer, {0, 99}, App::PATH_ALIGN_LEFT);
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/transform_tool/tests.rs free_transform_moves_the_selected_path_not_pixels)
+static bool pathTransformMovesAnchorsAndHandlesAroundItsCenter() {
+    BezierPath path = rectangularPath(10, 10, 30, 20);
+    path[0].knots[0].ox = 15; path[0].knots[0].oy = 12;
+    if (!App::transformPath(path, 2, 1, 90) ||
+        std::fabs(path[0].knots[0].ax - 25) > 0.001f || std::fabs(path[0].knots[0].ay + 5) > 0.001f ||
+        std::fabs(path[0].knots[0].ox - 23) > 0.001f || std::fabs(path[0].knots[0].oy - 5) > 0.001f ||
+        path[0].knots[0].smooth) return false;
+    const BezierPath before = path;
+    BezierPath empty;
+    return !App::transformPath(path, 0, 1, 0) && path[0].knots[0].ax == before[0].knots[0].ax &&
+           !App::transformPath(path, 1, 1, 1e7f) && path[0].knots[0].ax == before[0].knots[0].ax &&
+           !App::transformPath(empty, 1, 1, 0);
+}
+
 // after PhotoCraft (crates/ui-egui/src/tools/direct_select.rs marquee and anchor drag)
 static bool directSelectionMarqueePicksAndMovesAnchors() {
     BezierPath path = rectangularPath(2, 2, 20, 20);
@@ -3108,6 +3123,7 @@ int runSelfTests() {
         {"Path components merge their coverage", pathComponentsMergeTheirCoverage},
         {"Path components can be arranged as units", pathComponentsCanBeArrangedAsUnits},
         {"Selected path components align and distribute", selectedPathComponentsAlignAndDistribute},
+        {"Path transform moves anchors and handles around its center", pathTransformMovesAnchorsAndHandlesAroundItsCenter},
         {"Direct Selection marquee picks and moves anchors", directSelectionMarqueePicksAndMovesAnchors},
         {"Custom shape preset library persists named paths", customShapePresetLibraryPersistsNamedPaths},
         {"Fill Path honours contents and selection", pathFillHonoursDialogContentsAndSelection},

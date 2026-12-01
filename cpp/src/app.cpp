@@ -873,6 +873,9 @@ enum Dlg { D_NONE, D_NEW, D_IMGSIZE, D_CANVAS, D_BC, D_HS, D_BW, D_CURVES, D_LEV
           D_EXPAND, D_CONTRACT, D_SMOOTH, D_BORDER, D_PATHSEL, D_PATHFILL, D_PATHSTROKE, D_PATHDEFINE };
 static int dlg = D_NONE; static bool dlgOpen = false;
 static Doc dlgBackup; static Work dlgOrig; static bool dlgPreview = true, dlgDirty = false;
+static bool dlgTransformsPath = false;
+static BezierPath dlgPathBackup;
+static std::string dlgPathName;
 static float p[8]; static bool pb[3]; static int pi[4];
 static float bwW[6] = {40, 60, 40, 60, 20, 80}; static float bwTint[3] = {0.88f, 0.69f, 0.5f};
 static std::vector<float> cx[4], cy[4]; static int curveCh = 0, curveDrag = -1;
@@ -886,6 +889,7 @@ static bool needsTarget(int d) { return (d >= D_BC && d <= D_THRESH && d != D_FE
 static bool pixelLayer();
 static bool lsBlend(const char* label, int* mode);
 static const BezierPath* pathDocumentTarget(const Doc& source, const std::string& name);
+static BezierPath* mutablePathDocumentTarget(Doc& source, const std::string& name);
 bool pathSelectionCombine(Doc& target, const BezierPath& path, float feather, bool antiAliased, int mode);
 bool pathFillApply(Doc& target, const BezierPath& path, const uint8_t rgba[4], float opacity, int blend, float feather, bool antiAliased);
 bool pathStrokeApply(Doc& target, const BezierPath& path, int tool, float size, float hardness, float opacity,
@@ -937,7 +941,20 @@ static void openDlg(int d) {
     case D_CURVES: for (int c = 0; c < 4; ++c) { cx[c] = {0, 1}; cy[c] = {0, 1}; } curveCh = 0; break;
     case D_BW: { const float def[6] = {40, 60, 40, 60, 20, 80}; memcpy(bwW, def, sizeof def); break; }
     case D_RENAME: snprintf(renameBuf, sizeof renameBuf, "%s", doc.cur().name.c_str()); break;
-    case D_TRANSFORM: pi[0] = pi[1] = 100; pb[0] = true; p[0] = 0; dlgBackup = doc; break;
+    case D_TRANSFORM:
+        pi[0] = pi[1] = 100; pb[0] = true; p[0] = 0; dlgBackup = doc;
+        dlgTransformsPath = Toolbar::current() == Toolbar::PATH_SELECTION || Toolbar::current() == Toolbar::DIRECT_SELECTION;
+        if (dlgTransformsPath) {
+            dlgPathName = selectedPath;
+            const BezierPath* target = pathDocumentTarget(doc, dlgPathName);
+            if (!target || target->empty()) {
+                dlgPathName = "work";
+                target = pathDocumentTarget(doc, dlgPathName);
+            }
+            if (target && !target->empty()) dlgPathBackup = *target;
+            else dlgTransformsPath = false;
+        }
+        break;
     case D_REFINE: {
         const Layer& l = doc.cur();
         rfSrc.assign((size_t)doc.w * doc.h, 0.0f);
@@ -1059,9 +1076,19 @@ static void refineApply() {
 static void preview() {
     if (dlg == D_REFINE) { refinePreview(); return; }
     if (dlg == D_TRANSFORM) {
-        // from the layer as it was, every time
-        doc.layers[doc.active] = dlgBackup.layers[doc.active];
-        transformLayer(doc, pi[0] / 100.0f, (pb[0] ? pi[0] : pi[1]) / 100.0f, p[0]);
+        if (dlgTransformsPath) {
+            BezierPath* target = mutablePathDocumentTarget(doc, dlgPathName);
+            if (!target) say("The path no longer exists");
+            else {
+                *target = dlgPathBackup;
+                if (!App::transformPath(*target, pi[0] / 100.0f, (pb[0] ? pi[0] : pi[1]) / 100.0f, p[0]))
+                    say("The path could not be transformed");
+            }
+        } else {
+            // from the layer as it was, every time
+            doc.layers[doc.active] = dlgBackup.layers[doc.active];
+            transformLayer(doc, pi[0] / 100.0f, (pb[0] ? pi[0] : pi[1]) / 100.0f, p[0]);
+        }
         changed();
         return;
     }
@@ -1105,9 +1132,18 @@ static void closeDlg(bool ok) {
         dlgBackup = Doc(); rfSrc.clear(); rfRgb.clear(); rfOut.clear(); rfCache = RefineCache();
     }
     if (dlg == D_TRANSFORM) {
-        if (ok) hist.push(dlgBackup, "Free Transform");
-        else { doc.layers[doc.active] = dlgBackup.layers[doc.active]; changed(); }
+        if (dlgTransformsPath) {
+            if (ok) hist.push(dlgBackup, "Transform Path");
+            else {
+                BezierPath* target = mutablePathDocumentTarget(doc, dlgPathName);
+                if (target) { *target = dlgPathBackup; changed(); }
+            }
+        } else {
+            if (ok) hist.push(dlgBackup, "Free Transform");
+            else { doc.layers[doc.active] = dlgBackup.layers[doc.active]; changed(); }
+        }
         dlgBackup = Doc();
+        dlgPathBackup.clear(); dlgPathName.clear(); dlgTransformsPath = false;
     }
     if (needsTarget(dlg)) {
         if (ok) { if (!dlgPreview) { dlgPreview = true; preview(); } hist.push(dlgBackup, "Adjustment"); }
@@ -1174,7 +1210,7 @@ static void drawDialog() {
     ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg] = dlg == D_REFINE ? ImVec4(0, 0, 0, 0) : dim;   // no dimming over the edge being judged
     if (!ImGui::BeginPopupModal("dlg", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) return;
     ImGui::PushStyleColor(ImGuiCol_Text, col4(C_PINK));
-    ImGui::TextUnformatted(titles[dlg]);
+    ImGui::TextUnformatted(dlg == D_TRANSFORM && dlgTransformsPath ? "Free Transform Path" : titles[dlg]);
     ImGui::PopStyleColor();
     ImGui::Separator();
     bool ch = false;
@@ -1372,8 +1408,8 @@ static void drawDialog() {
         break;
     }
     case D_TRANSFORM:
-        ImGui::SliderInt(pb[0] ? "Scale (%)" : "Width (%)", &pi[0], 1, 400); ch |= ImGui::IsItemDeactivatedAfterEdit();
-        if (!pb[0]) { ImGui::SliderInt("Height (%)", &pi[1], 1, 400); ch |= ImGui::IsItemDeactivatedAfterEdit(); }
+        ImGui::SliderInt(pb[0] ? "Scale (%)" : "Width (%)", &pi[0], 1, dlgTransformsPath ? 10000 : 400); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        if (!pb[0]) { ImGui::SliderInt("Height (%)", &pi[1], 1, dlgTransformsPath ? 10000 : 400); ch |= ImGui::IsItemDeactivatedAfterEdit(); }
         ImGui::SliderFloat("Rotate", &p[0], -180, 180, "%.1f deg"); ch |= ImGui::IsItemDeactivatedAfterEdit();
         ch |= ImGui::Checkbox("Keep proportions", &pb[0]);
         ImGui::SameLine();
@@ -1381,7 +1417,7 @@ static void drawDialog() {
         ImGui::SameLine();
         if (ImGui::Button("90 right")) { p[0] += 90; ch = true; }
         if (p[0] > 180) p[0] -= 360; if (p[0] < -180) p[0] += 360;
-        ImGui::TextDisabled("The layer and its mask, round the layer's centre.");
+        ImGui::TextDisabled(dlgTransformsPath ? "The selected path, round its centre." : "The layer and its mask, round the layer's centre.");
         break;
     case D_RENAME: ImGui::SetKeyboardFocusHere(); if (ImGui::InputText("Name", renameBuf, sizeof renameBuf, ImGuiInputTextFlags_EnterReturnsTrue)) { remember("Rename"); doc.cur().name = renameBuf; closeDlg(true); ImGui::PopItemWidth(); ImGui::EndPopup(); return; } break;
     case D_ABOUT: {   // the splash, as it shows while Chimera loads
@@ -3539,6 +3575,12 @@ static const BezierPath* pathDocumentTarget(const Doc& source, const std::string
                                     [&](const NamedPath& path) { return path.name == name; });
     return found == source.paths.end() ? nullptr : &found->path;
 }
+static BezierPath* mutablePathDocumentTarget(Doc& source, const std::string& name) {
+    if (name == "work") return source.workPath.empty() ? nullptr : &source.workPath;
+    const auto found = std::find_if(source.paths.begin(), source.paths.end(),
+                                    [&](const NamedPath& path) { return path.name == name; });
+    return found == source.paths.end() ? nullptr : &found->path;
+}
 // after PhotoCraft (crates/ui-egui/src/canvas/canvas_tool_menu.rs): find the path under a canvas context click.
 bool pathContextHit(const BezierPath& path, float x, float y, float viewZoom, float tolerancePixels) {
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(viewZoom) || viewZoom <= 0 ||
@@ -3864,6 +3906,47 @@ bool mergePathComponents(const BezierPath& path, double tolerance, BezierPath& m
             knot.ix = (float)((knot.ix + originX) / scale); knot.iy = (float)((knot.iy + originY) / scale);
             knot.ox = (float)((knot.ox + originX) / scale); knot.oy = (float)((knot.oy + originY) / scale);
         }
+    return true;
+}
+
+// after PhotoCraft (crates/ui-egui/src/tools/transform_tool/begin.rs begin_path)
+bool transformPath(BezierPath& path, float scaleX, float scaleY, float degrees) {
+    if (path.empty() || !std::isfinite(scaleX) || !std::isfinite(scaleY) || !std::isfinite(degrees) ||
+        std::fabs((double)degrees) > 1e6 || scaleX < 0.01f || scaleX > 100.0f ||
+        scaleY < 0.01f || scaleY > 100.0f) return false;
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool hasPoint = false;
+    for (const Subpath& subpath : path)
+        for (const Knot& knot : subpath.knots)
+            for (const float value : {knot.ax, knot.ay, knot.ix, knot.iy, knot.ox, knot.oy}) {
+                if (!std::isfinite(value) || std::fabs((double)value) > 1e9) return false;
+            }
+    auto include = [&](float x, float y) {
+        if (!hasPoint) { x0 = x1 = x; y0 = y1 = y; hasPoint = true; }
+        else { x0 = std::min(x0, (double)x); y0 = std::min(y0, (double)y); x1 = std::max(x1, (double)x); y1 = std::max(y1, (double)y); }
+    };
+    for (const Subpath& subpath : path)
+        for (const Knot& knot : subpath.knots) {
+            include(knot.ax, knot.ay); include(knot.ix, knot.iy); include(knot.ox, knot.oy);
+        }
+    if (!hasPoint) return false;
+    const double cx = (x0 + x1) * 0.5, cy = (y0 + y1) * 0.5;
+    const double radians = degrees * 0.017453292519943295;
+    const double cosine = std::cos(radians), sine = std::sin(radians);
+    BezierPath transformed = path;
+    for (Subpath& subpath : transformed)
+        for (Knot& knot : subpath.knots) {
+            auto map = [&](float& x, float& y) {
+                const double dx = (x - cx) * scaleX, dy = (y - cy) * scaleY;
+                const double nx = cx + dx * cosine - dy * sine;
+                const double ny = cy + dx * sine + dy * cosine;
+                if (!std::isfinite(nx) || !std::isfinite(ny) || std::fabs(nx) > 1e9 || std::fabs(ny) > 1e9) return false;
+                x = (float)nx; y = (float)ny;
+                return true;
+            };
+            if (!map(knot.ax, knot.ay) || !map(knot.ix, knot.iy) || !map(knot.ox, knot.oy)) return false;
+        }
+    path = std::move(transformed);
     return true;
 }
 
@@ -10739,7 +10822,7 @@ static bool jobRunning() { return !clOut.empty() || !btOut.empty() || !mmRun.out
 bool busy() { return jobRunning() || Changeling::stepsLoading(); }
 
 void script(const std::string& what) {
-    if (what == "paths") {
+    if (what == "paths" || what == "paths-transform") {
         noDoc = false;
         doc = newDoc(640, 420, true); hist = History();
         addLayer(doc, emptyLayer(doc, "Path artwork"));
@@ -10806,6 +10889,7 @@ void script(const std::string& what) {
         fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; traced %zu subpaths; combined %zu paths; merged=%d; copied component=%d; tool=%s; fill and stroke rendered; visible=%d\n",
                 saved ? "saved" : err.c_str(), doc.paths.size(), traced.size(), doc.workPath.size(), mergedPath, copiedPath,
                 Toolbar::label(Toolbar::current()), noDoc ? 0 : 1);
+        if (what == "paths-transform") { doc.workPath.clear(); selectedPath = "Path 1"; openDlg(D_TRANSFORM); }
         return;
     }
     if (what == "area") {
