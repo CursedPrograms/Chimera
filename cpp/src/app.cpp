@@ -12872,6 +12872,205 @@ void script(const std::string& what) {
         changed();
         return;
     }
+    if (what == "merge" || what == "merge-pano" || what == "merge-hdr" || what == "merge-stack") {
+        // Exercises Photomerge (3 overlapping crops with gain mismatch), Merge to HDR Pro (3 EV bracket),
+        // and Stack Mode Median (5 frames removing a bright moving object) on the opened picture.
+        Toolbar::select(Toolbar::MOVE); syncTool();
+        Doc work = doc;
+        if (work.w > 480 || work.h > 480) {
+            const float sc = std::min(480.0f / std::max(1, work.w), 480.0f / std::max(1, work.h));
+            resizeImage(work, std::max(160, int(std::lround(work.w * sc))), std::max(120, int(std::lround(work.h * sc))));
+        }
+        Image base(work.w, work.h);
+        composite(work, base, {0, 0, work.w, work.h}, false);
+        const int bw = base.w, bh = base.h;
+        auto clamp8 = [](float v) -> uint8_t {
+            return uint8_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+        };
+
+        // 1) Panorama from 3 overlapping horizontal crops (middle frame lifted +12% to verify photometric gain + multiband).
+        const int cw = std::max(64, (bw * 55) / 100);
+        const int xStarts[3] = {0, (bw - cw) / 2, bw - cw};
+        const float gains[3] = {1.0f, 1.12f, 1.0f};
+        std::vector<Merge::PhotoSource> panoSrcs;
+        for (int k = 0; k < 3; ++k) {
+            Merge::PhotoSource ps;
+            ps.name = "crop" + std::to_string(k);
+            ps.img = Image(cw, bh);
+            for (int y = 0; y < bh; ++y) {
+                for (int x = 0; x < cw; ++x) {
+                    const uint8_t* sp = base.at(xStarts[k] + x, y);
+                    uint8_t* dp = ps.img.at(x, y);
+                    dp[0] = clamp8((sp[0] / 255.0f) * gains[k]);
+                    dp[1] = clamp8((sp[1] / 255.0f) * gains[k]);
+                    dp[2] = clamp8((sp[2] / 255.0f) * gains[k]);
+                    dp[3] = 255;
+                }
+            }
+            panoSrcs.push_back(std::move(ps));
+        }
+        Merge::PhotomergeOpts pmOpts;
+        pmOpts.layout = Merge::Layout::Reposition;
+        pmOpts.blend = true;
+        Doc panoDoc;
+        Merge::PhotomergeResult pmRes;
+        std::string pmErr;
+        const bool panoOk = Merge::photomerge(panoSrcs, pmOpts, panoDoc, pmRes, pmErr) && pmRes.placed.size() == 3;
+        Image panoComp(panoDoc.w, panoDoc.h);
+        double panoRms = 999.0;
+        if (panoOk) {
+            composite(panoDoc, panoComp, {0, 0, panoDoc.w, panoDoc.h}, false);
+            double s2 = 0.0;
+            size_t cnt = 0;
+            const int oy = panoDoc.layers[0].y;
+            const int mw = std::min(bw, panoComp.w), mh = std::min(bh, panoComp.h - oy);
+            for (int y = 0; y < mh; ++y) {
+                for (int x = 0; x < mw; ++x) {
+                    const uint8_t* a = base.at(x, y);
+                    const uint8_t* b = panoComp.at(x, y + oy);
+                    for (int c = 0; c < 3; ++c) {
+                        const double d = double(a[c]) - double(b[c]);
+                        s2 += d * d;
+                        ++cnt;
+                    }
+                }
+            }
+            panoRms = cnt ? std::sqrt(s2 / double(cnt)) : 999.0;
+        }
+
+        // 2) HDR from 3 synthetic exposures (-2 EV, 0 EV, +2 EV).
+        const double dts[3] = {0.25, 1.0, 4.0};
+        std::vector<Merge::PhotoSource> hdrSrcs;
+        for (int k = 0; k < 3; ++k) {
+            Merge::PhotoSource ps;
+            ps.name = "ev" + std::to_string(k);
+            ps.img = Image(bw, bh);
+            ps.exposureFactor = dts[k];
+            for (int y = 0; y < bh; ++y) {
+                for (int x = 0; x < bw; ++x) {
+                    const uint8_t* sp = base.at(x, y);
+                    uint8_t* dp = ps.img.at(x, y);
+                    for (int c = 0; c < 3; ++c) {
+                        const float lin = Merge::srgbToLinear(sp[c] / 255.0f) * float(dts[k]);
+                        dp[c] = clamp8(Merge::linearToSrgb(std::clamp(lin, 0.0f, 1.0f)));
+                    }
+                    dp[3] = 255;
+                }
+            }
+            hdrSrcs.push_back(std::move(ps));
+        }
+        Merge::MergeToHdrOpts hdrOpts;
+        hdrOpts.align = true;
+        hdrOpts.removeGhosts = false;
+        hdrOpts.outputLinear32 = false;
+        hdrOpts.tone.kind = Merge::ToneMethodKind::LocalAdaptation;
+        hdrOpts.tone.local.radius = 10.0f;
+        hdrOpts.tone.local.strength = 0.55f;
+        hdrOpts.tone.local.detail = 15.0f;
+        hdrOpts.tone.local.saturation = 10.0f;
+        Doc hdrDoc;
+        Merge::MergeToHdrResult hdrRes;
+        std::string hdrErrStr;
+        const bool hdrOk = Merge::mergeToHdrPro(hdrSrcs, hdrOpts, hdrDoc, hdrRes, hdrErrStr) && !hdrDoc.layers.empty();
+
+        // 3) Median stack over 5 layers with a moving bright magenta block at 5 disjoint positions.
+        Doc stackDoc;
+        stackDoc.w = bw;
+        stackDoc.h = bh;
+        stackDoc.sel.assign(size_t(bw) * size_t(bh), 0);
+        const int boxW = std::max(24, bw / 8), boxH = std::max(24, bh / 7);
+        const int boxY = (bh - boxH) / 2;
+        int boxXs[5];
+        for (int k = 0; k < 5; ++k) {
+            boxXs[k] = (bw / 10) + k * ((bw * 8 / 10 - boxW) / 4);
+            Layer l;
+            l.name = "Frame " + std::to_string(k + 1);
+            l.img = base;
+            for (int y = boxY; y < boxY + boxH && y < bh; ++y) {
+                for (int x = boxXs[k]; x < boxXs[k] + boxW && x < bw; ++x) {
+                    uint8_t* p = l.img.at(x, y);
+                    p[0] = 245; p[1] = 35; p[2] = 175; p[3] = 255;
+                }
+            }
+            stackDoc.layers.push_back(std::move(l));
+        }
+        int stackOutIdx = -1;
+        std::string stackErrStr;
+        const bool stackOk = Merge::applyStackMode(stackDoc, {0, 1, 2, 3, 4}, Merge::StackMode::Median, stackOutIdx, stackErrStr);
+        int maxStackDiff = 255, sampleObjDiff = 0;
+        if (stackOk) {
+            maxStackDiff = 0;
+            const Image& sm = stackDoc.layers[stackOutIdx].img;
+            for (int k = 0; k < 5; ++k) {
+                const int cx = boxXs[k] + boxW / 2, cy = boxY + boxH / 2;
+                const uint8_t* orig = base.at(cx, cy);
+                const uint8_t* med = sm.at(cx, cy);
+                for (int c = 0; c < 3; ++c) maxStackDiff = std::max(maxStackDiff, std::abs(int(orig[c]) - int(med[c])));
+                if (k == 2) {
+                    const uint8_t* fr = stackDoc.layers[2].img.at(cx, cy);
+                    for (int c = 0; c < 3; ++c) sampleObjDiff = std::max(sampleObjDiff, std::abs(int(orig[c]) - int(fr[c])));
+                }
+            }
+        }
+        const bool allOk = panoOk && panoRms < 12.0 && hdrOk && hdrRes.stops > 4.0 && stackOk && maxStackDiff <= 2 && sampleObjDiff >= 50;
+        fprintf(stderr, "merge: %s; pano=%d (%dx%d placed=%zu alignRms=%.3f pxRms=%.2f) hdr=%d (stops=%.2f src=%s) stack=%d (objErr=%d vs frameErr=%d)\n",
+                allOk ? "passed" : "failed",
+                panoOk, panoDoc.w, panoDoc.h, pmRes.placed.size(), pmRes.rms, panoRms,
+                hdrOk, hdrRes.stops, hdrRes.exposureSource.c_str(),
+                stackOk, maxStackDiff, sampleObjDiff);
+
+        if (what == "merge-pano" && panoOk) {
+            doc = std::move(panoDoc);
+        } else if (what == "merge-hdr" && hdrOk) {
+            doc = std::move(hdrDoc);
+        } else if (what == "merge-stack" && stackOk) {
+            doc = std::move(stackDoc);
+        } else {
+            // 2x2 visual summary sheet: [Frame 3 with moving block | Panorama] / [HDR Pro | Median Stack]
+            const int pad = 12;
+            const int cellW = std::max(bw, panoComp.w);
+            const int cellH = std::max(bh, panoComp.h);
+            const int outW = cellW * 2 + pad * 3;
+            const int outH = cellH * 2 + pad * 3;
+            Doc sheet;
+            sheet.w = outW;
+            sheet.h = outH;
+            sheet.sel.assign(size_t(outW) * size_t(outH), 0);
+            Layer bg;
+            bg.name = "Merge Summary";
+            bg.img = Image(outW, outH);
+            for (int y = 0; y < outH; ++y) {
+                for (int x = 0; x < outW; ++x) {
+                    uint8_t* p = bg.img.at(x, y);
+                    p[0] = 36; p[1] = 36; p[2] = 36; p[3] = 255;
+                }
+            }
+            auto blit = [&](const Image& src, int ox, int oy) {
+                if (src.w <= 0 || src.h <= 0 || src.px.empty()) return;
+                const int dx0 = ox + (cellW - src.w) / 2;
+                const int dy0 = oy + (cellH - src.h) / 2;
+                for (int y = 0; y < src.h; ++y) {
+                    const int dy = dy0 + y;
+                    if (dy < 0 || dy >= outH) continue;
+                    for (int x = 0; x < src.w; ++x) {
+                        const int dx = dx0 + x;
+                        if (dx < 0 || dx >= outW) continue;
+                        memcpy(bg.img.at(dx, dy), src.at(x, y), 4);
+                    }
+                }
+            };
+            blit(stackDoc.layers[2].img, pad, pad);
+            if (panoOk) blit(panoComp, pad * 2 + cellW, pad);
+            if (hdrOk) blit(hdrDoc.layers[0].img, pad, pad * 2 + cellH);
+            if (stackOk) blit(stackDoc.layers[stackOutIdx].img, pad * 2 + cellW, pad * 2 + cellH);
+            sheet.layers.push_back(std::move(bg));
+            sheet.active = 0;
+            doc = std::move(sheet);
+        }
+        fresh();
+        fitNext = true;
+        return;
+    }
     if (what == "about") { scriptDlg = D_ABOUT; return; }   // Help > About: the splash art
     if (what.rfind("adjust:", 0) == 0) {
         const int k = atoi(what.c_str() + 7);
