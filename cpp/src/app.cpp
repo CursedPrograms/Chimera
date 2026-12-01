@@ -244,6 +244,9 @@ static std::vector<size_t> magneticAnchors; static std::unique_ptr<Magnetic::Tra
 static int magneticSelMode = SEL_NEW;
 static float pupilSize = 50, redDarken = 50;
 static int selMode = SEL_NEW; static float selFeather = 0;
+static std::string selectedPath = "work";
+static float pathPanelStrokeWidth = 4.0f;
+static bool selectPathsPanel = false;
 static int tolerance = 32; static bool contiguous = true, sampleAll = false; static float bucketOpacity = 1.0f;
 
 // view: canvas pixel (x, y) is at screen origin + (x, y) * zoom
@@ -3294,11 +3297,12 @@ static void penSplit(Subpath& sp, int i, float t) {
     a.ox = p01x; a.oy = p01y; b.ix = p23x; b.iy = p23y;
     sp.knots.insert(sp.knots.begin() + i + 1, m);
 }
-static std::vector<uint8_t> pathSelection() {
-    std::vector<float> cov; polygonsCoverage(flattenPath(doc.workPath), doc.w, doc.h, cov);
+static std::vector<uint8_t> pathSelection(const BezierPath& path) {
+    std::vector<float> cov; polygonsCoverage(flattenPath(path), doc.w, doc.h, cov);
     std::vector<uint8_t> m(cov.size()); for (size_t i = 0; i < cov.size(); ++i) m[i] = to8(cov[i]);
     return m;
 }
+static std::vector<uint8_t> pathSelection() { return pathSelection(doc.workPath); }
 static void penFinishSubpath() { penSub = -1; }
 
 // ---------- the Type tools (PhotoCraft's point text; the Type Mask tools make a selection of the letters) ----------
@@ -8647,6 +8651,200 @@ static void layersPanel(float height) {
     ImGui::NewLine();
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/vector_ui/paths_panel.rs): document paths beside Layers.
+static void pathsPanel(float height) {
+    ImGui::TextColored(col4(C_PINK), "PATHS");
+    const bool hasWork = !doc.workPath.empty();
+    const bool hasSaved = !doc.paths.empty();
+    bool selectedExists = selectedPath == "work" ? hasWork :
+        std::any_of(doc.paths.begin(), doc.paths.end(), [](const NamedPath& p) { return p.name == selectedPath; });
+    if (!selectedExists) selectedPath = hasSaved ? doc.paths.front().name : "work";
+    auto pathFor = [&](const std::string& name) -> const BezierPath* {
+        if (name == "work") return hasWork ? &doc.workPath : nullptr;
+        const auto i = std::find_if(doc.paths.begin(), doc.paths.end(), [&](const NamedPath& p) { return p.name == name; });
+        return i == doc.paths.end() ? nullptr : &i->path;
+    };
+    auto nextName = [&]() {
+        for (size_t n = doc.paths.size() + 1;; ++n) {
+            const std::string name = "Path " + std::to_string(n);
+            if (std::none_of(doc.paths.begin(), doc.paths.end(), [&](const NamedPath& p) { return p.name == name; })) return name;
+        }
+    };
+    std::string action, actionName, renameTo;
+    static char renameText[256] = {};
+    static bool renameOpen = false;
+    static std::string renameSource;
+    const float listHeight = std::max(70.0f, height - 155.0f);
+    if (ImGui::BeginChild("pathlist", ImVec2(0, listHeight), true)) {
+        auto row = [&](const std::string& name, const BezierPath& path, bool isWork, int index) {
+            ImGui::PushID(index + (isWork ? 100000 : 0));
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            const float width = ImGui::GetContentRegionAvail().x;
+            const bool active = selectedPath == (isWork ? "work" : name);
+            if (ImGui::InvisibleButton("row", ImVec2(width, 42))) selectedPath = isWork ? "work" : name;
+            const bool doubleClick = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+            if (active) ImGui::GetWindowDrawList()->AddRectFilled(at, ImVec2(at.x + width, at.y + 42), IM_COL32(0x16, 0x30, 0x40, 255));
+            const ImVec2 thumb0(at.x + 7, at.y + 6), thumb1(at.x + 44, at.y + 36);
+            ImGui::GetWindowDrawList()->AddRectFilled(thumb0, thumb1, C_WELL);
+            const float scale = std::min((thumb1.x - thumb0.x - 4) / std::max(1, doc.w),
+                                         (thumb1.y - thumb0.y - 4) / std::max(1, doc.h));
+            const ImVec2 origin(thumb0.x + ((thumb1.x - thumb0.x) - doc.w * scale) * 0.5f,
+                                thumb0.y + ((thumb1.y - thumb0.y) - doc.h * scale) * 0.5f);
+            for (const Subpath& subpath : path) {
+                const auto flat = flattenPath(BezierPath{subpath});
+                if (flat.empty() || flat[0].size() < 4) continue;
+                std::vector<ImVec2> points;
+                for (size_t k = 0; k + 1 < flat[0].size(); k += 2)
+                    points.emplace_back(origin.x + flat[0][k] * scale, origin.y + flat[0][k + 1] * scale);
+                ImGui::GetWindowDrawList()->AddPolyline(points.data(), (int)points.size(), C_TEXT,
+                    subpath.closed ? ImDrawFlags_Closed : 0, 1.0f);
+            }
+            ImGui::GetWindowDrawList()->AddText(ImVec2(at.x + 51, at.y + 13), C_TEXT,
+                                                isWork ? "Work Path" : name.c_str());
+            if (doubleClick) {
+                renameSource = isWork ? "work" : name;
+                snprintf(renameText, sizeof renameText, "%s", isWork ? nextName().c_str() : name.c_str());
+                renameOpen = true;
+            }
+            if (ImGui::BeginPopupContextItem("path-context")) {
+                if (isWork) {
+                    if (ImGui::MenuItem("Save Path")) { action = "save"; actionName = name; }
+                    if (ImGui::MenuItem("Delete Path")) { action = "delete"; actionName = "work"; }
+                } else {
+                    if (ImGui::MenuItem("Duplicate Path")) { action = "duplicate"; actionName = name; }
+                    if (ImGui::MenuItem("Rename Path...")) {
+                        renameSource = name; snprintf(renameText, sizeof renameText, "%s", name.c_str()); renameOpen = true;
+                    }
+                    if (ImGui::MenuItem("Set as Clipping Path")) { action = "clip"; actionName = name; }
+                    if (ImGui::MenuItem("Delete Path")) { action = "delete"; actionName = name; }
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+        };
+        if (hasWork) row("Work Path", doc.workPath, true, 0);
+        for (int i = 0; i < (int)doc.paths.size(); ++i) row(doc.paths[i].name, doc.paths[i].path, false, i + 1);
+        if (!hasWork && !hasSaved) ImGui::TextDisabled("Draw with the Pen tool to create a Work Path.");
+    }
+    ImGui::EndChild();
+    if (renameOpen) { ImGui::OpenPopup("Rename Path"); renameOpen = false; }
+    if (ImGui::BeginPopupModal("Rename Path", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Name", renameText, sizeof renameText, ImGuiInputTextFlags_EnterReturnsTrue);
+        if (ImGui::Button("OK", ImVec2(90, 0))) { action = "rename"; actionName = renameSource; renameTo = renameText; ImGui::CloseCurrentPopup(); }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    if (!doc.clippingPath.name.empty()) {
+        bool clipping = true;
+        if (ImGui::Checkbox("Clipping Path", &clipping) && !clipping) { action = "unclip"; }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(130);
+        const float flatnessBefore = doc.clippingPath.flatness;
+        const bool flatnessChanged = sliderF("Flatness", &doc.clippingPath.flatness, 0, 100, "%.1f px");
+        if (ImGui::IsItemActivated()) {
+            remember("Clipping Path Flatness");
+            hist.undo.back().clippingPath.flatness = flatnessBefore;
+        }
+        if (flatnessChanged) changed();
+        ImGui::TextDisabled("%s", doc.clippingPath.name.c_str());
+    }
+    ImGui::Separator();
+    const bool hasPath = pathFor(selectedPath) != nullptr;
+    if (ImGui::Button("Fill path", ImVec2(-1, 0)) && hasPath) action = "fill";
+    if (ImGui::Button("Stroke path", ImVec2(-1, 0)) && hasPath) action = "stroke";
+    if (ImGui::Button("Load path as a selection", ImVec2(-1, 0)) && hasPath) action = "selection";
+    const float actionWidth = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+    if (ImGui::Button("New path", ImVec2(actionWidth, 0))) { action = "new"; }
+    ImGui::SameLine();
+    if (ImGui::Button("Delete", ImVec2(-1, 0)) && hasPath) { action = "delete"; actionName = selectedPath; }
+
+    if (action == "fill" || action == "stroke" || action == "selection") {
+        const BezierPath* selected = pathFor(selectedPath);
+        if (selected) {
+            const BezierPath target = *selected;
+            if (action == "selection") {
+                remember("Make Selection");
+                combineSel(doc, pathSelection(target), SEL_NEW);
+                selChanged();
+                say("The path made a selection");
+            } else if (!pixelLayer()) say("Path painting requires a paintable pixel layer");
+            else if (action == "fill") {
+                remember("Fill Path");
+                const std::vector<uint8_t> saved = doc.sel;
+                doc.sel = pathSelection(target);
+                if (!saved.empty()) for (size_t i = 0; i < doc.sel.size(); ++i)
+                    doc.sel[i] = to8(doc.sel[i] / 255.0f * saved[i] / 255.0f);
+                fillSelection(doc, fg, 1.0f, BM_Normal);
+                doc.sel = saved;
+                changed(); selChanged();
+            } else {
+                remember("Stroke Path");
+                std::vector<bool> closed; for (const Subpath& subpath : target) closed.push_back(subpath.closed);
+                std::vector<float> coverage;
+                polylinesStroke(flattenPath(target), closed, pathPanelStrokeWidth, doc.w, doc.h, coverage);
+                const std::vector<uint8_t> saved = doc.sel;
+                doc.sel.resize(coverage.size());
+                for (size_t i = 0; i < coverage.size(); ++i)
+                    doc.sel[i] = to8(coverage[i] * (saved.empty() ? 1.0f : saved[i] / 255.0f));
+                fillSelection(doc, fg, 1.0f, BM_Normal);
+                doc.sel = saved;
+                changed();
+            }
+        }
+    } else if (action == "save") {
+        const std::string name = nextName();
+        remember("Save Path"); std::string err;
+        if (saveWorkPath(doc, name, err)) { selectedPath = name; penSub = -1; changed(); }
+        else say(err);
+    } else if (action == "new") {
+        const std::string name = nextName();
+        remember("New Path"); doc.paths.push_back({name, {}}); selectedPath = name; changed();
+    } else if (action == "duplicate") {
+        if (const BezierPath* source = pathFor(actionName)) {
+            size_t suffix = 1; std::string name;
+            do { name = actionName + " copy " + std::to_string(suffix++); }
+            while (std::any_of(doc.paths.begin(), doc.paths.end(), [&](const NamedPath& p) { return p.name == name; }));
+            remember("Duplicate Path"); std::string err;
+            if (duplicateSavedPath(doc, actionName, name, err)) { selectedPath = name; changed(); }
+            else say(err);
+        }
+    } else if (action == "rename" && !renameTo.empty()) {
+        const auto first = std::find_if_not(renameTo.begin(), renameTo.end(), [](unsigned char c) { return std::isspace(c); });
+        const auto last = std::find_if_not(renameTo.rbegin(), renameTo.rend(), [](unsigned char c) { return std::isspace(c); }).base();
+        renameTo = first < last ? std::string(first, last) : std::string();
+        if (renameTo.empty()) { say("A path name cannot be empty"); }
+        else {
+        const bool duplicate = std::any_of(doc.paths.begin(), doc.paths.end(), [&](const NamedPath& p) { return p.name == renameTo && p.name != actionName; });
+        if (duplicate) say("A path with that name already exists");
+        else if (actionName == "work") {
+            remember("Save Path"); std::string err;
+            if (saveWorkPath(doc, renameTo, err)) { selectedPath = renameTo; penSub = -1; changed(); }
+            else say(err);
+        } else if (actionName != renameTo) {
+            remember("Rename Path"); std::string err;
+            if (renameSavedPath(doc, actionName, renameTo, err)) { selectedPath = renameTo; changed(); }
+            else say(err);
+        }
+        }
+    } else if (action == "clip") {
+        remember("Clipping Path"); std::string err;
+        if (setClippingPath(doc, actionName, 0, err)) changed(); else say(err);
+    } else if (action == "unclip") {
+        remember("Clear Clipping Path"); clearClippingPath(doc); changed();
+    } else if (action == "delete") {
+        remember("Delete Path"); std::string err;
+        if (deletePath(doc, actionName, err)) {
+            if (actionName == "work") penSub = -1;
+            selectedPath = doc.paths.empty() ? "work" : doc.paths.front().name;
+            changed();
+        } else say(err);
+    }
+    if (hasPath) {
+        sliderF("Stroke width", &pathPanelStrokeWidth, 0.5f, 100, "%.1f px", ImGuiSliderFlags_Logarithmic);
+    }
+}
+
 // ---------- menus ----------
 static bool item(const char* label, const char* key = nullptr, bool enabled = true) { return ImGui::MenuItem(label, key, false, enabled); }
 
@@ -9183,7 +9381,14 @@ void frame() {
             typeDefaultsPanel();
             props = ImGui::GetCursorPosY() - before;
         }
-        layersPanel(std::max(120.0f, H - top - optH - statusH - 130 - props));
+        const float panelHeight = std::max(120.0f, H - top - optH - statusH - 130 - props);
+        if (ImGui::BeginTabBar("sidepaneltabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
+            if (ImGui::BeginTabItem("Layers")) { layersPanel(panelHeight); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Paths", nullptr, selectPathsPanel ? ImGuiTabItemFlags_SetSelected : 0)) {
+                selectPathsPanel = false; pathsPanel(panelHeight); ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
     }
     ImGui::End();
 
@@ -9342,6 +9547,42 @@ static bool jobRunning() { return !clOut.empty() || !btOut.empty() || !mmRun.out
 bool busy() { return jobRunning() || Changeling::stepsLoading(); }
 
 void script(const std::string& what) {
+    if (what == "paths") {
+        doc = newDoc(640, 420, true); hist = History();
+        addLayer(doc, emptyLayer(doc, "Path artwork"));
+        Subpath sp; sp.closed = true;
+        auto knot = [](float x, float y, float ix, float iy, float ox, float oy, bool smooth) {
+            Knot k; k.ax = x; k.ay = y; k.ix = ix; k.iy = iy; k.ox = ox; k.oy = oy; k.smooth = smooth; return k;
+        };
+        sp.knots = {
+            knot(100, 220, 100, 160, 170, 125, true),
+            knot(320, 95, 250, 95, 390, 95, true),
+            knot(535, 220, 535, 145, 535, 295, true),
+            knot(320, 325, 410, 325, 220, 325, true),
+        };
+        doc.workPath = {sp};
+        std::string err;
+        const bool saved = saveWorkPath(doc, "Path 1", err);
+        doc.workPath = {sp};
+        selectedPath = "Path 1"; selectPathsPanel = true;
+        fg[0] = 0; fg[1] = 123; fg[2] = 183; fg[3] = 255;
+        combineSel(doc, pathSelection(BezierPath{sp}), SEL_NEW);
+        featherSel(doc, 2);
+        std::vector<bool> closed = {sp.closed};
+        std::vector<float> coverage;
+        polylinesStroke(flattenPath(BezierPath{sp}), closed, 5, doc.w, doc.h, coverage);
+        const std::vector<uint8_t> savedSelection = doc.sel;
+        doc.sel.resize(coverage.size());
+        for (size_t i = 0; i < coverage.size(); ++i) doc.sel[i] = to8(coverage[i]);
+        fillSelection(doc, fg, 1, BM_Normal);
+        doc.sel = pathSelection(BezierPath{sp});
+        fillSelection(doc, fg, 1, BM_Normal);
+        doc.sel = savedSelection;
+        selChanged(); changed(); fitNext = true;
+        fprintf(stderr, "paths: %s; saved paths=%zu; selection feathered; fill and stroke rendered\n",
+                saved ? "saved" : err.c_str(), doc.paths.size());
+        return;
+    }
     if (what == "area") {
         // Area type test hook: an ellipse speech bubble and a rectangle with a subtracted hole, driven via Type tool path_target.
         doc = newDoc(640, 420, true); hist = History();

@@ -174,6 +174,25 @@ static bool namedPathsAndWorkPathSurviveProjectRoundTrip() {
            loaded.clippingPath.name == "Cutout" && loaded.clippingPath.flatness == 1.25f;
 }
 
+static bool namedPathCommandsFollowPhotoshopRules() {
+    Doc d = newDoc(8, 8, false);
+    Knot a; a.ax = a.ix = a.ox = 1; a.ay = a.iy = a.oy = 2;
+    Knot b; b.ax = b.ix = b.ox = 6; b.ay = b.iy = b.oy = 5;
+    Subpath subpath; subpath.knots = {a, b}; d.workPath = {subpath};
+    std::string err;
+    if (!saveWorkPath(d, "Path 1", err) || !d.workPath.empty() || d.paths.size() != 1) return false;
+    if (saveWorkPath(d, "Path 2", err) || duplicateSavedPath(d, "missing", "Copy", err) ||
+        duplicateSavedPath(d, "Path 1", "Path 1", err) || setClippingPath(d, "Path 1", 101, err)) return false;
+    if (!duplicateSavedPath(d, "Path 1", "Path 1 copy 1", err) || d.paths.size() != 2 ||
+        d.paths[1].path.size() != 1 || d.paths[1].path[0].knots[1].ax != d.paths[0].path[0].knots[1].ax ||
+        !setClippingPath(d, "Path 1", 12.5f, err)) return false;
+    if (!renameSavedPath(d, "Path 1", "Cutout", err) || d.clippingPath.name != "Cutout" ||
+        renameSavedPath(d, "Path 1 copy 1", "Cutout", err) || !deletePath(d, "Path 1 copy 1", err)) return false;
+    if (!deletePath(d, "Cutout", err) || !d.paths.empty() || !d.clippingPath.name.empty()) return false;
+    return !deletePath(d, "not there", err) && !saveWorkPath(d, "work", err) &&
+           setClippingPath(d, "Cutout", 0, err) == false;
+}
+
 // A deep knockout replaces the previous stack composite with the Background before drawing its pixels.
 static bool deepKnockoutUsesBackgroundFloor() {
     Doc d = newDoc(2, 1, true);
@@ -2632,6 +2651,7 @@ int runSelfTests() {
         {"clipping uses group composite alpha", clippingUsesGroupComposite},
         {"nested group project round trip", nestedGroupRoundTrip},
         {"named paths and work path project round trip", namedPathsAndWorkPathSurviveProjectRoundTrip},
+        {"named path save, duplicate, rename, delete and clipping", namedPathCommandsFollowPhotoshopRules},
         {"deep knockout uses the Background floor", deepKnockoutUsesBackgroundFloor},
         {"partial pass-through group isolates adjustments", partialPassThroughGroupIsIsolated},
         {"group knockout uses composite shape", groupKnockoutUsesItsCompositeShape},

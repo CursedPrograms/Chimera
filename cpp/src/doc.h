@@ -193,6 +193,14 @@ int maxGroupDepth(const Doc& d);
 bool groupLocked(const Doc& d, int groupId);
 void moveGroupContents(Doc& d, int groupId, int dx, int dy);
 
+// ---- document paths, after PhotoCraft (crates/engine/src/cmd/vector_cmds/paths.rs)
+bool saveWorkPath(Doc& d, const std::string& name, std::string& err);
+bool duplicateSavedPath(Doc& d, const std::string& source, const std::string& name, std::string& err);
+bool renameSavedPath(Doc& d, const std::string& source, const std::string& name, std::string& err);
+bool deletePath(Doc& d, const std::string& name, std::string& err);
+bool setClippingPath(Doc& d, const std::string& name, float flatness, std::string& err);
+void clearClippingPath(Doc& d);
+
 // ---- layer styles (layerfx.cpp)
 struct FxPatternRef { std::string name; Image img; };   // a copy: the app's list may move
 void setEffectPatterns(const std::vector<FxPatternRef>& patterns);   // the patterns Pattern Overlay & co. can use

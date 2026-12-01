@@ -4,6 +4,7 @@
 #include "util.h"
 #include <cstring>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <climits>
@@ -237,6 +238,111 @@ void moveGroupContents(Doc& d, int groupId, int dx, int dy) {
     for (Artboard& board : d.artboards) if (board.groupId == groupId) {
         board.rect.x0 += dx; board.rect.x1 += dx; board.rect.y0 += dy; board.rect.y1 += dy;
     }
+    d.dirty = true;
+}
+
+static bool validNamedPathName(const std::string& name, std::string& err) {
+    if (name.empty() || name.size() > 4096 ||
+        std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isspace(c); })) {
+        err = "A path name must contain 1 to 4096 non-space bytes";
+        return false;
+    }
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    if (lower == "work" || lower == "work path") {
+        err = "That name is reserved for the Work Path";
+        return false;
+    }
+    return true;
+}
+
+static bool validBezierPath(const BezierPath& path) {
+    if (path.size() > 100000) return false;
+    size_t knots = 0;
+    for (const Subpath& subpath : path) {
+        if (subpath.op < PATH_COMBINE || subpath.op > PATH_JOIN || subpath.knots.size() > 1000000 ||
+            knots > 1000000 - subpath.knots.size()) return false;
+        knots += subpath.knots.size();
+        for (const Knot& knot : subpath.knots) {
+            if (!std::isfinite(knot.ax) || !std::isfinite(knot.ay) ||
+                !std::isfinite(knot.ix) || !std::isfinite(knot.iy) ||
+                !std::isfinite(knot.ox) || !std::isfinite(knot.oy)) return false;
+        }
+    }
+    return true;
+}
+
+bool saveWorkPath(Doc& d, const std::string& name, std::string& err) {
+    if (!validNamedPathName(name, err)) return false;
+    if (d.workPath.empty()) { err = "There is no Work Path to save"; return false; }
+    if (std::any_of(d.paths.begin(), d.paths.end(), [&](const NamedPath& p) { return p.name == name; })) {
+        err = "A path with that name already exists";
+        return false;
+    }
+    d.paths.push_back({name, std::move(d.workPath)});
+    d.workPath.clear();
+    d.dirty = true;
+    return true;
+}
+
+bool duplicateSavedPath(Doc& d, const std::string& source, const std::string& name, std::string& err) {
+    if (!validNamedPathName(name, err)) return false;
+    const auto found = std::find_if(d.paths.begin(), d.paths.end(), [&](const NamedPath& p) { return p.name == source; });
+    if (found == d.paths.end()) { err = "No saved path named \"" + source + "\""; return false; }
+    if (std::any_of(d.paths.begin(), d.paths.end(), [&](const NamedPath& p) { return p.name == name; })) {
+        err = "A path with that name already exists";
+        return false;
+    }
+    d.paths.push_back({name, found->path});
+    d.dirty = true;
+    return true;
+}
+
+bool renameSavedPath(Doc& d, const std::string& source, const std::string& name, std::string& err) {
+    if (!validNamedPathName(name, err)) return false;
+    const auto found = std::find_if(d.paths.begin(), d.paths.end(), [&](const NamedPath& p) { return p.name == source; });
+    if (found == d.paths.end()) { err = "No saved path named \"" + source + "\""; return false; }
+    if (source == name) return true;
+    if (std::any_of(d.paths.begin(), d.paths.end(), [&](const NamedPath& p) { return p.name == name; })) {
+        err = "A path with that name already exists";
+        return false;
+    }
+    found->name = name;
+    if (d.clippingPath.name == source) d.clippingPath.name = name;
+    d.dirty = true;
+    return true;
+}
+
+bool deletePath(Doc& d, const std::string& name, std::string& err) {
+    if (name == "work" || name == "Work Path") {
+        if (d.workPath.empty()) { err = "There is no Work Path to delete"; return false; }
+        d.workPath.clear();
+    } else {
+        const size_t before = d.paths.size();
+        d.paths.erase(std::remove_if(d.paths.begin(), d.paths.end(), [&](const NamedPath& p) { return p.name == name; }), d.paths.end());
+        if (d.paths.size() == before) { err = "No saved path named \"" + name + "\""; return false; }
+        if (d.clippingPath.name == name) d.clippingPath = {};
+    }
+    d.dirty = true;
+    return true;
+}
+
+bool setClippingPath(Doc& d, const std::string& name, float flatness, std::string& err) {
+    if (!std::isfinite(flatness) || flatness < 0 || flatness > 100) {
+        err = "Clipping path flatness must be between 0 and 100";
+        return false;
+    }
+    if (std::none_of(d.paths.begin(), d.paths.end(), [&](const NamedPath& p) { return p.name == name; })) {
+        err = "No saved path named \"" + name + "\"";
+        return false;
+    }
+    d.clippingPath = {name, flatness};
+    d.dirty = true;
+    return true;
+}
+
+void clearClippingPath(Doc& d) {
+    d.clippingPath = {};
     d.dirty = true;
 }
 
@@ -1369,6 +1475,7 @@ static bool readPath(Reader& r, BezierPath& path) {
     for (uint32_t i = 0; i < subpaths && r.ok; ++i) {
         const uint32_t closed = r.u32(), op = r.u32(), knots = r.u32();
         if (closed > 1 || op > PATH_JOIN || knots > 1000000 || totalKnots > 1000000 - knots) { r.ok = false; break; }
+        if (!r.ok || knots > (r.b.size() - std::min(r.i, r.b.size())) / 28) { r.ok = false; break; }
         totalKnots += knots;
         Subpath subpath; subpath.closed = closed != 0; subpath.op = (int)op;
         subpath.knots.reserve(knots);
@@ -1622,7 +1729,9 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                     if (name.size() > 4096) r.ok = false;
                     else n.clippingPath.name.assign(name.begin(), name.end());
                     n.clippingPath.flatness = r.f();
-                    if (!std::isfinite(n.clippingPath.flatness) || n.clippingPath.flatness < 0 || n.clippingPath.flatness > 1000) r.ok = false;
+                    if (!std::isfinite(n.clippingPath.flatness) || n.clippingPath.flatness < 0 || n.clippingPath.flatness > 100) r.ok = false;
+                    if (!n.clippingPath.name.empty() &&
+                        std::none_of(n.paths.begin(), n.paths.end(), [&](const NamedPath& p) { return p.name == n.clippingPath.name; })) r.ok = false;
                 }
             }
             for (const LayerGroup& g : n.groups) {
@@ -1727,6 +1836,19 @@ bool saveImage(const Doc& d, const std::string& path, std::string& err) {
 }
 
 bool saveProject(const Doc& d, const std::string& path, std::string& err) {
+    if (!std::isfinite(d.clippingPath.flatness) || d.clippingPath.flatness < 0 || d.clippingPath.flatness > 100 ||
+        (!d.clippingPath.name.empty() && std::none_of(d.paths.begin(), d.paths.end(), [&](const NamedPath& p) { return p.name == d.clippingPath.name; }))) {
+        err = "The clipping path settings are invalid";
+        return false;
+    }
+    if (d.paths.size() > 100000 || !validBezierPath(d.workPath)) { err = "The document paths are invalid"; return false; }
+    for (const NamedPath& named : d.paths) {
+        std::string nameError;
+        if (!validNamedPathName(named.name, nameError) || !validBezierPath(named.path)) {
+            err = "The document paths are invalid";
+            return false;
+        }
+    }
     std::vector<uint8_t> o = {'L', 'T', 'K', '1'};
     putU32(o, d.w); putU32(o, d.h); putU32(o, (uint32_t)d.layers.size()); putU32(o, d.active);
     for (const Layer& l : d.layers) {
@@ -1827,7 +1949,7 @@ bool saveProject(const Doc& d, const std::string& path, std::string& err) {
     }
     putPath(o, d.workPath);
     putBytes(o, (const uint8_t*)d.clippingPath.name.data(), d.clippingPath.name.size());
-    putF(o, std::clamp(d.clippingPath.flatness, 0.0f, 1000.0f));
+    putF(o, d.clippingPath.flatness);
     if (!writeFile(path, o)) { err = "Can't write " + path; return false; }
     return true;
 }
