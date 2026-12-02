@@ -266,6 +266,17 @@ Every PhotoCraft menu, end to end:
 - **Window:** workspaces and themes, Navigator, Histogram, History (snapshots), Actions (record and play), Channels,
   Color, Swatches, Gradients, Patterns, Brushes, Glyphs, Info, Properties, Timeline and more.
 - **Help:** live menu search, the keyboard shortcuts reference, System Info.
+- **Artboards:** an Artboards panel, presets and custom backgrounds, align/distribute/shrinkwrap, auto-nesting,
+  artboards from layers or a group, and File > Export > Artboards to Files or to PDF.
+- **Tool options as PhotoCraft:** eyedropper sample sizes and layer modes, fixed-ratio marquees, Move auto-select and
+  transform controls, brush flow and 7 symmetry modes, eraser modes, mixer brush combinations, scrubby zoom, and
+  right-click Reset Tool.
+- **Colour management:** Edit > Assign Profile and Convert to Profile (sRGB, Display P3, Adobe RGB, ProPhoto,
+  Linear sRGB, ACEScg, Rec. 2020 or any .icc/.icm, with intents, black point compensation and dither). Color Lookup
+  also loads ICC Abstract and DeviceLink profiles.
+- **Pattern Fill layers** (angle, scale, offset, link with layer), kept in projects and PSD files.
+- **Edit > Check Spelling** with a 72,000-word dictionary; **File > Open EXR Parts** for multi-part and stereo EXRs,
+  Cryptomatte and Arnold AOVs. Photoshop paragraph text with damaged text data falls back to its frame.
 
 ### 8. Workspace
 The usual layout: menus, a contextual tool options bar, the tools down the left, the canvas in the middle, the
