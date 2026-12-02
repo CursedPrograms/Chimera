@@ -12313,12 +12313,15 @@ static void menus() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Distort")) {
+            if (item("Displace...")) openFilterDlg("filter.distort.displace");
             if (item("Pinch...")) openDlg(D_PINCH);
             if (item("Polar Coordinates...")) openDlg(D_POLAR);
             if (item("Ripple...")) openDlg(D_RIPPLE);
+            if (item("Shear...")) openFilterDlg("filter.distort.shear");
             if (item("Spherize...")) openDlg(D_SPHERIZE);
             if (item("Twirl...")) openDlg(D_TWIRL);
             if (item("Wave...")) openDlg(D_WAVE);
+            if (item("ZigZag...")) openFilterDlg("filter.distort.zigZag");
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Noise")) { if (item("Add Noise...")) openDlg(D_NOISE); if (item("Median...")) openDlg(D_MEDIAN); ImGui::EndMenu(); }

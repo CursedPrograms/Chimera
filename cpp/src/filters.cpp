@@ -111,6 +111,26 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pf[4] = 0.3f;   // radiusY
         r.pf[5] = 0.0f;   // angle (-360..360)
     }
+    // ---- Distort ----
+    else if (id == "filter.distort.displace") {
+        r.label = "Displace";
+        r.pf[0] = 10.0f;  // horizontal scale (-999..999)
+        r.pf[1] = 10.0f;  // vertical scale (-999..999)
+        r.pi[0] = 0;      // 0 = stretch to fit, 1 = tile
+        r.pi[1] = FX_UNDEF_REPEAT;
+        r.pi[2] = -1;     // -1 = current layer, >=0 = doc layer index, -2 = file
+    }
+    else if (id == "filter.distort.shear") {
+        r.label = "Shear";
+        r.extraF = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f}; // 5 curve points at t = 0, 0.25, 0.5, 0.75, 1
+        r.pi[0] = FX_UNDEF_WRAP;
+    }
+    else if (id == "filter.distort.zigZag") {
+        r.label = "ZigZag";
+        r.pf[0] = 10.0f;  // amount (-100..100)
+        r.pf[1] = 5.0f;   // ridges (0..20)
+        r.pi[0] = FX_ZIGZAG_POND_RIPPLES;
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -223,6 +243,53 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
     if (id == "filter.blurGallery.spinBlur") {
         FxSpinPin pin{r.pf[1], r.pf[2], r.pf[3], r.pf[4], r.pf[5], r.pf[0]};
         fxSpinBlur(w, b, {pin});
+        return true;
+    }
+
+    // ---- Distort ----
+    if (id == "filter.distort.displace") {
+        std::vector<float> mapBuf;
+        int mw = 0, mh = 0;
+        if (r.pi[2] == -2 && !r.extraStr.empty()) {
+            Doc mdoc;
+            std::string err;
+            if (openDoc(r.extraStr, mdoc, err)) {
+                Image comp;
+                composite(mdoc, comp, {0, 0, mdoc.w, mdoc.h}, false);
+                mw = comp.w; mh = comp.h;
+                mapBuf.resize((size_t)mw * mh * 4);
+                for (size_t i = 0; i < comp.px.size(); ++i) mapBuf[i] = comp.px[i] / 255.0f;
+            }
+        } else if (r.pi[2] >= 0 && r.pi[2] < (int)doc.layers.size()) {
+            const Image& img = doc.layers[r.pi[2]].img;
+            mw = img.w; mh = img.h;
+            mapBuf.resize((size_t)mw * mh * 4);
+            for (size_t i = 0; i < img.px.size(); ++i) mapBuf[i] = img.px[i] / 255.0f;
+        } else {
+            // Default: displace using the layer's own pixels as the map
+            mw = w.w; mh = w.h;
+            mapBuf = w.px;
+        }
+        if (mw > 0 && mh > 0) {
+            fxDisplace(w, b, r.pf[0], r.pf[1], r.pi[0] == 0, r.pi[1], mapBuf.data(), mw, mh, 4);
+        }
+        return true;
+    }
+    if (id == "filter.distort.shear") {
+        std::vector<std::pair<float, float>> pts;
+        const size_t cnt = r.extraF.size();
+        if (cnt >= 2) {
+            for (size_t i = 0; i < cnt; ++i) {
+                pts.push_back({(float)i / (float)(cnt - 1), r.extraF[i]});
+            }
+        } else {
+            pts = {{0.0f, 0.0f}, {0.5f, r.pf[0] / 100.0f}, {1.0f, 0.0f}};
+        }
+        fxShear(w, b, pts, r.pi[0]);
+        return true;
+    }
+    if (id == "filter.distort.zigZag") {
+        fxZigZag(w, b, r.pf[0], r.pf[1], r.pi[0]);
         return true;
     }
 
@@ -404,6 +471,61 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
         ch |= ImGui::IsItemDeactivatedAfterEdit();
         ImGui::SliderFloat("Ellipse Angle", &r.pf[5], -180.0f, 180.0f, "%.0f deg");
         ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    // ---- Distort ----
+    else if (id == "filter.distort.displace") {
+        ImGui::SliderFloat("Horizontal Scale", &r.pf[0], -999.0f, 999.0f, "%.0f%%");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Vertical Scale", &r.pf[1], -999.0f, 999.0f, "%.0f%%");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* fits[] = {"Stretch to Fit", "Tile"};
+        ch |= ImGui::Combo("Displacement Map", &r.pi[0], fits, 2);
+        const char* undefs[] = {"Wrap Around", "Repeat Edge Pixels", "Transparent"};
+        ch |= ImGui::Combo("Undefined Areas", &r.pi[1], undefs, 3);
+        const char* srcLabel = r.pi[2] == -1 ? "Current Layer"
+                             : (r.pi[2] == -2 ? "External File"
+                             : (r.pi[2] >= 0 && r.pi[2] < (int)doc.layers.size() ? doc.layers[r.pi[2]].name.c_str() : "Current Layer"));
+        if (ImGui::BeginCombo("Map Source", srcLabel)) {
+            if (ImGui::Selectable("Current Layer", r.pi[2] == -1)) { r.pi[2] = -1; ch = true; }
+            for (int i = 0; i < (int)doc.layers.size(); ++i) {
+                ImGui::PushID(i);
+                if (ImGui::Selectable(doc.layers[i].name.c_str(), r.pi[2] == i)) { r.pi[2] = i; ch = true; }
+                ImGui::PopID();
+            }
+            if (ImGui::Selectable("External File", r.pi[2] == -2)) { r.pi[2] = -2; ch = true; }
+            ImGui::EndCombo();
+        }
+        if (r.pi[2] == -2) {
+            char buf[512];
+            snprintf(buf, sizeof(buf), "%s", r.extraStr.c_str());
+            if (ImGui::InputText("Map Path", buf, sizeof(buf), ImGuiInputTextFlags_EnterReturnsTrue)) {
+                r.extraStr = buf;
+                ch = true;
+            }
+        }
+    }
+    else if (id == "filter.distort.shear") {
+        if (r.extraF.size() < 5) r.extraF.assign(5, 0.0f);
+        static const char* labels[5] = {"Top (0%)", "Upper (25%)", "Middle (50%)", "Lower (75%)", "Bottom (100%)"};
+        for (int i = 0; i < 5; ++i) {
+            float pct = r.extraF[i] * 100.0f;
+            if (ImGui::SliderFloat(labels[i], &pct, -100.0f, 100.0f, "%.0f%%")) r.extraF[i] = pct / 100.0f;
+            ch |= ImGui::IsItemDeactivatedAfterEdit();
+        }
+        if (ImGui::Button("Reset Curve")) {
+            std::fill(r.extraF.begin(), r.extraF.end(), 0.0f);
+            ch = true;
+        }
+        const char* undefs[] = {"Wrap Around", "Repeat Edge Pixels", "Transparent"};
+        ch |= ImGui::Combo("Undefined Areas", &r.pi[0], undefs, 3);
+    }
+    else if (id == "filter.distort.zigZag") {
+        ImGui::SliderFloat("Amount", &r.pf[0], -100.0f, 100.0f, "%.0f%%");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Ridges", &r.pf[1], 0.0f, 20.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* styles[] = {"Pond Ripples", "Out from Center", "Around Center"};
+        ch |= ImGui::Combo("Style", &r.pi[0], styles, 3);
     }
 
     return ch;

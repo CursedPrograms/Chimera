@@ -122,6 +122,18 @@ void fxTiltShift(Work& w, FxBox b, float blur, float cx, float cy, float angle, 
 void fxSpinBlur(Work& w, FxBox b, const std::vector<FxSpinPin>& pins);
 void fxPathBlur(Work& w, FxBox b, const std::vector<FxBlurPath>& paths);
 
+// ---------- Group 3: Distort (filter_distort.cpp) ----------
+// after PhotoCraft (crates/algo/src/distort2.rs)
+
+enum FxUndefinedAreas { FX_UNDEF_WRAP = 0, FX_UNDEF_REPEAT = 1, FX_UNDEF_TRANSPARENT = 2 };
+enum FxZigZagStyle { FX_ZIGZAG_POND_RIPPLES = 0, FX_ZIGZAG_OUT_FROM_CENTER = 1, FX_ZIGZAG_AROUND_CENTER = 2 };
+
+float fxShearCurveAt(const std::vector<std::pair<float, float>>& pts, float t);
+void fxDisplace(Work& w, FxBox b, float scaleH, float scaleV, bool stretch, int undefined,
+                const float* mapRgba, int mapW, int mapH, int mapCh = 4);
+void fxShear(Work& w, FxBox b, const std::vector<std::pair<float, float>>& pts, int undefined);
+void fxZigZag(Work& w, FxBox b, float amount, float ridges, int style);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);

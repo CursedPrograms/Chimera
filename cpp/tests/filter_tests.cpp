@@ -423,6 +423,62 @@ static bool testBlurGallerySpinAndPath() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/distort2.rs tests & tests/ext.rs displace_shifts_by_map_and_shear_by_curve)
+static bool testDistortDisplaceShearZigZag() {
+    // 1. Shear Catmull-Rom curve interpolation & clamping
+    const std::vector<std::pair<float, float>> cpts = {{0.0f, 0.0f}, {0.5f, 0.4f}, {1.0f, -0.2f}};
+    if (std::fabs(fxShearCurveAt(cpts, 0.5f) - 0.4f) > 1e-6f) return false;
+    if (std::fabs(fxShearCurveAt(cpts, 1.0f) + 0.2f) > 1e-6f) return false;
+    if (fxShearCurveAt(cpts, -1.0f) != 0.0f) return false;
+    if (std::fabs(fxShearCurveAt({{0.0f, 0.3f}, {1.0f, 0.3f}}, 0.42f) - 0.3f) > 1e-6f) return false;
+
+    // 2. Displace: constant map R=0.75 (shift = +0.5 * 25/100 * 128 = +16 px) wraps cleanly
+    Work disp = makeWork(40, 20, 0, 0, 0, 1);
+    for (int y = 0; y < 20; ++y)
+        for (int x = 0; x < 40; ++x)
+            disp.at(x, y)[0] = (float)x / 39.0f;
+    std::vector<float> mapPx(4 * 4 * 4, 0.5f);
+    for (int i = 0; i < 16; ++i) { mapPx[i * 4 + 0] = 0.75f; mapPx[i * 4 + 3] = 1.0f; }
+    Work dispOut = disp;
+    fxDisplace(dispOut, {0, 0, 40, 20}, 25.0f, 0.0f, false, FX_UNDEF_WRAP, mapPx.data(), 4, 4, 4);
+    // Pixel at x=4 samples x = 4 + 16 = 20 -> 20/39
+    if (std::fabs(dispOut.at(4, 10)[0] - 20.0f / 39.0f) > 1e-3f) return false;
+    // Neutral map (0.5) is identity
+    std::vector<float> neutral(4 * 4 * 4, 0.5f);
+    Work dispId = disp;
+    fxDisplace(dispId, {0, 0, 40, 20}, 50.0f, 50.0f, true, FX_UNDEF_REPEAT, neutral.data(), 4, 4, 4);
+    for (size_t i = 0; i < disp.px.size(); ++i)
+        if (std::fabs(dispId.px[i] - disp.px[i]) > 1e-4f) return false;
+
+    // 3. Shear: constant +0.2 offset shifts every row right by 0.2 * 40 / 2 = 4 px (Transparent leaves left edge transparent)
+    Work sh = disp;
+    fxShear(sh, {0, 0, 40, 20}, {{0.0f, 0.2f}, {1.0f, 0.2f}}, FX_UNDEF_TRANSPARENT);
+    if (sh.at(1, 10)[3] > 1e-4f) return false; // shifted in from outside -> transparent
+    if (std::fabs(sh.at(10, 10)[0] - 6.0f / 39.0f) > 1e-3f) return false;
+
+    // 4. ZigZag: all 3 styles modify pixels inside inscribed circle, leave corners outside untouched, amount=0 is identity
+    Work zzBase = makeWork(40, 40, 0, 0, 0, 1);
+    for (int y = 0; y < 40; ++y)
+        for (int x = 0; x < 40; ++x)
+            zzBase.at(x, y)[0] = (float)x / 39.0f, zzBase.at(x, y)[1] = (float)y / 39.0f;
+    for (int st = 0; st <= FX_ZIGZAG_AROUND_CENTER; ++st) {
+        Work zz = zzBase;
+        fxZigZag(zz, {0, 0, 40, 40}, 60.0f, 4.0f, st);
+        // Corner (1,1) is outside inscribed circle (r > 20) -> untouched
+        if (std::fabs(zz.at(1, 1)[0] - zzBase.at(1, 1)[0]) > 1e-5f) return false;
+        // Interior pixels changed
+        float delta = 0.0f;
+        for (int y = 10; y < 30; ++y)
+            for (int x = 10; x < 30; ++x)
+                delta += std::fabs(zz.at(x, y)[0] - zzBase.at(x, y)[0]) + std::fabs(zz.at(x, y)[1] - zzBase.at(x, y)[1]);
+        if (delta < 1.0f) return false;
+    }
+    Work zzZero = zzBase;
+    fxZigZag(zzZero, {0, 0, 40, 40}, 0.0f, 5.0f, FX_ZIGZAG_POND_RIPPLES);
+    if (zzZero.px != zzBase.px) return false;
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -437,6 +493,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Filters: FilterRecord defaults, dialog metadata and Last Filter dispatch", testFilterRecordDispatchAndLastFilter},
         {"Blur Gallery: Field Blur, Iris Blur (multi-pin) and Tilt-Shift (NaN-safe)", testBlurGalleryFieldIrisTiltShift},
         {"Blur Gallery: Spin Blur feathered ellipse and Path Blur tangent + taper", testBlurGallerySpinAndPath},
+        {"Distort: Displace map shift/neutral, Shear Catmull-Rom curve and ZigZag styles", testDistortDisplaceShearZigZag},
     };
     int failed = 0;
     for (const Test& t : tests) {
