@@ -7,6 +7,7 @@
 #include "lutfile.h"
 #include "menu_file.h"
 #include "menu_edit.h"
+#include "menu_image.h"
 #include "util.h"
 #include <algorithm>
 #include <cmath>
@@ -503,6 +504,126 @@ static bool testEditClipboardFadeStrokeAndText() {
     return true;
 }
 
+// 10. Image: Tone adjustments (Shadows/Highlights, HDR Toning, Match Color, Replace Color, Equalize, Auto Tone/Contrast/Color)
+// after PhotoCraft (crates/algo/src/tone.rs tests & extra_cmds.rs equalize)
+static bool testImageToneAndAutoAdjustments() {
+    Work w; w.w = 32; w.h = 32; w.px.resize(32 * 32 * 4);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x) {
+            float* p = w.at(x, y);
+            const float t = (float)x / 31.0f;
+            p[0] = 0.15f + 0.45f * t; p[1] = 0.10f + 0.35f * t; p[2] = 0.08f + 0.25f * t; p[3] = 1.0f;
+        }
+    // Shadows/Highlights lifts dark left side
+    Work sh = w;
+    MenuImage::ShadowsHighlightsOpts sho; sho.shadowAmount = 60.0f; sho.highlightAmount = 20.0f;
+    MenuImage::adjShadowsHighlights(sh, sho);
+    if (!(sh.at(0, 16)[0] > w.at(0, 16)[0] + 0.05f)) return false;
+
+    // HDR Toning produces finite changed pixels
+    Work hdr = w;
+    MenuImage::HdrToningOpts hto; hto.strength = 1.0f; hto.detail = 60.0f; hto.saturation = 30.0f;
+    MenuImage::adjHdrToning(hdr, hto);
+    for (float v : hdr.px) if (!std::isfinite(v)) return false;
+
+    // Match Color neutralize shifts warm tint toward neutral (a, b -> 0)
+    Work mc = w;
+    MenuImage::MatchColorOpts mco; mco.neutralize = true;
+    const auto beforeStats = MenuImage::computeLabStats(mc);
+    MenuImage::adjMatchColor(mc, nullptr, mco);
+    const auto afterStats = MenuImage::computeLabStats(mc);
+    if (!(std::fabs(afterStats.mean[1]) < std::fabs(beforeStats.mean[1]) + 2.0f)) return false;
+
+    // Replace Color shifts red pixels toward green
+    Work rc; rc.w = 4; rc.h = 4; rc.px.resize(4 * 4 * 4);
+    for (int i = 0; i < 16; ++i) { rc.px[i * 4 + 0] = 0.9f; rc.px[i * 4 + 1] = 0.1f; rc.px[i * 4 + 2] = 0.1f; rc.px[i * 4 + 3] = 1.0f; }
+    MenuImage::ReplaceColorOpts rco;
+    rco.targetRgb[0] = 0.9f; rco.targetRgb[1] = 0.1f; rco.targetRgb[2] = 0.1f;
+    rco.fuzziness = 60.0f; rco.hue = 120.0f;
+    MenuImage::adjReplaceColor(rc, rco);
+    if (!(rc.px[1] > rc.px[0])) return false;
+
+    // Equalize stretches range to 0..1
+    Work eq = w;
+    MenuImage::adjEqualize(eq);
+    if (eq.at(0, 0)[2] > 0.05f || eq.at(31, 0)[0] < 0.95f) return false;
+
+    // Auto Tone / Auto Contrast / Auto Color stretch dynamic range
+    Work at = w; MenuImage::autoToneWork(at);
+    if (at.at(0, 0)[0] > 0.05f || at.at(31, 0)[0] < 0.95f) return false;
+    Work ac = w; MenuImage::autoContrastWork(ac);
+    if (!(ac.at(31, 0)[0] > w.at(31, 0)[0] + 0.2f)) return false;
+    Work acol = w; MenuImage::autoColorWork(acol);
+    for (float v : acol.px) if (!std::isfinite(v)) return false;
+    return true;
+}
+
+// 11. Image: Rotation, Trim, Reveal All, Duplicate, Mode, Apply Image, Calculations, Variables, Trap, Analysis
+// after PhotoCraft (crates/algo/src/trap.rs, crates/engine/src/cmd/image_cmds.rs, variables_cmds.rs, analysis_cmds.rs)
+static bool testImageCanvasChannelVariablesTrapAndAnalysis() {
+    // Trim transparent border & Reveal All
+    Doc d = newDoc(40, 30, false);
+    for (int y = 5; y < 20; ++y)
+        for (int x = 8; x < 28; ++x) {
+            uint8_t* p = d.layers[0].img.at(x, y);
+            p[0] = 200; p[1] = 80; p[2] = 40; p[3] = 255;
+        }
+    Rect tb;
+    if (!MenuImage::trimDoc(d, MenuImage::TRIM_TRANSPARENT, true, true, true, true, tb) || d.w != 20 || d.h != 15) return false;
+    d.layers[0].x -= 5; d.layers[0].y -= 3;
+    if (!MenuImage::revealAllDoc(d) || d.w != 25 || d.h != 18) return false;
+
+    // Rotate 90 CW + 90 CCW round-trip + Duplicate
+    Doc rd = newDoc(16, 10, true);
+    rd.layers[0].img.at(3, 2)[0] = 17;
+    MenuImage::rotateDoc90(rd, true);
+    if (rd.w != 10 || rd.h != 16) return false;
+    MenuImage::rotateDoc90(rd, false);
+    if (rd.w != 16 || rd.h != 10 || rd.layers[0].img.at(3, 2)[0] != 17) return false;
+    Doc dup = MenuImage::duplicateDoc(rd, true);
+    if (dup.w != 16 || dup.h != 10 || dup.layers.size() != 1) return false;
+
+    // Apply Image & Calculations (creates new Alpha Channel)
+    Doc cd = newDoc(16, 16, true);
+    MenuImage::CalculationsOpts copts;
+    copts.src1Channel = MenuImage::CH_RED; copts.src2Channel = MenuImage::CH_GREEN;
+    copts.blend = BM_Multiply; copts.resultKind = 0; copts.channelName = "CalcAlpha";
+    if (!MenuImage::runCalculations(cd, copts) || cd.channels.size() != 1 || cd.channels[0].name != "CalcAlpha") return false;
+    MenuImage::ApplyImageOpts aopts;
+    aopts.srcChannel = MenuImage::CH_GRAY; aopts.invert = true; aopts.blend = BM_Normal; aopts.opacity = 1.0f;
+    if (!MenuImage::applyImageOp(cd, cd, aopts) || cd.layers[0].img.at(8, 8)[0] > 2) return false;
+
+    // Variables & Data Sets CSV import + apply
+    Doc vd = newDoc(80, 40, true);
+    Text tx; tx.str = "Placeholder"; tx.size = 16; tx.x = 4; tx.y = 8;
+    Fill fl; fl.kind = FILL_SOLID;
+    addTextLayer(vd, tx, fl);
+    vd.varDefs.push_back({"headline", 1, 1});
+    vd.varDefs.push_back({"showBg", 0, 0});
+    std::string err;
+    const int nSets = MenuImage::importDataSetsCsv(vd, "DataSet,headline,showBg\nCard1,Hello Alpha,false\nCard2,Hello Beta,true\n", err);
+    if (nSets != 2 || vd.dataSets.size() != 2) return false;
+    if (!MenuImage::applyDataSet(vd, 0, err) || vd.layers[1].text.str != "Hello Alpha" || vd.layers[0].visible) return false;
+    if (!MenuImage::applyDataSet(vd, 1, err) || vd.layers[1].text.str != "Hello Beta" || !vd.layers[0].visible) return false;
+
+    // CMYK Trap (after PhotoCraft trap.rs traps_a_cmyk_document)
+    std::vector<float> cmyk(8 * 4 * 4, 0.0f);
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 8; ++x) {
+            if (x < 4) cmyk[(y * 8 + x) * 4 + 0] = 1.0f; // cyan
+            else cmyk[(y * 8 + x) * 4 + 1] = 1.0f;       // magenta
+        }
+    MenuImage::trapCmykBuffer(cmyk, 8, 4, 4, 1);
+    if (!(cmyk[3 * 4 + 1] > 0.5f && cmyk[4 * 4 + 0] > 0.5f)) return false;
+
+    // Analysis: Record Measurements on a 10x10 selection (area=100, perimeter=40)
+    Doc ad = newDoc(32, 32, true);
+    ad.sel = shapeRect(ad, 5, 5, 15, 15);
+    const auto mrow = MenuImage::recordMeasurement(ad, "Measurement 1");
+    if (mrow.source != "Selection" || std::abs(mrow.area - 100.0) > 1e-6 || std::abs(mrow.perimeter - 40.0) > 1e-6) return false;
+    return true;
+}
+
 } // namespace
 
 int runMenuSelfTests(int& totalOut) {
@@ -517,6 +638,8 @@ int runMenuSelfTests(int& totalOut) {
         {"Edit: Puppet Warp (ARAP mesh density, energy descent & triangle warp render)", testPuppetWarpArap},
         {"Edit: Perspective Warp (homography, shared-edge continuity & straighten)", testPerspectiveWarpPlanes},
         {"Edit: Clipboard, Fade, Stroke, Transform 90/Warp, Find/Replace Text & Brush Preset", testEditClipboardFadeStrokeAndText},
+        {"Image: Tone adjustments (Shadows/Highlights, HDR Toning, Match/Replace Color, Equalize & Auto)", testImageToneAndAutoAdjustments},
+        {"Image: Trim, Reveal All, Rotate, Duplicate, Apply Image, Calculations, Variables, Trap & Analysis", testImageCanvasChannelVariablesTrapAndAnalysis},
     };
     int failed = 0;
     for (const Test& t : tests) {

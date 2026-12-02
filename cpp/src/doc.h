@@ -116,6 +116,8 @@ struct Layer {
     bool hasVectorMask = false, vectorMaskOn = true, vectorMaskLinked = true, vectorMaskInverted = false;
     float vectorMaskDensity = 1.0f, vectorMaskFeather = 0.0f;
     bool visible = true;
+    bool locked = false;                         // Layer > Lock Layers
+    int linkGroup = 0;                           // Layer > Link Layers (0 = unlinked)
     float opacity = 1.0f;
     int blend = 0;                               // a BlendMode
     int knockout = KNOCKOUT_NONE;                // Photoshop Advanced Blending knockout depth
@@ -196,10 +198,58 @@ struct FileInfo {
     }
 };
 
+// Saved alpha / spot channel (Channels panel, Select > Save/Load Selection, Image > Calculations)
+struct AlphaChannel {
+    std::string name = "Alpha 1";
+    int w = 0, h = 0;
+    std::vector<uint8_t> px;                     // w * h, 255 = selected/white
+    bool visible = false;
+    bool isSpot = false;
+    float opacity = 0.5f;
+    float color[3] = {1.0f, 0.0f, 0.0f};         // rubylith overlay colour
+};
+
+// Document guide line (View > Guides)
+struct DocGuide {
+    bool vertical = false;
+    float pos = 0.0f;                            // canvas pixels
+};
+
+// Image > Variables & Data Sets, after PhotoCraft (crates/doc/src/variables.rs)
+struct VarDef {
+    std::string name;
+    int layerIndex = 0;
+    int kind = 0;                                // 0 Visibility, 1 TextReplacement, 2 PixelReplacement
+};
+struct DataSet {
+    std::string name;
+    std::vector<std::pair<std::string, std::string>> values; // (variableName, valueStr)
+};
+
+// Image > Analysis > Measurement Scale
+struct MeasureScale {
+    float pixelLength = 1.0f;
+    float logicalLength = 1.0f;
+    std::string units = "px";
+};
+
+enum DocColorMode {
+    MODE_RGB = 0, MODE_GRAYSCALE, MODE_CMYK, MODE_LAB, MODE_INDEXED, MODE_BITMAP, MODE_DUOTONE, MODE_MULTICHANNEL
+};
+
 struct Doc {
     int w = 0, h = 0;
     float dpi = 72.0f;                           // physical resolution for print-sized crop output
+    int colorMode = MODE_RGB;                    // Image > Mode
+    int bitDepth = 8;                            // 8, 16, or 32 bits/channel
     FileInfo fileInfo;                           // File > File Info metadata (persisted in FIN1)
+    std::vector<AlphaChannel> channels;          // saved alpha & spot channels
+    std::vector<DocGuide> guides;                // View > Guides
+    bool guidesLocked = false;
+    std::vector<VarDef> varDefs;                 // Image > Variables > Define
+    std::vector<DataSet> dataSets;               // Image > Variables > Data Sets
+    int activeDataSet = -1;
+    MeasureScale measureScale;                   // Image > Analysis > Set Measurement Scale
     std::vector<Layer> layers;                   // bottom first
     int active = 0;
     bool editMask = false;                       // painting / filters go to the active layer's mask

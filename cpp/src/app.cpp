@@ -28,6 +28,7 @@
 #include "contours.h"
 #include "menu_file.h"
 #include "menu_edit.h"
+#include "menu_image.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -4009,6 +4010,525 @@ static void drawEditDialogs() {
         }
         ImGui::EndChild();
         if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
+// ---------- Image menu dialogs & commands, after PhotoCraft (crates/engine/src/cmd/image_cmds.rs, tone.rs, channel_cmds.rs, variables_cmds.rs, analysis_cmds.rs) ----------
+static std::vector<MenuImage::MeasurementRow> measurementLog;
+static bool directAdjAsk = false, shDlgAsk = false, hdrToneAsk = false, matchColAsk = false, repColAsk = false;
+static bool rotArbAsk = false, trimAsk = false, dupDocAsk = false, applyImgAsk = false, calcAsk = false;
+static bool varsDefAsk = false, dataSetsAsk = false, trapAsk = false, scaleDlgAsk = false, scaleMarkAsk = false;
+
+static Adjustment directAdjWork;
+static Work directAdjOrig;
+static bool directAdjLive = false;
+
+static MenuImage::ShadowsHighlightsOpts shOpts;
+static MenuImage::HdrToningOpts hdrToneOpts;
+static MenuImage::MatchColorOpts matchColOpts;
+static MenuImage::ReplaceColorOpts repColOpts;
+
+static float rotArbDeg = 15.0f;
+static int trimBasis = 0;
+static bool trimTop = true, trimBot = true, trimLeft = true, trimRight = true;
+static bool dupMergedOnly = false;
+static char dupNameBuf[128] = {};
+static MenuImage::ApplyImageOpts applyImgOpts;
+static MenuImage::CalculationsOpts calcOpts;
+static char calcNameBuf[128] = "Alpha 1";
+static int trapWidthPx = 2;
+static float scaleMarkerLen = 100.0f;
+static bool scaleMarkerTop = true, scaleMarkerWhite = true;
+
+static void openDirectAdjDialog(int adjKind) {
+    directAdjWork = Adjustment::make(adjKind);
+    directAdjOrig = getWork(doc);
+    directAdjLive = true;
+    directAdjAsk = true;
+}
+
+static void drawImageDialogs() {
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+
+    // 1. Generic Direct Adjustment dialog (Exposure, Vibrance, Color Balance, Photo Filter, Channel Mixer, Posterize, Gradient Map, Selective Color, Color Lookup)
+    if (directAdjAsk) { ImGui::OpenPopup("Direct Adjustment"); directAdjAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Direct Adjustment", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("%s", adjName(directAdjWork.kind));
+        ImGui::Separator();
+        bool upd = false;
+        switch (directAdjWork.kind) {
+            case ADJ_EXPOSURE:
+                upd |= ImGui::SliderFloat("Exposure", &directAdjWork.v[0], -5.0f, 5.0f, "%.2f");
+                upd |= ImGui::SliderFloat("Offset", &directAdjWork.v[1], -0.5f, 0.5f, "%.3f");
+                upd |= ImGui::SliderFloat("Gamma", &directAdjWork.v[2], 0.1f, 5.0f, "%.2f");
+                break;
+            case ADJ_VIBRANCE:
+                upd |= ImGui::SliderFloat("Vibrance", &directAdjWork.v[0], -100.0f, 100.0f, "%.0f");
+                upd |= ImGui::SliderFloat("Saturation", &directAdjWork.v[1], -100.0f, 100.0f, "%.0f");
+                break;
+            case ADJ_COLOR_BALANCE: {
+                static int cbRange = 1;
+                static const char* kRanges[] = {"Shadows", "Midtones", "Highlights"};
+                ImGui::Combo("Tone Balance", &cbRange, kRanges, 3);
+                upd |= ImGui::SliderFloat("Cyan - Red", &directAdjWork.balance[cbRange][0], -100.0f, 100.0f, "%.0f");
+                upd |= ImGui::SliderFloat("Magenta - Green", &directAdjWork.balance[cbRange][1], -100.0f, 100.0f, "%.0f");
+                upd |= ImGui::SliderFloat("Yellow - Blue", &directAdjWork.balance[cbRange][2], -100.0f, 100.0f, "%.0f");
+                upd |= ImGui::Checkbox("Preserve Luminosity", &directAdjWork.flag);
+                break;
+            }
+            case ADJ_PHOTO_FILTER:
+                upd |= ImGui::ColorEdit3("Filter Color", directAdjWork.color);
+                { float dPct = directAdjWork.v[0] * 100.0f; if (ImGui::SliderFloat("Density", &dPct, 0.0f, 100.0f, "%.0f%%")) { directAdjWork.v[0] = dPct * 0.01f; upd = true; } }
+                upd |= ImGui::Checkbox("Preserve Luminosity", &directAdjWork.flag);
+                break;
+            case ADJ_CHANNEL_MIXER: {
+                static int cmCh = 0;
+                static const char* kChs[] = {"Red", "Green", "Blue"};
+                ImGui::Combo("Output Channel", &cmCh, kChs, 3);
+                float r = directAdjWork.mixer[cmCh][0] * 100.0f, g = directAdjWork.mixer[cmCh][1] * 100.0f, b = directAdjWork.mixer[cmCh][2] * 100.0f, k = directAdjWork.mixer[cmCh][3] * 100.0f;
+                if (ImGui::SliderFloat("Red", &r, -200.0f, 200.0f, "%.0f%%")) { directAdjWork.mixer[cmCh][0] = r * 0.01f; upd = true; }
+                if (ImGui::SliderFloat("Green", &g, -200.0f, 200.0f, "%.0f%%")) { directAdjWork.mixer[cmCh][1] = g * 0.01f; upd = true; }
+                if (ImGui::SliderFloat("Blue", &b, -200.0f, 200.0f, "%.0f%%")) { directAdjWork.mixer[cmCh][2] = b * 0.01f; upd = true; }
+                if (ImGui::SliderFloat("Constant", &k, -200.0f, 200.0f, "%.0f%%")) { directAdjWork.mixer[cmCh][3] = k * 0.01f; upd = true; }
+                upd |= ImGui::Checkbox("Monochrome", &directAdjWork.flag);
+                break;
+            }
+            case ADJ_POSTERIZE: {
+                int lv = (int)std::lround(directAdjWork.v[0]);
+                if (ImGui::SliderInt("Levels", &lv, 2, 255)) { directAdjWork.v[0] = (float)lv; upd = true; }
+                break;
+            }
+            case ADJ_GRADIENT_MAP:
+                if (directAdjWork.stops.size() < 2) directAdjWork.stops = {{0.0f, 0.05f, 0.10f, 0.25f}, {1.0f, 0.98f, 0.85f, 0.55f}};
+                upd |= ImGui::ColorEdit3("Shadows Color", &directAdjWork.stops.front()[1]);
+                upd |= ImGui::ColorEdit3("Highlights Color", &directAdjWork.stops.back()[1]);
+                upd |= ImGui::Checkbox("Reverse", &directAdjWork.flag);
+                upd |= ImGui::Checkbox("Dither", &directAdjWork.flag2);
+                break;
+            case ADJ_SELECTIVE_COLOR: {
+                static int scGrp = 0;
+                static const char* kGrps[] = {"Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas", "Whites", "Neutrals", "Blacks"};
+                ImGui::Combo("Colors", &scGrp, kGrps, 9);
+                upd |= ImGui::SliderFloat("Cyan", &directAdjWork.selective[scGrp][0], -100.0f, 100.0f, "%.0f%%");
+                upd |= ImGui::SliderFloat("Magenta", &directAdjWork.selective[scGrp][1], -100.0f, 100.0f, "%.0f%%");
+                upd |= ImGui::SliderFloat("Yellow", &directAdjWork.selective[scGrp][2], -100.0f, 100.0f, "%.0f%%");
+                upd |= ImGui::SliderFloat("Black", &directAdjWork.selective[scGrp][3], -100.0f, 100.0f, "%.0f%%");
+                upd |= ImGui::Checkbox("Relative", &directAdjWork.flag);
+                break;
+            }
+            case ADJ_COLOR_LOOKUP: {
+                const int nBuiltins = builtinLutCount();
+                if (ImGui::BeginCombo("3D LUT", directAdjWork.lutName.empty() ? "None" : directAdjWork.lutName.c_str())) {
+                    for (int i = 0; i < nBuiltins; ++i) {
+                        if (ImGui::Selectable(builtinLutLabel(i), directAdjWork.lutName == builtinLutLabel(i))) {
+                            LutFile lf;
+                            if (builtinLut(builtinLutId(i), lf)) {
+                                directAdjWork.lutName = builtinLutLabel(i);
+                                directAdjWork.lutSize = lf.size;
+                                directAdjWork.lut = std::make_shared<std::vector<float>>(std::move(lf.data));
+                                upd = true;
+                            }
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                if (ImGui::Button("Load .cube / .3dl...")) {
+                    const std::string p = fileDialog(false, "3D LUT|*.cube;*.3dl;*.look|", nullptr, "");
+                    if (!p.empty()) {
+                        std::ifstream f(u8path(p), std::ios::binary);
+                        std::string txt((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                        LutFile lf; std::string err;
+                        if (parseLut(p, txt, lf, err)) {
+                            directAdjWork.lutName = u8path(p).filename().u8string();
+                            directAdjWork.lutSize = lf.size;
+                            directAdjWork.lut = std::make_shared<std::vector<float>>(std::move(lf.data));
+                            upd = true;
+                        } else say(err);
+                    }
+                }
+                break;
+            }
+        }
+        if (upd && directAdjLive) {
+            Work r = directAdjOrig;
+            MenuImage::applyAdjustmentToWork(r, directAdjWork);
+            putWork(doc, directAdjOrig, r);
+            changed();
+        }
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            if (directAdjLive) {
+                putWork(doc, directAdjOrig, directAdjOrig);
+                remember(adjName(directAdjWork.kind));
+                Work r = directAdjOrig;
+                MenuImage::applyAdjustmentToWork(r, directAdjWork);
+                putWork(doc, directAdjOrig, r);
+                changed();
+                directAdjLive = false;
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) {
+            if (directAdjLive) { putWork(doc, directAdjOrig, directAdjOrig); changed(); directAdjLive = false; }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    // 2. Shadows/Highlights...
+    if (shDlgAsk) { ImGui::OpenPopup("Shadows/Highlights"); shDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Shadows/Highlights", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderFloat("Shadow Amount", &shOpts.shadowAmount, 0.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Shadow Tone", &shOpts.shadowTone, 1.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Shadow Radius", &shOpts.shadowRadius, 1.0f, 200.0f, "%.0f px");
+        ImGui::Separator();
+        ImGui::SliderFloat("Highlight Amount", &shOpts.highlightAmount, 0.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Highlight Tone", &shOpts.highlightTone, 1.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Highlight Radius", &shOpts.highlightRadius, 1.0f, 200.0f, "%.0f px");
+        ImGui::Separator();
+        ImGui::SliderFloat("Color", &shOpts.color, -100.0f, 100.0f, "%.0f");
+        ImGui::SliderFloat("Midtone Contrast", &shOpts.midtone, -100.0f, 100.0f, "%.0f");
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Shadows/Highlights");
+            Work o = getWork(doc), r = o;
+            MenuImage::adjShadowsHighlights(r, shOpts);
+            putWork(doc, o, r); changed();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 3. HDR Toning...
+    if (hdrToneAsk) { ImGui::OpenPopup("HDR Toning"); hdrToneAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("HDR Toning", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderFloat("Edge Glow Radius", &hdrToneOpts.radius, 1.0f, 200.0f, "%.0f px");
+        ImGui::SliderFloat("Edge Glow Strength", &hdrToneOpts.strength, 0.1f, 4.0f, "%.2f");
+        ImGui::SliderFloat("Gamma", &hdrToneOpts.gamma, 0.1f, 2.0f, "%.2f");
+        ImGui::SliderFloat("Exposure", &hdrToneOpts.exposure, -5.0f, 5.0f, "%.2f");
+        ImGui::SliderFloat("Detail", &hdrToneOpts.detail, -100.0f, 300.0f, "%.0f%%");
+        ImGui::SliderFloat("Shadow", &hdrToneOpts.shadow, -100.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Highlight", &hdrToneOpts.highlight, -100.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Vibrance", &hdrToneOpts.vibrance, -100.0f, 100.0f, "%.0f");
+        ImGui::SliderFloat("Saturation", &hdrToneOpts.saturation, -100.0f, 100.0f, "%.0f");
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("HDR Toning");
+            Work o = getWork(doc), r = o;
+            MenuImage::adjHdrToning(r, hdrToneOpts);
+            putWork(doc, o, r); changed();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 4. Match Color...
+    if (matchColAsk) { ImGui::OpenPopup("Match Color"); matchColAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Match Color", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static int mcSrcTab = -1;
+        if (ImGui::BeginCombo("Source Document", mcSrcTab < 0 ? "None (Current)" : tabName(mcSrcTab).c_str())) {
+            if (ImGui::Selectable("None (Current)", mcSrcTab < 0)) mcSrcTab = -1;
+            for (int i = 0; i < (int)tabs.size(); ++i)
+                if (ImGui::Selectable(tabName(i).c_str(), mcSrcTab == i)) mcSrcTab = i;
+            ImGui::EndCombo();
+        }
+        ImGui::SliderFloat("Luminance", &matchColOpts.luminance, 1.0f, 200.0f, "%.0f");
+        ImGui::SliderFloat("Color Intensity", &matchColOpts.intensity, 1.0f, 200.0f, "%.0f");
+        ImGui::SliderFloat("Fade", &matchColOpts.fade, 0.0f, 100.0f, "%.0f%%");
+        ImGui::Checkbox("Neutralize", &matchColOpts.neutralize);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Match Color");
+            MenuImage::LabStats srcSt;
+            const MenuImage::LabStats* srcPtr = nullptr;
+            if (mcSrcTab >= 0 && mcSrcTab < (int)tabs.size()) {
+                const Doc& sd = (mcSrcTab == curTab) ? doc : tabs[mcSrcTab].doc;
+                Work sw = getWork(sd);
+                srcSt = MenuImage::computeLabStats(sw);
+                if (srcSt.valid) srcPtr = &srcSt;
+            }
+            Work o = getWork(doc), r = o;
+            MenuImage::adjMatchColor(r, srcPtr, matchColOpts);
+            putWork(doc, o, r); changed();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 5. Replace Color...
+    if (repColAsk) { ImGui::OpenPopup("Replace Color"); repColAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Replace Color", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::ColorEdit3("Sample Color", repColOpts.targetRgb);
+        ImGui::SliderFloat("Fuzziness", &repColOpts.fuzziness, 0.0f, 200.0f, "%.0f");
+        ImGui::SliderFloat("Hue", &repColOpts.hue, -180.0f, 180.0f, "%.0f deg");
+        ImGui::SliderFloat("Saturation", &repColOpts.saturation, -100.0f, 100.0f, "%.0f");
+        ImGui::SliderFloat("Lightness", &repColOpts.lightness, -100.0f, 100.0f, "%.0f");
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Replace Color");
+            Work o = getWork(doc), r = o;
+            MenuImage::adjReplaceColor(r, repColOpts);
+            putWork(doc, o, r); changed();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 6. Rotate Canvas Arbitrary...
+    if (rotArbAsk) { ImGui::OpenPopup("Rotate Canvas"); rotArbAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Rotate Canvas", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderFloat("Angle (deg CW)", &rotArbDeg, -180.0f, 180.0f, "%.1f");
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Rotate Canvas");
+            const uint8_t bg[4] = {bgc[0], bgc[1], bgc[2], 255};
+            MenuImage::rotateDocArbitrary(doc, rotArbDeg, bg);
+            changed(); fitNext = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 7. Trim...
+    if (trimAsk) { ImGui::OpenPopup("Trim"); trimAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Trim", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static const char* kBases[] = {"Transparent Pixels", "Top Left Pixel Color", "Bottom Right Pixel Color"};
+        ImGui::Combo("Based On", &trimBasis, kBases, 3);
+        ImGui::Checkbox("Top", &trimTop); ImGui::SameLine(); ImGui::Checkbox("Bottom", &trimBot);
+        ImGui::Checkbox("Left", &trimLeft); ImGui::SameLine(); ImGui::Checkbox("Right", &trimRight);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Trim");
+            Rect b;
+            if (MenuImage::trimDoc(doc, trimBasis, trimTop, trimBot, trimLeft, trimRight, b)) {
+                changed(); fitNext = true;
+                say("Trimmed canvas to " + std::to_string(doc.w) + " x " + std::to_string(doc.h));
+            } else { hist.doUndo(doc); say("Nothing to trim"); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 8. Duplicate Image...
+    if (dupDocAsk) { ImGui::OpenPopup("Duplicate Image"); dupDocAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Duplicate Image", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("As", dupNameBuf, sizeof dupNameBuf);
+        ImGui::Checkbox("Duplicate Merged Layers Only", &dupMergedOnly);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            Doc copy = MenuImage::duplicateDoc(doc, dupMergedOnly);
+            newTab(); doc = std::move(copy); fresh(); setTitle();
+            say("Duplicated document");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 9. Apply Image...
+    if (applyImgAsk) { ImGui::OpenPopup("Apply Image"); applyImgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Apply Image", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::BeginCombo("Layer", applyImgOpts.srcLayerIdx < 0 ? "Merged" : doc.layers[std::clamp(applyImgOpts.srcLayerIdx, 0, (int)doc.layers.size() - 1)].name.c_str())) {
+            if (ImGui::Selectable("Merged", applyImgOpts.srcLayerIdx < 0)) applyImgOpts.srcLayerIdx = -1;
+            for (int i = (int)doc.layers.size() - 1; i >= 0; --i)
+                if (ImGui::Selectable(doc.layers[i].name.c_str(), applyImgOpts.srcLayerIdx == i)) applyImgOpts.srcLayerIdx = i;
+            ImGui::EndCombo();
+        }
+        static const char* kChs[] = {"RGB", "Red", "Green", "Blue", "Transparency", "Gray"};
+        ImGui::Combo("Channel", &applyImgOpts.srcChannel, kChs, 6);
+        ImGui::Checkbox("Invert", &applyImgOpts.invert);
+        if (ImGui::BeginCombo("Blending", applyImgOpts.blend == -1 ? "Add" : (applyImgOpts.blend == -2 ? "Subtract" : blendName(applyImgOpts.blend)))) {
+            if (ImGui::Selectable("Add", applyImgOpts.blend == -1)) applyImgOpts.blend = -1;
+            if (ImGui::Selectable("Subtract", applyImgOpts.blend == -2)) applyImgOpts.blend = -2;
+            ImGui::Separator();
+            for (int m = 0; m < BM_Count; ++m)
+                if (ImGui::Selectable(blendName(m), applyImgOpts.blend == m)) applyImgOpts.blend = m;
+            ImGui::EndCombo();
+        }
+        float opPct = applyImgOpts.opacity * 100.0f;
+        if (ImGui::SliderFloat("Opacity", &opPct, 0.0f, 100.0f, "%.0f%%")) applyImgOpts.opacity = opPct * 0.01f;
+        if (applyImgOpts.blend < 0) {
+            ImGui::SliderFloat("Scale", &applyImgOpts.scale, 1.0f, 2.0f, "%.2f");
+            ImGui::SliderFloat("Offset", &applyImgOpts.offset, -255.0f, 255.0f, "%.0f");
+        }
+        ImGui::Checkbox("Preserve Transparency", &applyImgOpts.preserveTransparency);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Apply Image");
+            if (MenuImage::applyImageOp(doc, doc, applyImgOpts)) changed();
+            else { hist.doUndo(doc); say("Apply Image needs a pixel layer"); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 10. Calculations...
+    if (calcAsk) { ImGui::OpenPopup("Calculations"); calcAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Calculations", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static const char* kChs[] = {"RGB", "Red", "Green", "Blue", "Transparency", "Gray"};
+        ImGui::Combo("Source 1 Channel", &calcOpts.src1Channel, kChs, 6);
+        ImGui::Checkbox("Invert Source 1", &calcOpts.src1Invert);
+        ImGui::Combo("Source 2 Channel", &calcOpts.src2Channel, kChs, 6);
+        ImGui::Checkbox("Invert Source 2", &calcOpts.src2Invert);
+        if (ImGui::BeginCombo("Blending", calcOpts.blend == -1 ? "Add" : (calcOpts.blend == -2 ? "Subtract" : blendName(calcOpts.blend)))) {
+            if (ImGui::Selectable("Add", calcOpts.blend == -1)) calcOpts.blend = -1;
+            if (ImGui::Selectable("Subtract", calcOpts.blend == -2)) calcOpts.blend = -2;
+            ImGui::Separator();
+            for (int m = 0; m < BM_Count; ++m)
+                if (ImGui::Selectable(blendName(m), calcOpts.blend == m)) calcOpts.blend = m;
+            ImGui::EndCombo();
+        }
+        float opPct = calcOpts.opacity * 100.0f;
+        if (ImGui::SliderFloat("Opacity", &opPct, 0.0f, 100.0f, "%.0f%%")) calcOpts.opacity = opPct * 0.01f;
+        static const char* kRes[] = {"New Channel", "Selection", "New Document"};
+        ImGui::Combo("Result", &calcOpts.resultKind, kRes, 3);
+        if (calcOpts.resultKind == 0) ImGui::InputText("Channel Name", calcNameBuf, sizeof calcNameBuf);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            calcOpts.channelName = calcNameBuf;
+            remember("Calculations");
+            Doc newD;
+            if (MenuImage::runCalculations(doc, calcOpts, calcOpts.resultKind == 2 ? &newD : nullptr)) {
+                if (calcOpts.resultKind == 2) { newTab(); doc = std::move(newD); fresh(); setTitle(); }
+                else if (calcOpts.resultKind == 1) selChanged();
+                else changed();
+                say("Calculations complete");
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 11. Variables > Define... & Data Sets...
+    if (varsDefAsk) { ImGui::OpenPopup("Variables"); varsDefAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Variables", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static int vdLayer = 0, vdKind = 0;
+        static char vdName[128] = "var1";
+        vdLayer = std::clamp(vdLayer, 0, std::max(0, (int)doc.layers.size() - 1));
+        if (ImGui::BeginCombo("Layer", doc.layers[vdLayer].name.c_str())) {
+            for (int i = 0; i < (int)doc.layers.size(); ++i)
+                if (ImGui::Selectable(doc.layers[i].name.c_str(), vdLayer == i)) vdLayer = i;
+            ImGui::EndCombo();
+        }
+        static const char* kVKinds[] = {"Visibility", "Text Replacement", "Pixel Replacement"};
+        ImGui::Combo("Type", &vdKind, kVKinds, 3);
+        ImGui::InputText("Variable Name", vdName, sizeof vdName);
+        if (ImGui::Button("Bind Variable") && vdName[0]) {
+            doc.varDefs.push_back({vdName, vdLayer, vdKind});
+            say("Bound variable " + std::string(vdName));
+        }
+        ImGui::Separator();
+        for (size_t i = 0; i < doc.varDefs.size(); ++i) {
+            ImGui::Text("%s -> Layer %d (%s)", doc.varDefs[i].name.c_str(), doc.varDefs[i].layerIndex, kVKinds[doc.varDefs[i].kind]);
+        }
+        ImGui::Separator();
+        if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    if (dataSetsAsk) { ImGui::OpenPopup("Data Sets"); dataSetsAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Data Sets", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::Button("Import CSV...")) {
+            const std::string p = fileDialog(false, "CSV|*.csv;*.txt|", nullptr, "");
+            if (!p.empty()) {
+                std::ifstream f(u8path(p));
+                std::string txt((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                std::string err;
+                const int n = MenuImage::importDataSetsCsv(doc, txt, err);
+                say(n > 0 ? ("Imported " + std::to_string(n) + " data set(s)") : err);
+            }
+        }
+        ImGui::Separator();
+        for (int i = 0; i < (int)doc.dataSets.size(); ++i) {
+            if (ImGui::Button(("Apply: " + doc.dataSets[i].name).c_str())) {
+                remember("Apply Data Set");
+                std::string err;
+                if (MenuImage::applyDataSet(doc, i, err)) changed();
+                else { hist.doUndo(doc); say(err); }
+            }
+        }
+        if (doc.dataSets.empty()) ImGui::TextDisabled("No data sets loaded yet.");
+        ImGui::Separator();
+        if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 12. Trap...
+    if (trapAsk) { ImGui::OpenPopup("Trap"); trapAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Trap", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderInt("Width (px)", &trapWidthPx, 1, 32);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Trap");
+            if (MenuImage::trapDocLayer(doc, trapWidthPx)) changed();
+            else { hist.doUndo(doc); say("Trap requires a pixel layer"); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 13. Analysis > Set Measurement Scale & Place Scale Marker
+    if (scaleDlgAsk) { ImGui::OpenPopup("Measurement Scale"); scaleDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Measurement Scale", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static char unitBuf[32] = "mm";
+        ImGui::SliderFloat("Pixel Length", &doc.measureScale.pixelLength, 1.0f, 1000.0f, "%.1f px");
+        ImGui::SliderFloat("Logical Length", &doc.measureScale.logicalLength, 0.1f, 1000.0f, "%.2f");
+        if (ImGui::InputText("Logical Units", unitBuf, sizeof unitBuf)) doc.measureScale.units = unitBuf;
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) { doc.measureScale.units = unitBuf; ImGui::CloseCurrentPopup(); }
+        ImGui::EndPopup();
+    }
+
+    if (scaleMarkAsk) { ImGui::OpenPopup("Measurement Scale Marker"); scaleMarkAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Measurement Scale Marker", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderFloat("Length", &scaleMarkerLen, 1.0f, 1000.0f, "%.1f");
+        ImGui::Checkbox("Text Above Bar", &scaleMarkerTop);
+        ImGui::Checkbox("White Color", &scaleMarkerWhite);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Place Scale Marker");
+            MenuImage::placeScaleMarkerLayer(doc, scaleMarkerLen, scaleMarkerTop, scaleMarkerWhite);
+            changed();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
 }
@@ -13777,22 +14297,103 @@ static void menus() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Image", !noDoc)) {
+        if (ImGui::BeginMenu("Mode")) {
+            const struct { int m; const char* lbl; } modes[] = {
+                {MODE_BITMAP, "Bitmap"}, {MODE_GRAYSCALE, "Grayscale"}, {MODE_DUOTONE, "Duotone"},
+                {MODE_INDEXED, "Indexed Color"}, {MODE_RGB, "RGB Color"}, {MODE_CMYK, "CMYK Color"},
+                {MODE_LAB, "Lab Color"}, {MODE_MULTICHANNEL, "Multichannel"},
+            };
+            for (const auto& mm : modes) {
+                if (ImGui::MenuItem(mm.lbl, nullptr, doc.colorMode == mm.m)) {
+                    remember(std::string("Mode: ") + mm.lbl);
+                    MenuImage::convertDocMode(doc, mm.m, true);
+                    changed();
+                }
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("8 Bits/Channel", nullptr, doc.bitDepth == 8)) { doc.bitDepth = 8; doc.dirty = true; }
+            if (ImGui::MenuItem("16 Bits/Channel", nullptr, doc.bitDepth == 16)) { doc.bitDepth = 16; doc.dirty = true; }
+            if (ImGui::MenuItem("32 Bits/Channel", nullptr, doc.bitDepth == 32)) { doc.bitDepth = 32; doc.dirty = true; }
+            ImGui::EndMenu();
+        }
+        ImGui::Separator();
         if (ImGui::BeginMenu("Adjustments")) {
             if (item("Brightness/Contrast...")) openDlg(D_BC);
             if (item("Levels...", "Ctrl+L")) openDlg(D_LEVELS);
             if (item("Curves...", "Ctrl+M")) openDlg(D_CURVES);
+            if (item("Exposure...")) openDirectAdjDialog(ADJ_EXPOSURE);
             ImGui::Separator();
+            if (item("Vibrance...")) openDirectAdjDialog(ADJ_VIBRANCE);
             if (item("Hue/Saturation...", "Ctrl+U")) openDlg(D_HS);
+            if (item("Color Balance...", "Ctrl+B")) openDirectAdjDialog(ADJ_COLOR_BALANCE);
             if (item("Black & White...", "Ctrl+Alt+Shift+B")) openDlg(D_BW);
+            if (item("Photo Filter...")) openDirectAdjDialog(ADJ_PHOTO_FILTER);
+            if (item("Channel Mixer...")) openDirectAdjDialog(ADJ_CHANNEL_MIXER);
+            if (item("Color Lookup...")) openDirectAdjDialog(ADJ_COLOR_LOOKUP);
             ImGui::Separator();
             if (item("Invert", "Ctrl+I")) { remember("Invert"); Work o = getWork(doc), r = o; adjInvert(r); putWork(doc, o, r); changed(); }
-            if (item("Desaturate", "Ctrl+Shift+U")) { remember("Desaturate"); Work o = getWork(doc), r = o; adjDesaturate(r); putWork(doc, o, r); changed(); }
+            if (item("Posterize...")) openDirectAdjDialog(ADJ_POSTERIZE);
             if (item("Threshold...")) openDlg(D_THRESH);
+            if (item("Gradient Map...")) openDirectAdjDialog(ADJ_GRADIENT_MAP);
+            if (item("Selective Color...")) openDirectAdjDialog(ADJ_SELECTIVE_COLOR);
+            ImGui::Separator();
+            if (item("Shadows/Highlights...")) shDlgAsk = true;
+            if (item("HDR Toning...")) hdrToneAsk = true;
+            ImGui::Separator();
+            if (item("Desaturate", "Ctrl+Shift+U")) { remember("Desaturate"); Work o = getWork(doc), r = o; adjDesaturate(r); putWork(doc, o, r); changed(); }
+            if (item("Match Color...")) matchColAsk = true;
+            if (item("Replace Color...")) repColAsk = true;
+            if (item("Equalize")) { remember("Equalize"); Work o = getWork(doc), r = o; MenuImage::adjEqualize(r); putWork(doc, o, r); changed(); }
             ImGui::EndMenu();
         }
         ImGui::Separator();
+        if (item("Auto Tone", "Shift+Ctrl+L")) { remember("Auto Tone"); Work o = getWork(doc), r = o; MenuImage::autoToneWork(r); putWork(doc, o, r); changed(); }
+        if (item("Auto Contrast", "Alt+Shift+Ctrl+L")) { remember("Auto Contrast"); Work o = getWork(doc), r = o; MenuImage::autoContrastWork(r); putWork(doc, o, r); changed(); }
+        if (item("Auto Color", "Shift+Ctrl+B")) { remember("Auto Color"); Work o = getWork(doc), r = o; MenuImage::autoColorWork(r); putWork(doc, o, r); changed(); }
+        ImGui::Separator();
         if (item("Image Size...", "Ctrl+Alt+I")) openDlg(D_IMGSIZE);
         if (item("Canvas Size...", "Ctrl+Alt+C")) openDlg(D_CANVAS);
+        if (ImGui::BeginMenu("Image Rotation")) {
+            if (item("180°")) { remember("Rotate 180°"); MenuImage::rotateDoc180(doc); changed(); }
+            if (item("90° Clockwise")) { remember("Rotate 90° CW"); MenuImage::rotateDoc90(doc, true); changed(); fitNext = true; }
+            if (item("90° Counter Clockwise")) { remember("Rotate 90° CCW"); MenuImage::rotateDoc90(doc, false); changed(); fitNext = true; }
+            if (item("Arbitrary...")) rotArbAsk = true;
+            ImGui::Separator();
+            if (item("Flip Canvas Horizontal")) { remember("Flip Canvas Horizontal"); MenuImage::flipDocCanvas(doc, true); changed(); }
+            if (item("Flip Canvas Vertical")) { remember("Flip Canvas Vertical"); MenuImage::flipDocCanvas(doc, false); changed(); }
+            ImGui::EndMenu();
+        }
+        if (item("Crop", nullptr, doc.hasSel())) { remember("Crop"); if (MenuImage::cropDocToSelection(doc)) { changed(); fitNext = true; } else hist.doUndo(doc); }
+        if (item("Trim...")) trimAsk = true;
+        if (item("Reveal All")) { remember("Reveal All"); if (MenuImage::revealAllDoc(doc)) { changed(); fitNext = true; } else { hist.doUndo(doc); say("All layer pixels are already inside the canvas"); } }
+        ImGui::Separator();
+        if (item("Duplicate...")) { snprintf(dupNameBuf, sizeof dupNameBuf, "%s copy", tabName(curTab).c_str()); dupDocAsk = true; }
+        if (item("Apply Image...")) applyImgAsk = true;
+        if (item("Calculations...")) calcAsk = true;
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Variables")) {
+            if (item("Define...")) varsDefAsk = true;
+            if (item("Data Sets...")) dataSetsAsk = true;
+            ImGui::EndMenu();
+        }
+        if (item("Apply Data Set...", nullptr, !doc.dataSets.empty())) dataSetsAsk = true;
+        ImGui::Separator();
+        if (item("Trap...", nullptr, doc.colorMode == MODE_CMYK)) trapAsk = true;
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Analysis")) {
+            if (item("Set Measurement Scale...")) scaleDlgAsk = true;
+            if (item("Record Measurements")) {
+                auto row = MenuImage::recordMeasurement(doc, "Measurement " + std::to_string(measurementLog.size() + 1));
+                measurementLog.push_back(row);
+                say("Recorded " + row.label + " (" + row.source + ")");
+            }
+            ImGui::Separator();
+            if (item("Ruler Tool")) { Toolbar::select(Toolbar::RULER); syncTool(); }
+            if (item("Count Tool")) { Toolbar::select(Toolbar::COUNT); syncTool(); }
+            ImGui::Separator();
+            if (item("Place Scale Marker...")) scaleMarkAsk = true;
+            ImGui::EndMenu();
+        }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Layer", !noDoc)) {
@@ -14556,6 +15157,7 @@ void frame() {
     drawMergeDialogs();
     drawFileDialogs();
     drawEditDialogs();
+    drawImageDialogs();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -16740,6 +17342,40 @@ void script(const std::string& what) {
         openPuppetWarpDialog();
         puppetOpts.pins[1].dst[0] += 28.0;
         fprintf(stderr, "edit: showcase=%dx%d puppetPins=%zu\n", doc.w, doc.h, puppetOpts.pins.size());
+    }
+    if (what == "image") {
+        // Image menu verification: 2x2 showcase of HDR Toning, Shadows/Highlights,
+        // Gradient Map, and Replace Color + Place Scale Marker + open Shadows/Highlights dialog.
+        Image base(doc.w, doc.h);
+        composite(doc, base, {0, 0, doc.w, doc.h}, false);
+        const int tile = 260;
+        Work srcW; srcW.w = tile; srcW.h = tile; srcW.px.resize((size_t)tile * tile * 4);
+        for (int y = 0; y < tile; ++y)
+            for (int x = 0; x < tile; ++x) {
+                const uint8_t* sp = base.at((x * base.w) / tile, (y * base.h) / tile);
+                float* dp = srcW.at(x, y);
+                for (int c = 0; c < 4; ++c) dp[c] = sp[c] / 255.0f;
+            }
+        Doc sheet = newDoc(tile * 2, tile * 2, false);
+        sheet.layers[0].name = "Image Menu Showcase";
+        auto blitWork = [&](const Work& w, int gx, int gy) {
+            for (int y = 0; y < tile; ++y)
+                for (int x = 0; x < tile; ++x) {
+                    const float* sp = w.px.data() + ((size_t)y * tile + x) * 4;
+                    uint8_t* dp = sheet.layers[0].img.at(gx + x, gy + y);
+                    for (int c = 0; c < 4; ++c) dp[c] = to8(sp[c]);
+                }
+        };
+        Work w0 = srcW; MenuImage::HdrToningOpts hto; hto.strength = 1.4f; hto.detail = 120.0f; hto.saturation = 35.0f; MenuImage::adjHdrToning(w0, hto); blitWork(w0, 0, 0);
+        Work w1 = srcW; MenuImage::ShadowsHighlightsOpts sho; sho.shadowAmount = 75.0f; sho.highlightAmount = 35.0f; sho.color = 30.0f; MenuImage::adjShadowsHighlights(w1, sho); blitWork(w1, tile, 0);
+        Work w2 = srcW; Adjustment gm = Adjustment::make(ADJ_GRADIENT_MAP); gm.stops = {{0.0f, 0.04f, 0.14f, 0.30f}, {0.5f, 0.0f, 0.48f, 0.72f}, {1.0f, 0.96f, 0.90f, 0.72f}}; MenuImage::applyAdjustmentToWork(w2, gm); blitWork(w2, 0, tile);
+        Work w3 = srcW; MenuImage::adjEqualize(w3); blitWork(w3, tile, tile);
+        sheet.measureScale = {100.0f, 10.0f, "cm"};
+        MenuImage::placeScaleMarkerLayer(sheet, 10.0f, true, true);
+        doc = std::move(sheet);
+        fresh(); changed(); fitNext = true;
+        shDlgAsk = true;
+        fprintf(stderr, "image: showcase=%dx%d layers=%zu\n", doc.w, doc.h, doc.layers.size());
     }
 }
 
