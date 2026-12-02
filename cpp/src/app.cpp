@@ -12343,8 +12343,15 @@ static void menus() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Render")) {
+            if (item("Flame...")) openFilterDlg("filter.render.flame");
+            if (item("Picture Frame...")) openFilterDlg("filter.render.pictureFrame");
+            if (item("Tree...")) openFilterDlg("filter.render.tree");
+            ImGui::Separator();
             if (item("Clouds")) runOneShotFilter("filter.render.clouds");
             if (item("Difference Clouds")) runOneShotFilter("filter.render.differenceClouds");
+            if (item("Fibers...")) openFilterDlg("filter.render.fibers");
+            if (item("Lens Flare...")) openFilterDlg("filter.render.lensFlare");
+            if (item("Lighting Effects...")) openFilterDlg("filter.render.lightingEffects");
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Sharpen")) { if (item("Unsharp Mask...")) openDlg(D_UNSHARP); ImGui::EndMenu(); }

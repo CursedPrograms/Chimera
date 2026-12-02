@@ -162,6 +162,98 @@ void fxFacet(Work& w);
 void fxFragment(Work& w);
 void fxMezzotint(Work& w, int type, uint32_t seed);
 
+// ---------- Group 6: Render (filter_render.cpp) ----------
+// after PhotoCraft (crates/algo/src/render.rs, lens_flare.rs, lens_flare_data.rs, render2.rs)
+
+enum FxLensType { FX_LENS_ZOOM = 0, FX_LENS_PRIME35 = 1, FX_LENS_PRIME105 = 2, FX_LENS_MOVIE_PRIME = 3 };
+enum FxLightKind { FX_LIGHT_SPOT = 0, FX_LIGHT_POINT = 1, FX_LIGHT_INFINITE = 2 };
+enum FxTextureChannel { FX_TEX_NONE = 0, FX_TEX_RED = 1, FX_TEX_GREEN = 2, FX_TEX_BLUE = 3, FX_TEX_ALPHA = 4, FX_TEX_LUMINANCE = 5 };
+
+struct FxLight {
+    int kind = FX_LIGHT_SPOT;
+    float x = 0.25f, y = 0.2f, z = 0.6f;
+    float targetX = 0.5f, targetY = 0.55f;
+    float angle = 135.0f, elevation = 45.0f;
+    float color[3] = {1.0f, 1.0f, 1.0f};
+    float intensity = 75.0f;   // -100..100
+    float cone = 45.0f;        // 1..89
+    float hotspot = 50.0f;     // 0..100
+    float radius = 0.8f;       // 0.01..10
+};
+
+struct FxLightingSpec {
+    std::vector<FxLight> lights;
+    float gloss = 0.0f;        // -100..100
+    float metallic = 0.0f;     // -100..100
+    float exposure = 0.0f;     // -100..100
+    float ambience = 8.0f;     // -100..100
+    int texture = FX_TEX_NONE;
+    float height = 50.0f;      // 0..100
+    bool whiteIsHigh = true;
+};
+
+struct FxFlameSpec {
+    int flameType = 0;         // 0..5 (OneAlong, MultiAlong, MultiPathDir, MultiVarious, Candle, MultiOneDir)
+    float length = 150.0f;     // 1..1000
+    bool randomizeLength = false;
+    float width = 40.0f;       // 1..1000
+    float angle = 0.0f;        // degrees
+    float interval = 60.0f;    // 1..1000
+    bool adjustIntervalForLoops = true;
+    bool useCustomColor = false;
+    float customColor[4] = {1.0f, 0.5f, 0.1f, 1.0f};
+    float turbulent = 25.0f;   // 0..100
+    float jag = 25.0f;         // 0..100
+    float opacity = 75.0f;     // 0..100
+    float flameLines = 20.0f;  // 1..100
+    float bottomAlignment = 20.0f; // 0..100
+    int flameStyle = 0;        // 0=Normal, 1=Violent, 2=Flat
+    int flameShape = 0;        // 0=Parallel, 1=ToCenter, 2=Spread, 3=Oval, 4=Pointed
+    bool randomizeShapes = false;
+    uint32_t seed = 0;
+    int quality = 2;           // 0..4
+};
+
+struct FxTreeSpec {
+    int baseTreeType = 1;      // 1..34
+    int lightDirection = 3;    // 1..5
+    float leavesAmount = 50.0f;// 0..100
+    float leavesSize = 100.0f; // 0..200
+    float branchesHeight = 100.0f;    // 50..300
+    float branchesThickness = 100.0f; // 50..200
+    bool defaultLeaves = true;
+    float leavesColor[4] = {0.24f, 0.52f, 0.16f, 1.0f};
+    bool customBranchColor = false;
+    float branchesColor[4] = {0.36f, 0.25f, 0.16f, 1.0f};
+    bool flatShading = false;
+    uint32_t seed = 0;
+    float x = 0.5f, y = 0.95f;
+    float size = 0.8f;         // 0.05..2.0
+};
+
+struct FxFrameSpec {
+    int frame = 1;             // 1..16
+    float margin = 4.0f;       // 0..30
+    float size = 50.0f;        // 1..100
+    float arrangement = 50.0f; // 1..100
+    int lines = 1;             // 1..5
+    float thickness = 30.0f;   // 1..100
+    float fade = 0.0f;         // 0..100
+    float vineColor[4] = {0.25f, 0.4f, 0.15f, 1.0f};
+    float flowerColor[4] = {0.9f, 0.3f, 0.45f, 1.0f};
+    float leafColor[4] = {0.3f, 0.6f, 0.2f, 1.0f};
+    uint32_t seed = 0;
+};
+
+void fxFibers(Work& w, FxBox b, float variance, float strength, uint32_t seed, const uint8_t fg[3], const uint8_t bg[3]);
+void fxLensFlare(Work& w, FxBox b, float brightness, float cxNorm, float cyNorm, int lensType);
+void fxLightingEffects(Work& w, FxBox b, const FxLightingSpec& spec);
+void fxFlame(Work& w, FxBox b, const FxFlameSpec& spec, const std::vector<std::vector<std::pair<float, float>>>* paths = nullptr);
+void fxTree(Work& w, FxBox b, const FxTreeSpec& spec);
+void fxPictureFrame(Work& w, FxBox b, const FxFrameSpec& spec);
+const char* const* fxTreeTypeNames(int& countOut);
+const char* const* fxFrameStyleNames(int& countOut);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);

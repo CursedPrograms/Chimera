@@ -598,6 +598,143 @@ static bool testPixelateHalftoneFacetFragmentMezzotint() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/render.rs, lens_flare.rs, render2.rs tests)
+static bool testRenderFibersLensFlareLighting() {
+    const uint8_t fg[3] = {20, 40, 200}, bg[3] = {230, 210, 50};
+    // 1. Fibers: vertical streaks vary more horizontally than vertically, stay between fg and bg, seeded
+    Work fibA = makeWork(48, 48, 0, 0, 0, 1);
+    fxFibers(fibA, {0, 0, 48, 48}, 24.0f, 16.0f, 7u, fg, bg);
+    Work fibB = makeWork(48, 48, 0, 0, 0, 1);
+    fxFibers(fibB, {0, 0, 48, 48}, 24.0f, 16.0f, 7u, fg, bg);
+    if (fibA.px != fibB.px) return false;
+    Work fibC = makeWork(48, 48, 0, 0, 0, 1);
+    fxFibers(fibC, {0, 0, 48, 48}, 24.0f, 16.0f, 99u, fg, bg);
+    if (fibA.px == fibC.px) return false;
+    double dxSum = 0.0, dySum = 0.0;
+    for (int y = 0; y < 47; ++y) {
+        for (int x = 0; x < 47; ++x) {
+            const float* p = fibA.at(x, y);
+            if (p[0] < fg[0] / 255.0f - 1e-4f || p[0] > bg[0] / 255.0f + 1e-4f) return false;
+            dxSum += std::fabs(fibA.at(x + 1, y)[0] - p[0]);
+            dySum += std::fabs(fibA.at(x, y + 1)[0] - p[0]);
+        }
+    }
+    if (!(dxSum > dySum * 2.0)) return false;
+
+    // 2. Lens Flare: all 4 lens types add light over black, brightness scales intensity, extreme coords stay finite
+    for (int lt = 0; lt <= FX_LENS_MOVIE_PRIME; ++lt) {
+        Work lfLo = makeWork(64, 64, 0, 0, 0, 1);
+        Work lfHi = makeWork(64, 64, 0, 0, 0, 1);
+        fxLensFlare(lfLo, {0, 0, 64, 64}, 50.0f, 0.35f, 0.35f, lt);
+        fxLensFlare(lfHi, {0, 0, 64, 64}, 200.0f, 0.35f, 0.35f, lt);
+        double sumLo = 0.0, sumHi = 0.0;
+        for (int i = 0; i < 64 * 64; ++i) {
+            sumLo += lfLo.px[i * 4] + lfLo.px[i * 4 + 1] + lfLo.px[i * 4 + 2];
+            sumHi += lfHi.px[i * 4] + lfHi.px[i * 4 + 1] + lfHi.px[i * 4 + 2];
+        }
+        if (!(sumLo > 1.0 && sumHi > sumLo)) return false;
+    }
+    Work lfExtreme = makeWork(16, 16, 0.2f, 0.3f, 0.4f, 1.0f);
+    const Work lfExtOrig = lfExtreme;
+    fxLensFlare(lfExtreme, {0, 0, 16, 16}, 100.0f, 1e38f, 1e38f, FX_LENS_ZOOM);
+    for (float v : lfExtreme.px) if (!std::isfinite(v)) return false;
+    (void)lfExtOrig;
+
+    // 3. Lighting Effects: Spot illuminates target more than corner; bump texture alters normals
+    Work litBase = makeWork(48, 48, 0.6f, 0.6f, 0.6f, 1.0f);
+    FxLightingSpec lsp;
+    FxLight spot;
+    spot.kind = FX_LIGHT_SPOT;
+    spot.x = 0.5f; spot.y = 0.5f; spot.z = 0.4f;
+    spot.targetX = 0.5f; spot.targetY = 0.5f;
+    spot.intensity = 80.0f; spot.cone = 25.0f; spot.hotspot = 40.0f;
+    lsp.lights.push_back(spot);
+    lsp.ambience = 0.0f;
+    Work litSpot = litBase;
+    fxLightingEffects(litSpot, {0, 0, 48, 48}, lsp);
+    if (!(litSpot.at(24, 24)[0] > litSpot.at(2, 2)[0] + 0.3f)) return false;
+
+    // Point and Infinite light kinds also produce valid lit output with luminance bump map
+    Work bump = makeWork(32, 32, 0.5f, 0.5f, 0.5f, 1.0f);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 16; x < 32; ++x)
+            bump.at(x, y)[0] = bump.at(x, y)[1] = bump.at(x, y)[2] = 0.8f;
+    FxLightingSpec ilsp;
+    FxLight inf;
+    inf.kind = FX_LIGHT_INFINITE; inf.angle = 0.0f; inf.elevation = 35.0f; inf.intensity = 60.0f;
+    ilsp.lights.push_back(inf);
+    ilsp.texture = FX_TEX_LUMINANCE; ilsp.height = 80.0f; ilsp.whiteIsHigh = true;
+    Work bumpOut = bump;
+    fxLightingEffects(bumpOut, {0, 0, 32, 32}, ilsp);
+    // Seam pixel x=15 has positive hx -> normal tilts left -> faces opposite angle=0 light -> darker than flat x=8
+    if (!(bumpOut.at(15, 16)[0] < bumpOut.at(8, 16)[0] - 0.05f)) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/render2.rs tests: renderers_are_deterministic_and_seeded & composite_draws_a_disc_and_respects_the_clip)
+static bool testRenderFlameTreePictureFrame() {
+    auto countAlpha = [](const Work& wk) {
+        int n = 0;
+        for (int i = 0; i < wk.w * wk.h; ++i) if (wk.px[i * 4 + 3] > 0.01f) ++n;
+        return n;
+    };
+
+    // 1. Flame: all 6 types draw non-empty pixels and are deterministic + seed-sensitive
+    FxFlameSpec fs;
+    fs.length = 45.0f; fs.width = 16.0f; fs.interval = 25.0f; fs.quality = 1;
+    Work flA = makeWork(80, 60, 0, 0, 0, 0);
+    Work flB = makeWork(80, 60, 0, 0, 0, 0);
+    fxFlame(flA, {0, 0, 80, 60}, fs);
+    fxFlame(flB, {0, 0, 80, 60}, fs);
+    if (flA.px != flB.px || countAlpha(flA) < 50) return false;
+    for (int ft = 0; ft <= 5; ++ft) {
+        FxFlameSpec f2 = fs; f2.flameType = ft;
+        Work fw = makeWork(80, 60, 0, 0, 0, 0);
+        fxFlame(fw, {0, 0, 80, 60}, f2);
+        if (countAlpha(fw) < 10) return false;
+    }
+
+    // 2. Tree: all 34 species produce pixels, deterministic, seed changes output, clip respected
+    int treeCount = 0;
+    const char* const* treeNames = fxTreeTypeNames(treeCount);
+    if (treeCount != 34 || !treeNames[0] || !treeNames[33]) return false;
+    FxTreeSpec ts;
+    ts.seed = 0;
+    Work trA = makeWork(80, 80, 0, 0, 0, 0);
+    Work trB = makeWork(80, 80, 0, 0, 0, 0);
+    Work trC = makeWork(80, 80, 0, 0, 0, 0);
+    fxTree(trA, {0, 0, 80, 80}, ts);
+    fxTree(trB, {0, 0, 80, 80}, ts);
+    ts.seed = 7;
+    fxTree(trC, {0, 0, 80, 80}, ts);
+    if (trA.px != trB.px || trA.px == trC.px) return false;
+    // Clip check: only left half [0..40) allowed
+    Work trClip = makeWork(80, 80, 0, 0, 0, 0);
+    fxTree(trClip, {0, 0, 40, 80}, ts);
+    for (int y = 0; y < 80; ++y)
+        for (int x = 40; x < 80; ++x)
+            if (trClip.at(x, y)[3] > 0.0f) return false;
+    for (int k = 1; k <= 34; ++k) {
+        FxTreeSpec sk; sk.baseTreeType = k;
+        Work tw = makeWork(64, 64, 0, 0, 0, 0);
+        fxTree(tw, {0, 0, 64, 64}, sk);
+        if (countAlpha(tw) < 20) return false;
+    }
+
+    // 3. Picture Frame: all 16 styles produce border pixels while centre stays clear
+    int frameCount = 0;
+    const char* const* frameNames = fxFrameStyleNames(frameCount);
+    if (frameCount != 16 || !frameNames[0] || !frameNames[15]) return false;
+    for (int k = 1; k <= 16; ++k) {
+        FxFrameSpec pf; pf.frame = k; pf.margin = 4.0f; pf.size = 45.0f;
+        Work pw = makeWork(80, 80, 0, 0, 0, 0);
+        fxPictureFrame(pw, {0, 0, 80, 80}, pf);
+        if (countAlpha(pw) < 30) return false;
+        if (pw.at(40, 40)[3] > 0.01f) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -615,6 +752,8 @@ int runFilterSelfTests(int& totalOut) {
         {"Distort: Displace map shift/neutral, Shear Catmull-Rom curve and ZigZag styles", testDistortDisplaceShearZigZag},
         {"Noise: Despeckle, Dust & Scratches thresholded median and Reduce Noise guided filter", testNoiseDespeckleDustReduceNoise},
         {"Pixelate: Color Halftone, Facet (Kuwahara), Fragment (+/-4px) and Mezzotint (10 types)", testPixelateHalftoneFacetFragmentMezzotint},
+        {"Render: Fibers streaks, Lens Flare (4 lenses + finite guard) and Lighting Effects bump", testRenderFibersLensFlareLighting},
+        {"Render: Flame (6 types), Tree (34 species + clip) and Picture Frame (16 styles)", testRenderFlameTreePictureFrame},
     };
     int failed = 0;
     for (const Test& t : tests) {

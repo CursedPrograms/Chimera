@@ -164,6 +164,83 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pi[0] = FX_MEZZO_FINE_DOTS;
         r.pi[1] = 1; // seed
     }
+    // ---- Render ----
+    else if (id == "filter.render.fibers") {
+        r.label = "Fibers";
+        r.pf[0] = 16.0f; // variance (1..64)
+        r.pf[1] = 4.0f;  // strength (1..64)
+        r.pi[0] = 1;     // seed
+    }
+    else if (id == "filter.render.lensFlare") {
+        r.label = "Lens Flare";
+        r.pf[0] = 100.0f; // brightness (10..300)
+        r.pf[1] = 0.5f;   // centerX
+        r.pf[2] = 0.5f;   // centerY
+        r.pi[0] = FX_LENS_ZOOM;
+    }
+    else if (id == "filter.render.lightingEffects") {
+        r.label = "Lighting Effects";
+        r.pi[0] = FX_LIGHT_SPOT;
+        r.pi[1] = FX_TEX_NONE;
+        r.pf[0] = 0.25f; r.pf[1] = 0.2f; r.pf[2] = 0.6f; // light x, y, z
+        r.pf[3] = 0.5f;  r.pf[4] = 0.55f;                // target x, y
+        r.pf[5] = 135.0f; r.pf[6] = 45.0f;               // angle, elevation
+        r.pf[7] = 75.0f;  r.pf[8] = 45.0f; r.pf[9] = 50.0f; r.pf[10] = 0.8f; // intensity, cone, hotspot, radius
+        r.pf[11] = 0.0f;  r.pf[12] = 0.0f; r.pf[13] = 0.0f; r.pf[14] = 8.0f; r.pf[15] = 50.0f; // gloss, metallic, exposure, ambience, height
+        r.pb[0] = true; // whiteIsHigh
+        r.color[0] = 1.0f; r.color[1] = 1.0f; r.color[2] = 1.0f; r.color[3] = 1.0f;
+    }
+    else if (id == "filter.render.flame") {
+        r.label = "Flame";
+        r.pi[0] = 0; // flameType (0..5)
+        r.pi[1] = 0; // flameStyle (0..2)
+        r.pi[2] = 0; // flameShape (0..4)
+        r.pi[3] = 2; // quality (0..4)
+        r.pi[4] = 0; // seed
+        r.pf[0] = 150.0f; // length
+        r.pf[1] = 40.0f;  // width
+        r.pf[2] = 0.0f;   // angle
+        r.pf[3] = 60.0f;  // interval
+        r.pf[4] = 25.0f;  // turbulent
+        r.pf[5] = 25.0f;  // jag
+        r.pf[6] = 75.0f;  // opacity
+        r.pf[7] = 20.0f;  // flameLines
+        r.pf[8] = 20.0f;  // bottomAlignment
+        r.pb[0] = false;  // randomizeLength
+        r.pb[1] = true;   // adjustIntervalForLoops
+        r.pb[2] = false;  // useCustomColor
+        r.pb[3] = false;  // randomizeShapes
+        r.color[0] = 1.0f; r.color[1] = 0.5f; r.color[2] = 0.1f; r.color[3] = 1.0f;
+    }
+    else if (id == "filter.render.tree") {
+        r.label = "Tree";
+        r.pi[0] = 0; // treeType index (0..33 -> 1..34)
+        r.pi[1] = 3; // lightDirection (1..5)
+        r.pi[2] = 0; // seed
+        r.pf[0] = 50.0f;  // leavesAmount
+        r.pf[1] = 100.0f; // leavesSize
+        r.pf[2] = 100.0f; // branchesHeight
+        r.pf[3] = 100.0f; // branchesThickness
+        r.pf[4] = 0.5f;   // x
+        r.pf[5] = 0.95f;  // y
+        r.pf[6] = 0.8f;   // size
+        r.pb[0] = true;   // defaultLeaves
+        r.pb[1] = false;  // customBranchColor
+        r.pb[2] = false;  // flatShading
+        r.extraF = {0.24f, 0.52f, 0.16f, 0.36f, 0.25f, 0.16f}; // leavesColor RGB, branchesColor RGB
+    }
+    else if (id == "filter.render.pictureFrame") {
+        r.label = "Picture Frame";
+        r.pi[0] = 0; // frame style index (0..15 -> 1..16)
+        r.pi[1] = 1; // lines (1..5)
+        r.pi[2] = 0; // seed
+        r.pf[0] = 4.0f;  // margin (0..30)
+        r.pf[1] = 50.0f; // size (1..100)
+        r.pf[2] = 50.0f; // arrangement (1..100)
+        r.pf[3] = 30.0f; // thickness (1..100)
+        r.pf[4] = 0.0f;  // fade (0..100)
+        r.extraF = {0.25f, 0.4f, 0.15f, 0.9f, 0.3f, 0.45f, 0.3f, 0.6f, 0.2f}; // vine, flower, leaf RGB
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -343,6 +420,87 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
     if (id == "filter.pixelate.facet") { fxFacet(w); return true; }
     if (id == "filter.pixelate.fragment") { fxFragment(w); return true; }
     if (id == "filter.pixelate.mezzotint") { fxMezzotint(w, r.pi[0], (uint32_t)r.pi[1]); return true; }
+
+    // ---- Render ----
+    if (id == "filter.render.fibers") {
+        fxFibers(w, b, r.pf[0], r.pf[1], (uint32_t)r.pi[0], r.fg, r.bg);
+        return true;
+    }
+    if (id == "filter.render.lensFlare") {
+        fxLensFlare(w, b, r.pf[0], r.pf[1], r.pf[2], r.pi[0]);
+        return true;
+    }
+    if (id == "filter.render.lightingEffects") {
+        FxLightingSpec sp;
+        FxLight l;
+        l.kind = r.pi[0];
+        l.x = r.pf[0]; l.y = r.pf[1]; l.z = r.pf[2];
+        l.targetX = r.pf[3]; l.targetY = r.pf[4];
+        l.angle = r.pf[5]; l.elevation = r.pf[6];
+        l.intensity = r.pf[7]; l.cone = r.pf[8]; l.hotspot = r.pf[9]; l.radius = r.pf[10];
+        l.color[0] = r.color[0]; l.color[1] = r.color[1]; l.color[2] = r.color[2];
+        sp.lights.push_back(l);
+        sp.gloss = r.pf[11]; sp.metallic = r.pf[12]; sp.exposure = r.pf[13];
+        sp.ambience = r.pf[14]; sp.height = r.pf[15];
+        sp.texture = r.pi[1]; sp.whiteIsHigh = r.pb[0];
+        fxLightingEffects(w, b, sp);
+        return true;
+    }
+    if (id == "filter.render.flame") {
+        FxFlameSpec sp;
+        sp.flameType = r.pi[0]; sp.flameStyle = r.pi[1]; sp.flameShape = r.pi[2];
+        sp.quality = r.pi[3]; sp.seed = (uint32_t)r.pi[4];
+        sp.length = r.pf[0]; sp.width = r.pf[1]; sp.angle = r.pf[2]; sp.interval = r.pf[3];
+        sp.turbulent = r.pf[4]; sp.jag = r.pf[5]; sp.opacity = r.pf[6];
+        sp.flameLines = r.pf[7]; sp.bottomAlignment = r.pf[8];
+        sp.randomizeLength = r.pb[0]; sp.adjustIntervalForLoops = r.pb[1];
+        sp.useCustomColor = r.pb[2]; sp.randomizeShapes = r.pb[3];
+        std::memcpy(sp.customColor, r.color, 16);
+        std::vector<std::vector<std::pair<float, float>>> userPaths;
+        if (!doc.workPath.empty()) {
+            const auto polys = flattenPath(doc.workPath);
+            for (const auto& poly : polys) {
+                if (poly.size() >= 4) {
+                    std::vector<std::pair<float, float>> pts;
+                    pts.reserve(poly.size() / 2);
+                    for (size_t i = 0; i + 1 < poly.size(); i += 2) {
+                        pts.push_back({poly[i] - (float)w.ox, poly[i + 1] - (float)w.oy});
+                    }
+                    userPaths.push_back(std::move(pts));
+                }
+            }
+        }
+        fxFlame(w, b, sp, userPaths.empty() ? nullptr : &userPaths);
+        return true;
+    }
+    if (id == "filter.render.tree") {
+        FxTreeSpec sp;
+        sp.baseTreeType = r.pi[0] + 1; sp.lightDirection = r.pi[1]; sp.seed = (uint32_t)r.pi[2];
+        sp.leavesAmount = r.pf[0]; sp.leavesSize = r.pf[1]; sp.branchesHeight = r.pf[2];
+        sp.branchesThickness = r.pf[3]; sp.x = r.pf[4]; sp.y = r.pf[5]; sp.size = r.pf[6];
+        sp.defaultLeaves = r.pb[0]; sp.customBranchColor = r.pb[1]; sp.flatShading = r.pb[2];
+        if (r.extraF.size() >= 6) {
+            sp.leavesColor[0] = r.extraF[0]; sp.leavesColor[1] = r.extraF[1]; sp.leavesColor[2] = r.extraF[2];
+            sp.branchesColor[0] = r.extraF[3]; sp.branchesColor[1] = r.extraF[4]; sp.branchesColor[2] = r.extraF[5];
+        }
+        fxTree(w, b, sp);
+        return true;
+    }
+    if (id == "filter.render.pictureFrame") {
+        FxFrameSpec sp;
+        sp.frame = r.pi[0] + 1; sp.lines = r.pi[1]; sp.seed = (uint32_t)r.pi[2];
+        sp.margin = r.pf[0]; sp.size = r.pf[1]; sp.arrangement = r.pf[2];
+        sp.thickness = r.pf[3]; sp.fade = r.pf[4];
+        if (r.extraF.size() >= 9) {
+            for (int c = 0; c < 3; ++c) {
+                sp.vineColor[c] = r.extraF[c];
+                sp.flowerColor[c] = r.extraF[3 + c];
+                sp.leafColor[c] = r.extraF[6 + c];
+            }
+        }
+        fxPictureFrame(w, b, sp);
+        return true;
+    }
 
     // ---- Existing filters ----
     if (id == "filter.distort.twirl") { fxTwirl(w, b, r.pf[0]); return true; }
@@ -620,6 +778,134 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
             r.pi[1] = (int)(SDL_GetTicks() * 2654435761u >> 8);
             ch = true;
         }
+    }
+    // ---- Render ----
+    else if (id == "filter.render.fibers") {
+        ImGui::SliderFloat("Variance", &r.pf[0], 1.0f, 64.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Strength", &r.pf[1], 1.0f, 64.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        if (ImGui::Button("Randomize")) {
+            r.pi[0] = (int)(SDL_GetTicks() * 2654435761u >> 8);
+            ch = true;
+        }
+    }
+    else if (id == "filter.render.lensFlare") {
+        ImGui::SliderFloat("Brightness", &r.pf[0], 10.0f, 300.0f, "%.0f%%");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Center X", &r.pf[1], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Center Y", &r.pf[2], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* lenses[] = {"50-300mm Zoom", "35mm Prime", "105mm Prime", "Movie Prime"};
+        ch |= ImGui::Combo("Lens Type", &r.pi[0], lenses, 4);
+    }
+    else if (id == "filter.render.lightingEffects") {
+        const char* kinds[] = {"Spot", "Point", "Infinite"};
+        ch |= ImGui::Combo("Light Type", &r.pi[0], kinds, 3);
+        ch |= ImGui::ColorEdit3("Color", r.color, ImGuiColorEditFlags_NoInputs);
+        ImGui::SliderFloat("Intensity", &r.pf[7], -100.0f, 100.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        if (r.pi[0] == FX_LIGHT_INFINITE) {
+            ImGui::SliderFloat("Angle", &r.pf[5], -180.0f, 180.0f, "%.0f deg");
+            ch |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::SliderFloat("Elevation", &r.pf[6], 0.0f, 90.0f, "%.0f deg");
+            ch |= ImGui::IsItemDeactivatedAfterEdit();
+        } else {
+            ImGui::SliderFloat("Light X", &r.pf[0], 0.0f, 1.0f, "%.2f");
+            ch |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::SliderFloat("Light Y", &r.pf[1], 0.0f, 1.0f, "%.2f");
+            ch |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::SliderFloat("Height (Z)", &r.pf[2], 0.05f, 3.0f, "%.2f");
+            ch |= ImGui::IsItemDeactivatedAfterEdit();
+            if (r.pi[0] == FX_LIGHT_SPOT) {
+                ImGui::SliderFloat("Target X", &r.pf[3], 0.0f, 1.0f, "%.2f");
+                ch |= ImGui::IsItemDeactivatedAfterEdit();
+                ImGui::SliderFloat("Target Y", &r.pf[4], 0.0f, 1.0f, "%.2f");
+                ch |= ImGui::IsItemDeactivatedAfterEdit();
+                ImGui::SliderFloat("Cone", &r.pf[8], 1.0f, 89.0f, "%.0f deg");
+                ch |= ImGui::IsItemDeactivatedAfterEdit();
+                ImGui::SliderFloat("Hotspot", &r.pf[9], 0.0f, 100.0f, "%.0f%%");
+                ch |= ImGui::IsItemDeactivatedAfterEdit();
+            } else {
+                ImGui::SliderFloat("Radius", &r.pf[10], 0.05f, 3.0f, "%.2f");
+                ch |= ImGui::IsItemDeactivatedAfterEdit();
+            }
+        }
+        ImGui::SeparatorText("Properties");
+        ImGui::SliderFloat("Gloss", &r.pf[11], -100.0f, 100.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Metallic", &r.pf[12], -100.0f, 100.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Exposure", &r.pf[13], -100.0f, 100.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Ambience", &r.pf[14], -100.0f, 100.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* texs[] = {"None", "Red", "Green", "Blue", "Alpha", "Luminance"};
+        ch |= ImGui::Combo("Texture", &r.pi[1], texs, 6);
+        if (r.pi[1] != FX_TEX_NONE) {
+            ImGui::SliderFloat("Relief Height", &r.pf[15], 0.0f, 100.0f, "%.0f");
+            ch |= ImGui::IsItemDeactivatedAfterEdit();
+            ch |= ImGui::Checkbox("White is High", &r.pb[0]);
+        }
+    }
+    else if (id == "filter.render.flame") {
+        const char* types[] = {"One Flame Along Path", "Multiple Flames Along Path", "Multiple Flames Path Directions",
+                               "Multiple Flames Various Length", "Candle Light", "Multiple Flames One Direction"};
+        ch |= ImGui::Combo("Flame Type", &r.pi[0], types, 6);
+        ImGui::SliderFloat("Length", &r.pf[0], 1.0f, 1000.0f, "%.0f px"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Width", &r.pf[1], 1.0f, 500.0f, "%.0f px"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        if (r.pi[0] == 5) { ImGui::SliderFloat("Angle", &r.pf[2], -180.0f, 180.0f, "%.0f deg"); ch |= ImGui::IsItemDeactivatedAfterEdit(); }
+        if (r.pi[0] != 0 && r.pi[0] != 4) { ImGui::SliderFloat("Interval", &r.pf[3], 5.0f, 500.0f, "%.0f px"); ch |= ImGui::IsItemDeactivatedAfterEdit(); }
+        ImGui::SliderFloat("Turbulent", &r.pf[4], 0.0f, 100.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Jag", &r.pf[5], 0.0f, 100.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Opacity", &r.pf[6], 0.0f, 100.0f, "%.0f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Flame Lines", &r.pf[7], 1.0f, 100.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Bottom Alignment", &r.pf[8], 0.0f, 100.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* styles[] = {"Normal", "Violent", "Flat"};
+        ch |= ImGui::Combo("Style", &r.pi[1], styles, 3);
+        const char* shapes[] = {"Parallel", "To Center", "Spread", "Oval", "Pointed"};
+        ch |= ImGui::Combo("Shape", &r.pi[2], shapes, 5);
+        ImGui::SliderInt("Quality", &r.pi[3], 0, 4); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ch |= ImGui::Checkbox("Custom Color", &r.pb[2]);
+        if (r.pb[2]) { ImGui::SameLine(); ch |= ImGui::ColorEdit3("##flameCol", r.color, ImGuiColorEditFlags_NoInputs); }
+        if (ImGui::Button("Randomize")) { r.pi[4] = (int)(SDL_GetTicks() * 2654435761u >> 8); ch = true; }
+    }
+    else if (id == "filter.render.tree") {
+        int nTrees = 0;
+        const char* const* names = fxTreeTypeNames(nTrees);
+        ch |= ImGui::Combo("Base Tree Type", &r.pi[0], names, nTrees);
+        ImGui::SliderInt("Light Direction", &r.pi[1], 1, 5); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Leaves Amount", &r.pf[0], 0.0f, 100.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Leaves Size", &r.pf[1], 0.0f, 200.0f, "%.0f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Branches Height", &r.pf[2], 50.0f, 300.0f, "%.0f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Branches Thickness", &r.pf[3], 50.0f, 200.0f, "%.0f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Position X", &r.pf[4], 0.0f, 1.0f, "%.2f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Position Y", &r.pf[5], 0.0f, 1.0f, "%.2f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Size", &r.pf[6], 0.1f, 2.0f, "%.2f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        if (r.extraF.size() < 6) r.extraF = {0.24f, 0.52f, 0.16f, 0.36f, 0.25f, 0.16f};
+        ch |= ImGui::Checkbox("Default Leaves", &r.pb[0]);
+        if (!r.pb[0]) { ImGui::SameLine(); ch |= ImGui::ColorEdit3("##leafCol", &r.extraF[0], ImGuiColorEditFlags_NoInputs); }
+        ch |= ImGui::Checkbox("Custom Branch Color", &r.pb[1]);
+        if (r.pb[1]) { ImGui::SameLine(); ch |= ImGui::ColorEdit3("##barkCol", &r.extraF[3], ImGuiColorEditFlags_NoInputs); }
+        ch |= ImGui::Checkbox("Flat Shading", &r.pb[2]);
+        if (ImGui::Button("Randomize")) { r.pi[2] = (int)(SDL_GetTicks() * 2654435761u >> 8); ch = true; }
+    }
+    else if (id == "filter.render.pictureFrame") {
+        int nFrames = 0;
+        const char* const* names = fxFrameStyleNames(nFrames);
+        ch |= ImGui::Combo("Frame", &r.pi[0], names, nFrames);
+        ImGui::SliderFloat("Margin", &r.pf[0], 0.0f, 30.0f, "%.1f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Size", &r.pf[1], 1.0f, 100.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Arrangement", &r.pf[2], 1.0f, 100.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderInt("Lines", &r.pi[1], 1, 5); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Thickness", &r.pf[3], 1.0f, 100.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Fade", &r.pf[4], 0.0f, 100.0f, "%.0f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        if (r.extraF.size() < 9) r.extraF = {0.25f, 0.4f, 0.15f, 0.9f, 0.3f, 0.45f, 0.3f, 0.6f, 0.2f};
+        ch |= ImGui::ColorEdit3("Vine / Line", &r.extraF[0], ImGuiColorEditFlags_NoInputs);
+        ch |= ImGui::ColorEdit3("Flower / Motif", &r.extraF[3], ImGuiColorEditFlags_NoInputs);
+        ch |= ImGui::ColorEdit3("Leaf", &r.extraF[6], ImGuiColorEditFlags_NoInputs);
+        if (ImGui::Button("Randomize")) { r.pi[2] = (int)(SDL_GetTicks() * 2654435761u >> 8); ch = true; }
     }
 
     return ch;
