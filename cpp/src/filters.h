@@ -134,6 +134,13 @@ void fxDisplace(Work& w, FxBox b, float scaleH, float scaleV, bool stretch, int 
 void fxShear(Work& w, FxBox b, const std::vector<std::pair<float, float>>& pts, int undefined);
 void fxZigZag(Work& w, FxBox b, float amount, float ridges, int style);
 
+// ---------- Group 4: Noise (filter_noise.cpp) ----------
+// after PhotoCraft (crates/algo/src/noise.rs, denoise.rs, crates/engine/src/filters.rs)
+
+void fxDespeckle(Work& w);
+void fxDustAndScratches(Work& w, float radius, float threshold);
+void fxReduceNoise(Work& w, float strength, float preserveDetails, float reduceColorNoise, float sharpenDetails, bool removeJpegArtifact);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);

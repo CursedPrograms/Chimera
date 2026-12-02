@@ -131,6 +131,23 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pf[1] = 5.0f;   // ridges (0..20)
         r.pi[0] = FX_ZIGZAG_POND_RIPPLES;
     }
+    // ---- Noise ----
+    else if (id == "filter.noise.despeckle") {
+        r.label = "Despeckle";
+    }
+    else if (id == "filter.noise.dustAndScratches") {
+        r.label = "Dust & Scratches";
+        r.pf[0] = 1.0f;   // radius (1..500)
+        r.pf[1] = 0.0f;   // threshold (0..255)
+    }
+    else if (id == "filter.noise.reduceNoise") {
+        r.label = "Reduce Noise";
+        r.pf[0] = 6.0f;   // strength (0..10)
+        r.pf[1] = 60.0f;  // preserveDetails (0..100)
+        r.pf[2] = 45.0f;  // reduceColorNoise (0..100)
+        r.pf[3] = 25.0f;  // sharpenDetails (0..100)
+        r.pb[0] = false;  // removeJpegArtifact
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -290,6 +307,14 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
     }
     if (id == "filter.distort.zigZag") {
         fxZigZag(w, b, r.pf[0], r.pf[1], r.pi[0]);
+        return true;
+    }
+
+    // ---- Noise ----
+    if (id == "filter.noise.despeckle") { fxDespeckle(w); return true; }
+    if (id == "filter.noise.dustAndScratches") { fxDustAndScratches(w, r.pf[0], r.pf[1]); return true; }
+    if (id == "filter.noise.reduceNoise") {
+        fxReduceNoise(w, r.pf[0], r.pf[1], r.pf[2], r.pf[3], r.pb[0]);
         return true;
     }
 
@@ -526,6 +551,24 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
         ch |= ImGui::IsItemDeactivatedAfterEdit();
         const char* styles[] = {"Pond Ripples", "Out from Center", "Around Center"};
         ch |= ImGui::Combo("Style", &r.pi[0], styles, 3);
+    }
+    // ---- Noise ----
+    else if (id == "filter.noise.dustAndScratches") {
+        ImGui::SliderFloat("Radius (px)", &r.pf[0], 1.0f, 500.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Threshold (levels)", &r.pf[1], 0.0f, 255.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.noise.reduceNoise") {
+        ImGui::SliderFloat("Strength", &r.pf[0], 0.0f, 10.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Preserve Details", &r.pf[1], 0.0f, 100.0f, "%.0f%%");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Reduce Color Noise", &r.pf[2], 0.0f, 100.0f, "%.0f%%");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Sharpen Details", &r.pf[3], 0.0f, 100.0f, "%.0f%%");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ch |= ImGui::Checkbox("Remove JPEG Artifact", &r.pb[0]);
     }
 
     return ch;

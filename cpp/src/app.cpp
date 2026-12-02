@@ -12324,7 +12324,14 @@ static void menus() {
             if (item("ZigZag...")) openFilterDlg("filter.distort.zigZag");
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Noise")) { if (item("Add Noise...")) openDlg(D_NOISE); if (item("Median...")) openDlg(D_MEDIAN); ImGui::EndMenu(); }
+        if (ImGui::BeginMenu("Noise")) {
+            if (item("Add Noise...")) openDlg(D_NOISE);
+            if (item("Despeckle")) runOneShotFilter("filter.noise.despeckle");
+            if (item("Dust & Scratches...")) openFilterDlg("filter.noise.dustAndScratches");
+            if (item("Median...")) openDlg(D_MEDIAN);
+            if (item("Reduce Noise...")) openFilterDlg("filter.noise.reduceNoise");
+            ImGui::EndMenu();
+        }
         if (ImGui::BeginMenu("Pixelate")) {
             if (item("Crystallize...")) openDlg(D_CRYSTAL);
             if (item("Mosaic...")) openDlg(D_MOSAIC);

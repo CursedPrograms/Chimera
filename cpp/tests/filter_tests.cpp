@@ -479,6 +479,67 @@ static bool testDistortDisplaceShearZigZag() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/noise.rs, denoise.rs, crates/engine/src/filters.rs)
+static bool testNoiseDespeckleDustReduceNoise() {
+    // 1. Dust & Scratches: removes isolated bright speck while threshold protects subtle texture
+    Work dust = makeWork(20, 20, 0.2f, 0.2f, 0.2f, 1.0f);
+    for (int y = 0; y < 20; ++y)
+        for (int x = 0; x < 20; ++x)
+            dust.at(x, y)[0] = dust.at(x, y)[1] = dust.at(x, y)[2] = 0.2f + (((x + y) % 2) ? 0.02f : 0.0f);
+    // Isolated bright white speck at (10,10)
+    dust.at(10, 10)[0] = dust.at(10, 10)[1] = dust.at(10, 10)[2] = 1.0f;
+    const Work dustBefore = dust;
+    fxDustAndScratches(dust, 2.0f, 30.0f);
+    // Speck removed (near 0.2)
+    if (dust.at(10, 10)[0] > 0.3f) return false;
+    // Subtle 0.02 (~5 levels < 30 threshold) texture pixel untouched
+    if (std::fabs(dust.at(3, 4)[0] - dustBefore.px[(4 * 20 + 3) * 4]) > 1e-5f) return false;
+
+    // 2. Despeckle matches Surface Blur (radius=2, threshold=12)
+    Work dsA = makeNoisyWork(20, 20, 0xabcdef01u, false, true);
+    Work dsB = dsA;
+    fxDespeckle(dsA);
+    fxSurfaceBlur(dsB, 2.0f, 12.0f);
+    for (size_t i = 0; i < dsA.px.size(); ++i)
+        if (std::fabs(dsA.px[i] - dsB.px[i]) > 1e-5f) return false;
+
+    // 3. Reduce Noise: reduces both luminance and colour noise while preserving a sharp step edge
+    Work rn = makeWork(32, 32, 0, 0, 0, 1);
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            const float base = x < 16 ? 0.2f : 0.8f;
+            const float n0 = (fxHash01(x, y, 0, 7) - 0.5f) * 0.12f;
+            const float n1 = (fxHash01(x, y, 1, 7) - 0.5f) * 0.12f;
+            const float n2 = (fxHash01(x, y, 2, 7) - 0.5f) * 0.12f;
+            rn.at(x, y)[0] = std::clamp(base + n0, 0.0f, 1.0f);
+            rn.at(x, y)[1] = std::clamp(base + n1, 0.0f, 1.0f);
+            rn.at(x, y)[2] = std::clamp(base + n2, 0.0f, 1.0f);
+        }
+    }
+    auto chromaVar = [](const Work& wk) {
+        double acc = 0.0;
+        for (int y = 4; y < 28; ++y)
+            for (int x = 4; x < 12; ++x) {
+                const float* p = &wk.px[(y * wk.w + x) * 4];
+                acc += std::fabs(p[0] - p[1]) + std::fabs(p[2] - p[1]);
+            }
+        return acc;
+    };
+    const double beforeChroma = chromaVar(rn);
+    fxReduceNoise(rn, 8.0f, 40.0f, 80.0f, 10.0f, true);
+    const double afterChroma = chromaVar(rn);
+    if (!(afterChroma < beforeChroma * 0.5)) return false;
+    // Step edge at x=15 vs x=16 preserved
+    if (!(rn.at(16, 16)[0] - rn.at(15, 16)[0] > 0.35f)) return false;
+
+    // Zero params is identity
+    Work rnZero = makeNoisyWork(16, 16, 99u, false, true);
+    const Work rnZeroOrig = rnZero;
+    fxReduceNoise(rnZero, 0.0f, 60.0f, 0.0f, 0.0f, false);
+    if (rnZero.px != rnZeroOrig.px) return false;
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -494,6 +555,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Blur Gallery: Field Blur, Iris Blur (multi-pin) and Tilt-Shift (NaN-safe)", testBlurGalleryFieldIrisTiltShift},
         {"Blur Gallery: Spin Blur feathered ellipse and Path Blur tangent + taper", testBlurGallerySpinAndPath},
         {"Distort: Displace map shift/neutral, Shear Catmull-Rom curve and ZigZag styles", testDistortDisplaceShearZigZag},
+        {"Noise: Despeckle, Dust & Scratches thresholded median and Reduce Noise guided filter", testNoiseDespeckleDustReduceNoise},
     };
     int failed = 0;
     for (const Test& t : tests) {
