@@ -37,6 +37,7 @@
 #include "menu_view.h"
 #include "panels_window.h"
 #include "tools_parity.h"
+#include "spell.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -3589,8 +3590,29 @@ static bool colorBpc = true;
 
 static bool fadeAsk = false, fillDlgAsk = false, strokeDlgAsk = false, cafDlgAsk = false;
 static bool casDlgAsk = false, puppetDlgAsk = false, perspDlgAsk = false, xfDlgAsk = false;
-static bool findTextAsk = false, defBrushAsk = false, defPatAsk = false, defShapeAsk = false;
+static bool findTextAsk = false, spellCheckAsk = false, defBrushAsk = false, defPatAsk = false, defShapeAsk = false;
 static bool colorSetAsk = false, assignProfAsk = false, convertProfAsk = false, cmdSearchAsk = false;
+
+// Check Spelling modal state (after PhotoCraft crates/ui-egui/src/panels/type_panels_ui.rs)
+static std::unordered_set<std::string> spellUserDict;
+static std::unordered_set<std::string> spellSessionIgnore;
+static std::vector<Spell::DocMisspelling> spellItems;
+static size_t spellIndex = 0;
+static bool spellAllLayers = true;
+static char spellChangeBuf[256] = "";
+static void refreshSpellingList() {
+    std::unordered_set<std::string> ok = spellUserDict;
+    ok.insert(spellSessionIgnore.begin(), spellSessionIgnore.end());
+    spellItems = Spell::listDocMisspellings(doc, spellAllLayers, ok, 8);
+    if (spellIndex >= spellItems.size()) spellIndex = spellItems.size();
+    if (spellIndex < spellItems.size() && !spellItems[spellIndex].suggestions.empty()) {
+        snprintf(spellChangeBuf, sizeof spellChangeBuf, "%s", spellItems[spellIndex].suggestions[0].c_str());
+    } else if (spellIndex < spellItems.size()) {
+        snprintf(spellChangeBuf, sizeof spellChangeBuf, "%s", spellItems[spellIndex].word.c_str());
+    } else {
+        spellChangeBuf[0] = '\0';
+    }
+}
 
 // Assign Profile / Convert to Profile modal state (after PhotoCraft crates/engine/src/cmd/color_cmds.rs)
 static int assignMode = 2;                       // 0 Don't Color Manage, 1 Working RGB, 2 Profile
@@ -4037,6 +4059,105 @@ static void drawEditDialogs() {
         ImGui::EndPopup();
     }
 
+    // 9b. Edit > Check Spelling... (after PhotoCraft crates/ui-egui/src/panels/type_panels_ui.rs spelling_window)
+    if (spellCheckAsk) {
+        spellSessionIgnore.clear();
+        spellIndex = 0;
+        refreshSpellingList();
+        ImGui::OpenPopup("Check Spelling");
+        spellCheckAsk = false;
+    }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Check Spelling", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const bool hasItem = (spellIndex < spellItems.size());
+        const Spell::DocMisspelling* curItem = hasItem ? &spellItems[spellIndex] : nullptr;
+        ImGui::BeginGroup();
+        ImGui::TextDisabled("Not in Dictionary:");
+        char notInBuf[256] = "";
+        if (curItem) snprintf(notInBuf, sizeof notInBuf, "%s", curItem->word.c_str());
+        ImGui::SetNextItemWidth(240);
+        ImGui::InputText("##spellnot", notInBuf, sizeof notInBuf, ImGuiInputTextFlags_ReadOnly);
+        ImGui::TextDisabled("Change To:");
+        ImGui::BeginDisabled(!hasItem);
+        ImGui::SetNextItemWidth(240);
+        ImGui::InputText("##spellto", spellChangeBuf, sizeof spellChangeBuf);
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("Suggestions:");
+        bool triggerChange = false;
+        if (ImGui::BeginChild("##spellsugg", ImVec2(240, 120), true)) {
+            if (curItem) {
+                for (const std::string& s : curItem->suggestions) {
+                    const bool sel = (s == spellChangeBuf);
+                    if (ImGui::Selectable(s.c_str(), sel, ImGuiSelectableFlags_AllowDoubleClick)) {
+                        snprintf(spellChangeBuf, sizeof spellChangeBuf, "%s", s.c_str());
+                        if (ImGui::IsMouseDoubleClicked(0)) triggerChange = true;
+                    }
+                }
+                if (curItem->suggestions.empty()) ImGui::TextDisabled("(No suggestions)");
+            } else {
+                ImGui::TextDisabled("Spell check complete.");
+            }
+        }
+        ImGui::EndChild();
+        if (ImGui::Checkbox("Check All Layers", &spellAllLayers)) {
+            spellIndex = 0;
+            refreshSpellingList();
+        }
+        if (curItem && curItem->layerIndex >= 0 && curItem->layerIndex < (int)doc.layers.size()) {
+            ImGui::TextDisabled("Layer: %s (%zu/%zu)", doc.layers[curItem->layerIndex].name.c_str(), spellIndex + 1, spellItems.size());
+        } else {
+            ImGui::TextUnformatted("Spell check complete.");
+        }
+        ImGui::EndGroup();
+        ImGui::SameLine(0, 12);
+        ImGui::BeginGroup();
+        if (ImGui::Button("Done", ImVec2(104, 0))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::Spacing();
+        ImGui::BeginDisabled(!hasItem);
+        if (ImGui::Button("Ignore", ImVec2(104, 0)) && curItem) {
+            ++spellIndex;
+            if (spellIndex < spellItems.size()) {
+                const auto& nxt = spellItems[spellIndex];
+                snprintf(spellChangeBuf, sizeof spellChangeBuf, "%s",
+                         nxt.suggestions.empty() ? nxt.word.c_str() : nxt.suggestions[0].c_str());
+            } else {
+                spellChangeBuf[0] = '\0';
+            }
+        }
+        if (ImGui::Button("Ignore All", ImVec2(104, 0)) && curItem) {
+            spellSessionIgnore.insert(Spell::toLowerUtf8(curItem->word));
+            refreshSpellingList();
+        }
+        if ((ImGui::Button("Change", ImVec2(104, 0)) || triggerChange) && curItem) {
+            remember("Check Spelling");
+            if (Spell::changeDocMisspelling(doc, curItem->layerIndex, curItem->start, curItem->end, curItem->word, spellChangeBuf)) {
+                changed();
+                say("Changed \"" + curItem->word + "\" to \"" + std::string(spellChangeBuf) + "\"");
+            }
+            refreshSpellingList();
+        }
+        if (ImGui::Button("Change All", ImVec2(104, 0)) && curItem) {
+            remember("Check Spelling");
+            int layersTouched = 0;
+            const int n = Spell::changeAllDocMisspellings(doc, spellAllLayers, curItem->layerIndex, curItem->word, spellChangeBuf, layersTouched);
+            if (n > 0) {
+                changed();
+                say("Changed " + std::to_string(n) + " occurrence(s) in " + std::to_string(layersTouched) + " layer(s)");
+            }
+            refreshSpellingList();
+        }
+        if (ImGui::Button("Add", ImVec2(104, 0)) && curItem) {
+            spellUserDict.insert(Spell::toLowerUtf8(curItem->word));
+            say("Added \"" + curItem->word + "\" to dictionary");
+            refreshSpellingList();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndGroup();
+        ImGui::EndPopup();
+    }
+
     // 10. Define Brush Preset / Define Pattern / Define Custom Shape
     if (defBrushAsk) { ImGui::OpenPopup("Brush Name"); defBrushAsk = false; }
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
@@ -4303,6 +4424,7 @@ static void drawEditDialogs() {
             {"Edit > Perspective Warp...", []{ if (!noDoc) openPerspectiveWarpDialog(); }},
             {"Edit > Transform > Warp...", []{ if (!noDoc) openTransformModeDialog(2); }},
             {"Edit > Find and Replace Text...", []{ if (!noDoc) findTextAsk = true; }},
+            {"Edit > Check Spelling...", []{ if (!noDoc && Spell::hasTextLayers(doc)) spellCheckAsk = true; }},
             {"Edit > Color Settings...", []{ colorSetAsk = true; }},
             {"Edit > Assign Profile...", []{ if (!noDoc) assignProfAsk = true; }},
             {"Edit > Convert to Profile...", []{ if (!noDoc) convertProfAsk = true; }},
@@ -17653,6 +17775,7 @@ static void menus() {
         if (item("Clear", "Delete")) clearSelection();
         ImGui::Separator();
         if (item("Search...", "Ctrl+F")) cmdSearchAsk = true;
+        if (item("Check Spelling...", nullptr, Spell::hasTextLayers(doc))) spellCheckAsk = true;
         if (item("Find and Replace Text...")) findTextAsk = true;
         ImGui::Separator();
         if (item("Fill...", "Shift+F5")) fillDlgAsk = true;
@@ -19366,7 +19489,9 @@ void init(SDL_Window* win, const std::string& prefDir, void (*status)(const char
         Bathos::init(prefDir, bp ? bp : "");   // Filter > Bathos: Atelier's depth app, when it's on this PC
         MimicPlug::init(prefDir, bp ? bp : "");
         InoculantPlug::init(prefDir, bp ? bp : "");   // File > Save with / Open and Cure with Inoculant   // Filter > Mimic: Atelier's face-swap app
-        Toolbar::init(std::string(bp ? bp : "") + "assets/", prefDir, toolbarToolWorks);   // the strip asks Chimera which tools work
+        const std::string assetsDir = std::string(bp ? bp : "") + "assets/";
+        Spell::setAssetsDir(assetsDir);
+        Toolbar::init(assetsDir, prefDir, toolbarToolWorks);   // the strip asks Chimera which tools work
         Toolbar::select(Toolbar::BRUSH);
         SDL_free(bp);
         step(Changeling::studioDir().empty() ? "Changeling Studio isn't on this PC" : "Asking Changeling Studio for its filters...", 0.5f);
@@ -22042,6 +22167,34 @@ void script(const std::string& what) {
         Toolbar::select(Toolbar::MOVE); syncTool();
         changed(); fitNext = true;
         fprintf(stderr, "color-profiles: okP3=%d okAdobe=%d dst=%s\n", okP3 ? 1 : 0, okAdobe ? 1 : 0, copy.iccProfileName.c_str());
+    }
+    if (what == "spell-check") {
+        // Edit > Check Spelling... showcase:
+        // Create two text layers over a dark slate canvas containing intentional typos ("Teh quik brwon fox",
+        // "Photograpy recieve Wrold"), open the Check Spelling modal on the first misspelling with SCOWL suggestions.
+        Doc d = newDoc(720, 420, false);
+        for (int y = 0; y < d.h; ++y)
+            for (int x = 0; x < d.w; ++x) {
+                uint8_t* p = d.layers[0].img.at(x, y);
+                p[0] = 30; p[1] = 34; p[2] = 40; p[3] = 255;
+            }
+        Fill wf; wf.kind = FILL_SOLID; wf.colour[0] = 0.94f; wf.colour[1] = 0.96f; wf.colour[2] = 0.98f;
+        Text t1; t1.str = "Teh quik brwon fox jumps over the lazy dog."; t1.font = defaultFont(); t1.size = 28.0f; t1.x = 36; t1.y = 60;
+        addTextLayer(d, t1, wf);
+        Fill bf; bf.kind = FILL_SOLID; bf.colour[0] = 0.25f; bf.colour[1] = 0.72f; bf.colour[2] = 0.96f;
+        Text t2; t2.str = "Photograpy recieve Wrold"; t2.font = defaultFont(); t2.size = 30.0f; t2.x = 36; t2.y = 140;
+        addTextLayer(d, t2, bf);
+        doc = std::move(d);
+        fresh();
+        Toolbar::select(Toolbar::TYPE_H); syncTool();
+        spellAllLayers = true;
+        spellCheckAsk = true;
+        changed(); fitNext = true;
+        const auto previewMisses = Spell::listDocMisspellings(doc, true, {}, 5);
+        fprintf(stderr, "spell-check: dict=%zu misses=%zu first=%s->%s\n",
+                Spell::Dictionary::english().size(), previewMisses.size(),
+                previewMisses.empty() ? "" : previewMisses[0].word.c_str(),
+                (!previewMisses.empty() && !previewMisses[0].suggestions.empty()) ? previewMisses[0].suggestions[0].c_str() : "");
     }
 }
 
