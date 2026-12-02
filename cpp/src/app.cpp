@@ -887,15 +887,17 @@ void dropFile(const std::string& path) {
     else placeAsLayer(path);
 }
 
-static void saveAs(bool project, bool icon = false) {
+static void saveAs(bool project, bool icon = false, bool psd = false) {
     std::string start = doc.path;
-    if (!start.empty()) start = u8path(start).replace_extension(project ? ".chimera" : icon ? ".ico" : ".png").u8string();
+    if (!start.empty()) start = u8path(start).replace_extension(project ? ".chimera" : psd ? ".psd" : icon ? ".ico" : ".png").u8string();
     const std::string p = project ? fileDialog(true, "Chimera project|*.chimera|", "chimera", start)
+                        : psd ? fileDialog(true, "Photoshop|*.psd|Large Document Format|*.psb|", "psd", start)
                         : icon ? fileDialog(true, "Icon (16 to 256 px)|*.ico|", "ico", start)
-                               : fileDialog(true, "PNG|*.png|JPG|*.jpg|Icon (16 to 256 px)|*.ico|", "png", start);
+                               : fileDialog(true, "PNG|*.png|JPG|*.jpg|Photoshop|*.psd;*.psb|Icon (16 to 256 px)|*.ico|", "png", start);
     if (p.empty()) return;
     std::string err;
-    if (!(project ? saveProject(doc, p, err) : saveImage(doc, p, err))) { say(err); return; }
+    const bool ok = project ? saveProject(doc, p, err) : saveImage(doc, p, err);
+    if (!ok) { say(err); return; }
     if (project) { doc.path = p; doc.dirty = false; }
     say("Saved " + u8path(p).filename().u8string());
     setTitle();
@@ -11725,6 +11727,7 @@ static void menus() {
         ImGui::Separator();
         if (item("Save Project", "Ctrl+S", !noDoc)) save();
         if (item("Save Project As...", nullptr, !noDoc)) saveAs(true);
+        if (item("Save As Photoshop (.psd)...", nullptr, !noDoc)) saveAs(false, false, true);
         if (item("Export PNG / JPG...", "Ctrl+Shift+S", !noDoc)) saveAs(false);
         if (item("Export Slices as Images...", nullptr, !noDoc)) exportSlices();
         if (item("Export Artboards to Files...", nullptr, !noDoc && !doc.artboards.empty())) exportArtboards();

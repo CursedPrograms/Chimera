@@ -1962,6 +1962,9 @@ static bool iconData(const Image& img, std::vector<uint8_t>& out) {
 }
 
 bool saveImage(const Doc& d, const std::string& path, std::string& err) {
+    if (endsWith(path, ".psd") || endsWith(path, ".psb")) {
+        return Psd::savePsdDoc(d, path, err);
+    }
     Image out;
     composite(d, out, {0, 0, d.w, d.h}, false);
     std::vector<uint8_t> data;

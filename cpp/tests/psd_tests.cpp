@@ -1595,6 +1595,206 @@ bool testTextTyshAndSlices() {
     return true;
 }
 
+// ---- 16. PSD/PSB Export & Full Document Round-Trip (after PhotoCraft crates/io/src/psd_export.rs) ----
+bool testPsdExportFullRoundTrip() {
+    Doc d = newDoc(128, 96, false);
+    d.dpi = 300.0f;
+    d.light.angle = 135.0f;
+    d.light.altitude = 42.0f;
+
+    // Layer 0: colored background with transparency in top-left corner (tests merged alpha + Mtrn)
+    d.layers[0].name = "Base caf\xC3\xA9";
+    d.layers[0].label = 6; // Blue in Chimera -> PSD 5
+    for (int y = 0; y < d.h; ++y) {
+        for (int x = 0; x < d.w; ++x) {
+            uint8_t* p = d.layers[0].img.at(x, y);
+            if (x < 8 && y < 8) { p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0; }
+            else { p[0] = uint8_t(x * 2); p[1] = uint8_t(y * 2); p[2] = 180; p[3] = 255; }
+        }
+    }
+
+    // Layer 1: masked pixel layer with Layer Style & Blend If inside a group
+    Layer l1;
+    l1.name = "Styled Patch";
+    l1.x = 20; l1.y = 16;
+    l1.img = Image(40, 32);
+    for (int y = 0; y < l1.img.h; ++y) {
+        for (int x = 0; x < l1.img.w; ++x) {
+            uint8_t* p = l1.img.at(x, y);
+            p[0] = 220; p[1] = 60; p[2] = 40; p[3] = 255;
+        }
+    }
+    l1.hasMask = true;
+    l1.maskOn = true;
+    l1.mask.assign(size_t(l1.img.w) * size_t(l1.img.h), 255);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < l1.img.w; ++x) l1.mask[size_t(y) * size_t(l1.img.w) + size_t(x)] = 0;
+    l1.opacity = 0.85f;
+    l1.fillOpacity = 0.75f;
+    l1.blend = BM_Screen;
+    l1.blendInterior = true;
+    l1.transparencyShapes = false;
+    l1.knockout = KNOCKOUT_SHALLOW;
+    l1.blendIf[0][0][0] = 12; l1.blendIf[0][0][1] = 36; l1.blendIf[0][0][2] = 210; l1.blendIf[0][0][3] = 240;
+    l1.blendIf[1][1][0] = 8;  l1.blendIf[1][1][1] = 28; l1.blendIf[1][1][2] = 220; l1.blendIf[1][1][3] = 250;
+    {
+        LayerEffect ds = defaultEffect(FX_DROP_SHADOW);
+        ds.distance = 6.0f; ds.size = 8.0f; ds.opacity = 0.6f;
+        LayerEffect st = defaultEffect(FX_STROKE);
+        st.size = 3.0f; st.position = STROKE_OUTSIDE; st.color[0] = 1.0f; st.color[1] = 1.0f; st.color[2] = 0.0f;
+        l1.effects = {ds, st};
+        l1.effectsOn = true;
+    }
+    d.layers.push_back(std::move(l1));
+
+    // Layer 2: Adjustment layer (Hue/Saturation) clipped to Layer 1
+    Layer l2 = emptyLayer(d, "Hue Shift");
+    l2.clip = true;
+    l2.adj = Adjustment::make(ADJ_HUE_SATURATION);
+    l2.adj.v[0] = 30.0f; l2.adj.v[1] = 15.0f; l2.adj.v[2] = -5.0f;
+    d.layers.push_back(std::move(l2));
+
+    // Group layers 1 & 2 into a masked, closed group
+    if (!groupLayers(d, {1, 2})) return false;
+    d.groups[0].name = "Effects Group";
+    d.groups[0].expanded = false;
+    d.groups[0].passThrough = false;
+    d.groups[0].blend = BM_Multiply;
+    d.groups[0].opacity = 0.9f;
+    d.groups[0].locked = true;
+    d.groups[0].hasMask = true;
+    d.groups[0].mask.assign(size_t(d.w) * size_t(d.h), 255);
+    for (int y = 0; y < 10; ++y)
+        for (int x = 0; x < d.w; ++x) d.groups[0].mask[size_t(y) * size_t(d.w) + size_t(x)] = 64;
+
+    // Layer 3: Gradient Fill layer
+    Fill gf;
+    gf.kind = FILL_GRADIENT;
+    gf.style = GRAD_RADIAL;
+    gf.angle = 45.0f;
+    gf.scale = 1.2f;
+    gf.colour[0] = 0.1f; gf.colour[1] = 0.3f; gf.colour[2] = 0.9f;
+    gf.colour2[0] = 0.9f; gf.colour2[1] = 0.8f; gf.colour2[2] = 0.2f;
+    Layer l3 = emptyLayer(d, "Grad Fill");
+    l3.fill = gf;
+    l3.opacity = 0.4f;
+    renderFill(d, l3);
+    d.layers.push_back(std::move(l3));
+
+    // Layer 4: Live Shape layer (rectangle with stroke)
+    Shape sh;
+    sh.kind = SHAPE_RECT;
+    sh.x0 = 60; sh.y0 = 20; sh.x1 = 110; sh.y1 = 70;
+    sh.fillOn = true; sh.strokeOn = true; sh.strokeWidth = 3.0f;
+    sh.stroke[0] = 0.0f; sh.stroke[1] = 0.0f; sh.stroke[2] = 0.0f;
+    Fill sf; sf.kind = FILL_SOLID; sf.colour[0] = 0.2f; sf.colour[1] = 0.8f; sf.colour[2] = 0.4f;
+    Layer l4 = emptyLayer(d, "Green Box");
+    l4.shape = sh; l4.fill = sf;
+    renderFill(d, l4);
+    d.layers.push_back(std::move(l4));
+
+    // Layer 5: Text layer with warp
+    Text tx;
+    tx.str = "Chimera";
+    tx.x = 12; tx.y = 64; tx.size = 22; tx.warpStyle = "warpArc"; tx.warpBend = 25.0f;
+    Fill tf; tf.kind = FILL_SOLID; tf.colour[0] = 1.0f; tf.colour[1] = 1.0f; tf.colour[2] = 1.0f;
+    Layer l5 = emptyLayer(d, "Title");
+    l5.hasText = true; l5.text = tx; l5.fill = tf;
+    renderFill(d, l5);
+    d.layers.push_back(std::move(l5));
+
+    // Paths & Slices
+    {
+        Subpath sp; sp.closed = true; sp.op = PATH_COMBINE;
+        sp.knots.push_back(Knot{10, 10, 10, 10, 10, 10, false});
+        sp.knots.push_back(Knot{50, 10, 50, 10, 50, 10, false});
+        sp.knots.push_back(Knot{50, 50, 50, 50, 50, 50, false});
+        d.paths.push_back(NamedPath{"Cutout", {sp}});
+        d.workPath = {sp};
+        d.clippingPath.name = "Cutout";
+        d.slices.push_back(Slice{1, {0, 0, 64, 48}, "TopLeft"});
+    }
+
+    // Layer Comps
+    ensureLayerUids(d);
+    const int c0 = newLayerComp(d, "Default", true, true, false);
+    (void)c0;
+    d.layers[1].visible = false;
+    d.layers[1].x += 12;
+    d.layers[1].y += 8;
+    const int c1 = newLayerComp(d, "Alt", true, true, false);
+    (void)c1;
+    applyCompById(d, d.comps[0].id);
+
+    // Composite before export
+    Image before;
+    composite(d, before, {0, 0, d.w, d.h}, false);
+
+    // Test both PSD and forced PSB round-trips
+    for (bool forcePsb : {false, true}) {
+        PsdExportOptions opts;
+        opts.forcePsb = forcePsb;
+        std::vector<uint8_t> bytes;
+        if (exportPsdBytes(d, bytes, opts)) return false;
+
+        // Verify signature & version
+        if (bytes.size() < 26 || std::memcmp(bytes.data(), "8BPS", 4) != 0) return false;
+        const uint16_t ver = uint16_t((uint16_t(bytes[4]) << 8) | bytes[5]);
+        if (ver != (forcePsb ? 2 : 1)) return false;
+
+        Doc back;
+        std::string err;
+        std::vector<std::string> warns;
+        bool damaged = true;
+        if (!importPsdBytes(bytes, back, err, &warns, &damaged) || damaged) return false;
+
+        if (back.w != d.w || back.h != d.h || std::fabs(back.dpi - 300.0f) > 0.5f) return false;
+        if (std::fabs(back.light.angle - 135.0f) > 0.5f || std::fabs(back.light.altitude - 42.0f) > 0.5f) return false;
+        if (back.layers.size() != d.layers.size() || back.groups.size() != 1) return false;
+        if (back.layers[0].name != "Base caf\xC3\xA9" || back.layers[0].label != 6) return false;
+        if (back.layers[1].name != "Styled Patch" || !back.layers[1].hasMask || back.layers[1].blend != BM_Screen) return false;
+        if (back.layers[1].effects.size() != 2 || !back.layers[1].effectsOn || !back.layers[1].blendInterior || back.layers[1].transparencyShapes) return false;
+        if (back.layers[1].knockout != KNOCKOUT_SHALLOW || back.layers[1].blendIf[0][0][0] != 12 || back.layers[1].blendIf[1][1][3] != 250) return false;
+        if (!back.layers[2].isAdjust() || back.layers[2].adj.kind != ADJ_HUE_SATURATION || !back.layers[2].clip) return false;
+        if (back.groups[0].name != "Effects Group" || back.groups[0].expanded || back.groups[0].passThrough ||
+            back.groups[0].blend != BM_Multiply || !back.groups[0].locked || !back.groups[0].hasMask) return false;
+        if (!back.layers[3].isFill() || back.layers[3].fill.kind != FILL_GRADIENT || back.layers[3].fill.style != GRAD_RADIAL) return false;
+        if (!back.layers[4].isShape() || !back.layers[4].shape.strokeOn) return false;
+        if (!back.layers[5].isText() || back.layers[5].text.str != "Chimera" || back.layers[5].text.warpStyle != "warpArc") return false;
+        if (back.paths.size() != 1 || back.paths[0].name != "Cutout" || back.workPath.size() != 1 || back.clippingPath.name != "Cutout") return false;
+        if (back.slices.size() != 1 || back.slices[0].name != "TopLeft") return false;
+        if (back.comps.size() != 2 || back.lastAppliedComp != d.comps[0].id) return false;
+
+        // Visual pixel parity against pre-export composite!
+        Image after;
+        composite(back, after, {0, 0, back.w, back.h}, false);
+        int maxDiff = 0;
+        for (size_t i = 0; i < before.px.size(); ++i) {
+            maxDiff = (std::max)(maxDiff, std::abs(int(before.px[i]) - int(after.px[i])));
+        }
+        if (maxDiff > 2) return false;
+
+        // Applying Comp "Alt" on the reopened doc hides layer 1 and shifts it (+12, +8)
+        if (!applyCompById(back, back.comps[1].id)) return false;
+        if (back.layers[1].visible) return false;
+        if (back.layers[1].x != 32 || back.layers[1].y != 24) return false;
+    }
+
+    // Size-limit automatic promotion from PSD to PSB & maximizeCompatibility=false placeholder
+    {
+        PsdExportOptions opts;
+        opts.psdSizeLimit = 100; // tiny limit forces promotion
+        opts.maximizeCompatibility = false;
+        PsdFile pf;
+        std::vector<std::string> warns;
+        if (exportDocToPsd(d, pf, opts, &warns)) return false;
+        if (pf.header.version != Version::Psb) return false;
+        if (pf.hasRealMergedData() != std::optional<bool>(false)) return false;
+        if (pf.header.channels != 3) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runPsdSelfTests(int& totalOut) {
@@ -1616,6 +1816,7 @@ int runPsdSelfTests(int& totalOut) {
         {"PSD paths (2000..2997/1025/2999), vmsk/vstk shape layers and rasterized vector masks", testPathsVectorMasksAndShapes},
         {"PSD artboards (artb), shmd/cmls metadata and Layer Comps resource 1065", testArtboardsAndLayerComps},
         {"PSD text TySh (EngineData, warp, rendered pixels preserved) and slices resource 1050", testTextTyshAndSlices},
+        {"PSD/PSB export full round-trip (layers, groups, masks, styles, Blend If, adj, fill, shape, text, paths, slices, comps, PSB promotion)", testPsdExportFullRoundTrip},
     };
     int failed = 0;
     for (const Test& test : tests) {

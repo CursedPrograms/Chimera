@@ -1040,4 +1040,17 @@ struct SliceRecord {
 bool parseSlicesResource(const uint8_t* data, size_t len, std::vector<SliceRecord>& out);
 std::vector<uint8_t> writeSlicesResource(const Doc& doc);
 
+// ---- Step C: Chimera Doc -> PSD/PSB export (after PhotoCraft crates/io/src/psd_export.rs) ----
+struct PsdExportOptions {
+    bool forcePsb = false;
+    bool sizeLimitPsb = true;
+    bool mergedMatte = true;
+    Compression mergedCompression = Compression::Rle;
+    bool maximizeCompatibility = true;
+    uint64_t psdSizeLimit = (2ull * 1024ull * 1024ull * 1024ull) - (1024ull * 1024ull); // 2 GiB - 1 MiB headroom
+};
+Error exportDocToPsd(const Doc& doc, PsdFile& out, const PsdExportOptions& opts = {}, std::vector<std::string>* warnings = nullptr);
+Error exportPsdBytes(const Doc& doc, std::vector<uint8_t>& out, const PsdExportOptions& opts = {}, std::vector<std::string>* warnings = nullptr);
+bool savePsdDoc(const Doc& doc, const std::string& path, std::string& err, std::vector<std::string>* warnings = nullptr);
+
 } // namespace Psd
