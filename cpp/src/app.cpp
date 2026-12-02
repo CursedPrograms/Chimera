@@ -12354,7 +12354,14 @@ static void menus() {
             if (item("Lighting Effects...")) openFilterDlg("filter.render.lightingEffects");
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Sharpen")) { if (item("Unsharp Mask...")) openDlg(D_UNSHARP); ImGui::EndMenu(); }
+        if (ImGui::BeginMenu("Sharpen")) {
+            if (item("Sharpen")) runOneShotFilter("filter.sharpen.sharpen");
+            if (item("Sharpen Edges")) runOneShotFilter("filter.sharpen.sharpenEdges");
+            if (item("Sharpen More")) runOneShotFilter("filter.sharpen.sharpenMore");
+            if (item("Smart Sharpen...")) openFilterDlg("filter.sharpen.smartSharpen");
+            if (item("Unsharp Mask...")) openDlg(D_UNSHARP);
+            ImGui::EndMenu();
+        }
         if (ImGui::BeginMenu("Stylize")) {
             if (item("Emboss...")) openDlg(D_EMBOSS);
             if (item("Find Edges")) runOneShotFilter("filter.stylize.findEdges");

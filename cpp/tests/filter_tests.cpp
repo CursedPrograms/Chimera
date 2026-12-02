@@ -735,6 +735,63 @@ static bool testRenderFlameTreePictureFrame() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/sharpen.rs, sharpen/exact.rs, sharpen/tests.rs)
+static bool testSharpenPresetsExactAndSmart() {
+    // 1. Flat field stays unchanged at every radius; transparent pixels untouched
+    Work flat = makeWork(17, 9, 0.25f, 0.5f, 0.75f, 0.7f);
+    flat.at(3, 3)[3] = 0.0f; flat.at(3, 3)[0] = 0.9f;
+    const Work flatOrig = flat;
+    fxUnsharpMaskExact(flat, 300.0f, 3.25f, 0.0f);
+    for (size_t i = 0; i < flat.px.size(); ++i)
+        if (std::fabs(flat.px[i] - flatOrig.px[i]) > 1e-5f) return false;
+
+    // 2. Sharp step edge: Sharpen More boosts edge halo stronger than Sharpen; Sharpen Edges protects small ripples
+    Work step = makeWork(20, 8, 0, 0, 0, 1);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 20; ++x)
+            step.at(x, y)[0] = step.at(x, y)[1] = step.at(x, y)[2] = (x < 10 ? 0.25f : 0.75f);
+    Work s1 = step, s2 = step;
+    fxSharpen(s1);
+    fxSharpenMore(s2);
+    if (!(s1.at(10, 4)[0] > 0.75f && s2.at(10, 4)[0] > s1.at(10, 4)[0] && s2.at(9, 4)[0] < s1.at(9, 4)[0])) return false;
+
+    // Small ripple (~0.008 < 6/255 threshold) ignored by Sharpen Edges
+    Work ripple = makeWork(16, 8, 0.5f, 0.5f, 0.5f, 1.0f);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 16; ++x)
+            ripple.at(x, y)[0] = 0.5f + ((x % 2) ? 0.004f : -0.004f);
+    const Work rippleOrig = ripple;
+    fxSharpenEdges(ripple);
+    if (std::fabs(ripple.at(8, 4)[0] - rippleOrig.px[(4 * 16 + 8) * 4]) > 1e-5f) return false;
+
+    // 3. Smart Sharpen: reduceNoise suppresses small noise amplification while sharpening strong edges
+    Work sm = makeWork(24, 12, 0, 0, 0, 1);
+    for (int y = 0; y < 12; ++y)
+        for (int x = 0; x < 24; ++x) {
+            const float b = x < 12 ? 0.2f : 0.8f;
+            const float n = ((x + y) % 2) ? 0.005f : -0.005f;
+            sm.at(x, y)[0] = sm.at(x, y)[1] = sm.at(x, y)[2] = b + n;
+        }
+    Work smNoNR = sm, smNR = sm;
+    fxSmartSharpen(smNoNR, 200.0f, 1.5f, 0.0f);
+    fxSmartSharpen(smNR, 200.0f, 1.5f, 100.0f);
+    // In flat noisy region x=4, reduceNoise=100 keeps deviation much smaller than reduceNoise=0
+    const float devNoNR = std::fabs(smNoNR.at(4, 6)[0] - 0.2f);
+    const float devNR = std::fabs(smNR.at(4, 6)[0] - 0.2f);
+    if (!(devNR < devNoNR * 0.6f)) return false;
+    // Strong edge at x=12 still gets sharpened noticeably even with reduceNoise=100
+    if (!(smNR.at(12, 6)[0] > 0.85f)) return false;
+
+    // 4. Malformed / NaN / negative-radius inputs stop gracefully without altering pixels
+    Work bad = step;
+    fxUnsharpMaskExact(bad, std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f);
+    fxUnsharpMaskExact(bad, 100.0f, -1.0f, 0.0f);
+    fxUnsharpMaskExact(bad, 100.0f, std::numeric_limits<float>::infinity(), 0.0f);
+    fxSmartSharpen(bad, 100.0f, std::numeric_limits<float>::quiet_NaN(), 10.0f);
+    if (bad.px != step.px) return false;
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -754,6 +811,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Pixelate: Color Halftone, Facet (Kuwahara), Fragment (+/-4px) and Mezzotint (10 types)", testPixelateHalftoneFacetFragmentMezzotint},
         {"Render: Fibers streaks, Lens Flare (4 lenses + finite guard) and Lighting Effects bump", testRenderFibersLensFlareLighting},
         {"Render: Flame (6 types), Tree (34 species + clip) and Picture Frame (16 styles)", testRenderFlameTreePictureFrame},
+        {"Sharpen: Sharpen/More/Edges, exact Unsharp Mask threshold & Smart Sharpen NR", testSharpenPresetsExactAndSmart},
     };
     int failed = 0;
     for (const Test& t : tests) {

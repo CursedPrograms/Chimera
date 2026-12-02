@@ -241,6 +241,16 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pf[4] = 0.0f;  // fade (0..100)
         r.extraF = {0.25f, 0.4f, 0.15f, 0.9f, 0.3f, 0.45f, 0.3f, 0.6f, 0.2f}; // vine, flower, leaf RGB
     }
+    // ---- Sharpen ----
+    else if (id == "filter.sharpen.sharpen") { r.label = "Sharpen"; }
+    else if (id == "filter.sharpen.sharpenEdges") { r.label = "Sharpen Edges"; }
+    else if (id == "filter.sharpen.sharpenMore") { r.label = "Sharpen More"; }
+    else if (id == "filter.sharpen.smartSharpen") {
+        r.label = "Smart Sharpen";
+        r.pf[0] = 100.0f; // amount (1..500%)
+        r.pf[1] = 1.0f;   // radius (0.1..64 px)
+        r.pf[2] = 10.0f;  // reduceNoise (0..100%)
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -502,6 +512,12 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
         return true;
     }
 
+    // ---- Sharpen ----
+    if (id == "filter.sharpen.sharpen") { fxSharpen(w); return true; }
+    if (id == "filter.sharpen.sharpenEdges") { fxSharpenEdges(w); return true; }
+    if (id == "filter.sharpen.sharpenMore") { fxSharpenMore(w); return true; }
+    if (id == "filter.sharpen.smartSharpen") { fxSmartSharpen(w, r.pf[0], r.pf[1], r.pf[2]); return true; }
+
     // ---- Existing filters ----
     if (id == "filter.distort.twirl") { fxTwirl(w, b, r.pf[0]); return true; }
     if (id == "filter.distort.pinch") { fxPinch(w, b, r.pf[0]); return true; }
@@ -516,7 +532,7 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
     if (id == "filter.pixelate.pointillize") { fxPointillize(w, b, r.pf[0], (unsigned)r.pi[0], r.bg); return true; }
     if (id == "filter.render.clouds") { fxClouds(w, b, r.fg, r.bg, (unsigned)r.pi[0], false); return true; }
     if (id == "filter.render.differenceClouds") { fxClouds(w, b, r.fg, r.bg, (unsigned)r.pi[0], true); return true; }
-    if (id == "filter.sharpen.unsharpMask") { fxUnsharp(w, r.pf[0], r.pf[1], r.pf[2]); return true; }
+    if (id == "filter.sharpen.unsharpMask") { fxUnsharpMaskExact(w, r.pf[0], r.pf[1], r.pf[2]); return true; }
     if (id == "filter.stylize.emboss") { fxEmboss(w, r.pf[0], r.pf[1], r.pf[2]); return true; }
     if (id == "filter.stylize.findEdges") { fxFindEdges(w); return true; }
     if (id == "filter.stylize.solarize") { fxSolarize(w); return true; }
@@ -906,6 +922,14 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
         ch |= ImGui::ColorEdit3("Flower / Motif", &r.extraF[3], ImGuiColorEditFlags_NoInputs);
         ch |= ImGui::ColorEdit3("Leaf", &r.extraF[6], ImGuiColorEditFlags_NoInputs);
         if (ImGui::Button("Randomize")) { r.pi[2] = (int)(SDL_GetTicks() * 2654435761u >> 8); ch = true; }
+    }
+    else if (id == "filter.sharpen.smartSharpen") {
+        ImGui::SliderFloat("Amount", &r.pf[0], 1.0f, 500.0f, "%.0f%%");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Radius (px)", &r.pf[1], 0.1f, 64.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Reduce Noise", &r.pf[2], 0.0f, 100.0f, "%.0f%%");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
     }
 
     return ch;

@@ -254,6 +254,14 @@ void fxPictureFrame(Work& w, FxBox b, const FxFrameSpec& spec);
 const char* const* fxTreeTypeNames(int& countOut);
 const char* const* fxFrameStyleNames(int& countOut);
 
+// ---------- Group 7: Sharpen (filter_sharpen.cpp) ----------
+// after PhotoCraft (crates/algo/src/sharpen.rs, sharpen/exact.rs, engine/src/filters.rs)
+void fxUnsharpMaskExact(Work& w, float amount, float radius, float threshold);
+void fxSharpen(Work& w);
+void fxSharpenMore(Work& w);
+void fxSharpenEdges(Work& w);
+void fxSmartSharpen(Work& w, float amount, float radius, float reduceNoise);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);
