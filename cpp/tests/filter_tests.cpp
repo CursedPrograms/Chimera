@@ -341,6 +341,88 @@ static bool testFilterRecordDispatchAndLastFilter() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/gallery.rs, gallery/tests.rs, gallery/tilt_shift_tests.rs)
+static bool testBlurGalleryFieldIrisTiltShift() {
+    auto makeStripes = [](int w, int h) {
+        Work wk = makeWork(w, h, 0, 0, 0, 1);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const float v = ((x + y) % 2 == 0) ? 0.0f : 1.0f;
+                wk.at(x, y)[0] = wk.at(x, y)[1] = wk.at(x, y)[2] = v;
+            }
+        return wk;
+    };
+
+    // 1. Field Blur: pin at left (blur=0) stays sharp, pin at right (blur=25) blurs strongly
+    Work fb = makeStripes(48, 24);
+    fxFieldBlur(fb, {0, 0, 48, 24}, {{0.1f, 0.5f, 0.0f}, {0.9f, 0.5f, 25.0f}});
+    const float fbLeft = std::fabs(fb.at(4, 12)[0] - fb.at(5, 12)[0]);
+    const float fbRight = std::fabs(fb.at(42, 12)[0] - fb.at(43, 12)[0]);
+    if (!(fbLeft > 0.7f && fbRight < 0.25f)) return false;
+
+    // 2. Iris Blur: centre inside ellipse stays sharp, corners outside blur strongly
+    Work ib = makeStripes(48, 48);
+    FxIrisPin ip;
+    ip.x = 0.5f; ip.y = 0.5f; ip.radiusX = 0.25f; ip.radiusY = 0.25f; ip.feather = 0.4f; ip.blur = 25.0f;
+    fxIrisBlur(ib, {0, 0, 48, 48}, {ip});
+    const float ibCentre = std::fabs(ib.at(24, 24)[0] - ib.at(25, 24)[0]);
+    const float ibCorner = std::fabs(ib.at(2, 2)[0] - ib.at(3, 2)[0]);
+    if (!(ibCentre > 0.9f && ibCorner < 0.25f)) return false;
+
+    // Multi-pin Iris Blur: sharpness from second pin at top-left wins there too
+    Work ib2 = makeStripes(48, 48);
+    FxIrisPin ip2 = ip;
+    ip2.x = 0.1f; ip2.y = 0.1f;
+    fxIrisBlur(ib2, {0, 0, 48, 48}, {ip, ip2});
+    const float ib2Corner = std::fabs(ib2.at(4, 4)[0] - ib2.at(5, 4)[0]);
+    if (!(ib2Corner > 0.9f)) return false;
+
+    // 3. Tilt-Shift: horizontal focus band at centre stays sharp, top & bottom blur; NaN blur is identity
+    Work ts = makeStripes(48, 48);
+    fxTiltShift(ts, {0, 0, 48, 48}, 25.0f, 0.5f, 0.5f, 0.0f, 0.12f, 0.12f);
+    const float tsMid = std::fabs(ts.at(24, 24)[0] - ts.at(25, 24)[0]);
+    const float tsTop = std::fabs(ts.at(24, 2)[0] - ts.at(25, 2)[0]);
+    if (!(tsMid > 0.9f && tsTop < 0.25f)) return false;
+
+    Work tsNan = makeStripes(16, 16);
+    const Work tsNanOrig = tsNan;
+    fxTiltShift(tsNan, {0, 0, 16, 16}, std::numeric_limits<float>::quiet_NaN(), 0.5f, 0.5f, 0.0f, 0.1f, 0.15f);
+    if (tsNan.px != tsNanOrig.px) return false;
+    return true;
+}
+
+static bool testBlurGallerySpinAndPath() {
+    // 1. Spin Blur: vertical stripe blurs inside the ellipse, stays untouched outside
+    Work sp = makeWork(48, 48, 0, 0, 0, 1);
+    for (int y = 0; y < 48; ++y)
+        for (int x = 23; x <= 25; ++x)
+            sp.at(x, y)[0] = sp.at(x, y)[1] = sp.at(x, y)[2] = 1.0f;
+    Work spBefore = sp;
+    FxSpinPin pin;
+    pin.x = 0.5f; pin.y = 0.5f; pin.radiusX = 0.3f; pin.radiusY = 0.3f; pin.angle = 0.0f; pin.blurAngle = 45.0f;
+    fxSpinBlur(sp, {0, 0, 48, 48}, {pin});
+    // Pixel outside ellipse (24, 2) untouched
+    if (std::fabs(sp.at(24, 2)[0] - spBefore.at(24, 2)[0]) > 1e-5f) return false;
+    // Pixel inside ellipse near stripe (20, 15) picks up smeared white from rotation
+    if (!(sp.at(20, 15)[0] > 0.05f)) return false;
+
+    // 2. Path Blur: horizontal path blurs vertical line horizontally; taper reduces blur near end
+    Work pb = makeWork(48, 24, 0, 0, 0, 1);
+    for (int y = 0; y < 24; ++y) {
+        pb.at(12, y)[0] = pb.at(12, y)[1] = pb.at(12, y)[2] = 1.0f; // near start
+        pb.at(38, y)[0] = pb.at(38, y)[1] = pb.at(38, y)[2] = 1.0f; // near end
+    }
+    FxBlurPath path;
+    path.points = {{0.1f, 0.5f}, {0.9f, 0.5f}};
+    path.speed = 20.0f;
+    path.taper = 95.0f;
+    fxPathBlur(pb, {0, 0, 48, 24}, {path});
+    // Start line smeared wider -> peak lower than tapered end line
+    if (!(pb.at(12, 12)[0] < pb.at(38, 12)[0] - 0.1f)) return false;
+    if (!(pb.at(16, 12)[0] > 0.01f)) return false;
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -353,6 +435,8 @@ int runFilterSelfTests(int& totalOut) {
         {"Blur: Smart Blur Normal/EdgeOnly/OverlayEdge modes and edge preservation", testSmartBlurModesAndEdgePreservation},
         {"Blur: Lens Blur iris bokeh, specular boost, depth map/invert and noise", testLensBlurBokehHighlightsDepthAndNoise},
         {"Filters: FilterRecord defaults, dialog metadata and Last Filter dispatch", testFilterRecordDispatchAndLastFilter},
+        {"Blur Gallery: Field Blur, Iris Blur (multi-pin) and Tilt-Shift (NaN-safe)", testBlurGalleryFieldIrisTiltShift},
+        {"Blur Gallery: Spin Blur feathered ellipse and Path Blur tangent + taper", testBlurGallerySpinAndPath},
     };
     int failed = 0;
     for (const Test& t : tests) {

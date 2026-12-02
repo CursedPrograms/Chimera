@@ -81,6 +81,47 @@ void fxShapeBlur(Work& w, float radius, int shape);
 double fxShapeBlurSpanCount(float radius, int shape);
 void fxLensBlur(Work& w, const FxLensBlurSpec& spec);
 
+// ---------- Group 2: Blur Gallery (filter_blur_gallery.cpp) ----------
+// after PhotoCraft (crates/algo/src/gallery.rs)
+
+struct FxFieldPin {
+    float x = 0.5f;
+    float y = 0.5f;
+    float blur = 15.0f;
+};
+
+struct FxIrisPin {
+    float x = 0.5f;
+    float y = 0.5f;
+    float radiusX = 0.35f;
+    float radiusY = 0.25f;
+    float angle = 0.0f;
+    float roundness = 0.0f;  // 0..100
+    float feather = 0.5f;    // 0..0.999
+    float blur = 15.0f;      // 0..500
+};
+
+struct FxSpinPin {
+    float x = 0.5f;
+    float y = 0.5f;
+    float radiusX = 0.3f;
+    float radiusY = 0.3f;
+    float angle = 0.0f;      // -360..360
+    float blurAngle = 15.0f; // 0..360
+};
+
+struct FxBlurPath {
+    std::vector<std::pair<float, float>> points;
+    float speed = 50.0f;     // 0..500
+    float taper = 0.0f;      // 0..100
+};
+
+void fxFieldBlur(Work& w, FxBox b, const std::vector<FxFieldPin>& pins);
+void fxIrisBlur(Work& w, FxBox b, const std::vector<FxIrisPin>& pins);
+void fxTiltShift(Work& w, FxBox b, float blur, float cx, float cy, float angle, float focus, float transition);
+void fxSpinBlur(Work& w, FxBox b, const std::vector<FxSpinPin>& pins);
+void fxPathBlur(Work& w, FxBox b, const std::vector<FxBlurPath>& paths);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);

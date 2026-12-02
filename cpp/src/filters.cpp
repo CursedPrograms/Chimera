@@ -64,6 +64,53 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pb[0] = false;   // invert depth
         r.pb[1] = false;   // monochromatic noise
     }
+    // ---- Blur Gallery ----
+    else if (id == "filter.blurGallery.fieldBlur") {
+        // extraF stores [x, y, blur] triplets per pin
+        r.label = "Field Blur";
+        r.extraF = {0.5f, 0.5f, 15.0f};
+        r.pi[0] = 0; // selected pin index
+    }
+    else if (id == "filter.blurGallery.irisBlur") {
+        r.label = "Iris Blur";
+        r.pf[0] = 15.0f;  // blur (0..500)
+        r.pf[1] = 0.5f;   // centerX
+        r.pf[2] = 0.5f;   // centerY
+        r.pf[3] = 0.35f;  // radiusX
+        r.pf[4] = 0.25f;  // radiusY
+        r.pf[5] = 0.0f;   // angle (-180..180)
+        r.pf[6] = 0.0f;   // roundness (0..100)
+        r.pf[7] = 0.5f;   // feather (0..0.99)
+    }
+    else if (id == "filter.blurGallery.tiltShift") {
+        r.label = "Tilt-Shift";
+        r.pf[0] = 15.0f;  // blur (0..500)
+        r.pf[1] = 0.5f;   // centerX
+        r.pf[2] = 0.5f;   // centerY
+        r.pf[3] = 0.0f;   // angle (-180..180)
+        r.pf[4] = 0.1f;   // focus (0..2)
+        r.pf[5] = 0.15f;  // transition (0.001..2)
+    }
+    else if (id == "filter.blurGallery.pathBlur") {
+        r.label = "Path Blur";
+        r.pf[0] = 50.0f;  // speed (0..500)
+        r.pf[1] = 0.0f;   // taper (0..100)
+        r.pf[2] = 0.2f;   // startX
+        r.pf[3] = 0.5f;   // startY
+        r.pf[4] = 0.5f;   // midX
+        r.pf[5] = 0.5f;   // midY
+        r.pf[6] = 0.8f;   // endX
+        r.pf[7] = 0.5f;   // endY
+    }
+    else if (id == "filter.blurGallery.spinBlur") {
+        r.label = "Spin Blur";
+        r.pf[0] = 15.0f;  // blurAngle (0..360)
+        r.pf[1] = 0.5f;   // centerX
+        r.pf[2] = 0.5f;   // centerY
+        r.pf[3] = 0.3f;   // radiusX
+        r.pf[4] = 0.3f;   // radiusY
+        r.pf[5] = 0.0f;   // angle (-360..360)
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -143,6 +190,39 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
             }
         }
         fxLensBlur(w, sp);
+        return true;
+    }
+
+    // ---- Blur Gallery ----
+    if (id == "filter.blurGallery.fieldBlur") {
+        std::vector<FxFieldPin> pins;
+        for (size_t i = 0; i + 2 < r.extraF.size(); i += 3) {
+            pins.push_back({r.extraF[i], r.extraF[i + 1], r.extraF[i + 2]});
+        }
+        if (pins.empty()) pins.push_back({0.5f, 0.5f, 15.0f});
+        fxFieldBlur(w, b, pins);
+        return true;
+    }
+    if (id == "filter.blurGallery.irisBlur") {
+        FxIrisPin pin{r.pf[1], r.pf[2], r.pf[3], r.pf[4], r.pf[5], r.pf[6], r.pf[7], r.pf[0]};
+        fxIrisBlur(w, b, {pin});
+        return true;
+    }
+    if (id == "filter.blurGallery.tiltShift") {
+        fxTiltShift(w, b, r.pf[0], r.pf[1], r.pf[2], r.pf[3], r.pf[4], r.pf[5]);
+        return true;
+    }
+    if (id == "filter.blurGallery.pathBlur") {
+        FxBlurPath bp;
+        bp.points = {{r.pf[2], r.pf[3]}, {r.pf[4], r.pf[5]}, {r.pf[6], r.pf[7]}};
+        bp.speed = r.pf[0];
+        bp.taper = r.pf[1];
+        fxPathBlur(w, b, {bp});
+        return true;
+    }
+    if (id == "filter.blurGallery.spinBlur") {
+        FxSpinPin pin{r.pf[1], r.pf[2], r.pf[3], r.pf[4], r.pf[5], r.pf[0]};
+        fxSpinBlur(w, b, {pin});
         return true;
     }
 
@@ -230,6 +310,100 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
             r.pi[3] = (int)(SDL_GetTicks() * 2654435761u >> 8);
             ch = true;
         }
+    }
+    // ---- Blur Gallery ----
+    else if (id == "filter.blurGallery.fieldBlur") {
+        if (r.extraF.size() < 3) r.extraF = {0.5f, 0.5f, 15.0f};
+        const int nPins = (int)(r.extraF.size() / 3);
+        r.pi[0] = std::clamp(r.pi[0], 0, nPins - 1);
+        if (ImGui::Button("Add Pin") && nPins < 16) {
+            r.extraF.push_back(std::clamp(0.2f + 0.15f * nPins, 0.1f, 0.9f));
+            r.extraF.push_back(0.5f);
+            r.extraF.push_back(0.0f);
+            r.pi[0] = nPins;
+            ch = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Remove Pin") && nPins > 1) {
+            r.extraF.erase(r.extraF.begin() + r.pi[0] * 3, r.extraF.begin() + r.pi[0] * 3 + 3);
+            r.pi[0] = std::clamp(r.pi[0], 0, (int)(r.extraF.size() / 3) - 1);
+            ch = true;
+        }
+        const int curPins = (int)(r.extraF.size() / 3);
+        if (curPins > 1) {
+            ImGui::SliderInt("Active Pin", &r.pi[0], 0, curPins - 1);
+        }
+        const size_t base = (size_t)std::clamp(r.pi[0], 0, curPins - 1) * 3;
+        ImGui::SliderFloat("Blur (px)", &r.extraF[base + 2], 0.0f, 500.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Pin X", &r.extraF[base + 0], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Pin Y", &r.extraF[base + 1], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.blurGallery.irisBlur") {
+        ImGui::SliderFloat("Blur (px)", &r.pf[0], 0.0f, 500.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Center X", &r.pf[1], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Center Y", &r.pf[2], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Radius X", &r.pf[3], 0.01f, 1.5f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Radius Y", &r.pf[4], 0.01f, 1.5f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Angle", &r.pf[5], -180.0f, 180.0f, "%.0f deg");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Roundness", &r.pf[6], 0.0f, 100.0f, "%.0f%%");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Feather", &r.pf[7], 0.0f, 0.99f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.blurGallery.tiltShift") {
+        ImGui::SliderFloat("Blur (px)", &r.pf[0], 0.0f, 500.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Center X", &r.pf[1], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Center Y", &r.pf[2], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Angle", &r.pf[3], -180.0f, 180.0f, "%.0f deg");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Focus Band", &r.pf[4], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Transition", &r.pf[5], 0.01f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.blurGallery.pathBlur") {
+        ImGui::SliderFloat("Speed (px)", &r.pf[0], 0.0f, 500.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Taper (%)", &r.pf[1], 0.0f, 100.0f, "%.0f%%");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Start X", &r.pf[2], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Start Y", &r.pf[3], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Mid X", &r.pf[4], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Mid Y", &r.pf[5], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("End X", &r.pf[6], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("End Y", &r.pf[7], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.blurGallery.spinBlur") {
+        ImGui::SliderFloat("Blur Angle", &r.pf[0], 0.0f, 360.0f, "%.0f deg");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Center X", &r.pf[1], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Center Y", &r.pf[2], 0.0f, 1.0f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Radius X", &r.pf[3], 0.01f, 1.5f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Radius Y", &r.pf[4], 0.01f, 1.5f, "%.2f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Ellipse Angle", &r.pf[5], -180.0f, 180.0f, "%.0f deg");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
     }
 
     return ch;

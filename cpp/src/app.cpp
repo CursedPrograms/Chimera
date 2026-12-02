@@ -12304,6 +12304,14 @@ static void menus() {
             if (item("Surface Blur...")) openFilterDlg("filter.blur.surfaceBlur");
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("Blur Gallery")) {
+            if (item("Field Blur...")) openFilterDlg("filter.blurGallery.fieldBlur");
+            if (item("Iris Blur...")) openFilterDlg("filter.blurGallery.irisBlur");
+            if (item("Tilt-Shift...")) openFilterDlg("filter.blurGallery.tiltShift");
+            if (item("Path Blur...")) openFilterDlg("filter.blurGallery.pathBlur");
+            if (item("Spin Blur...")) openFilterDlg("filter.blurGallery.spinBlur");
+            ImGui::EndMenu();
+        }
         if (ImGui::BeginMenu("Distort")) {
             if (item("Pinch...")) openDlg(D_PINCH);
             if (item("Polar Coordinates...")) openDlg(D_POLAR);
