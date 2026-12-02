@@ -1,0 +1,236 @@
+// Chimera - Unified FilterRecord defaults, dispatcher, and ImGui dialog controls.
+// Keeps every PhotoCraft filter's parameters, live preview, Last Filter (Ctrl+F),
+// and Smart Filters driven from one table.
+#include "filters.h"
+#include "doc.h"
+#include <SDL.h>
+#include <imgui.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]) {
+    FilterRecord r;
+    r.id = id;
+    if (fg) std::memcpy(r.fg, fg, 3);
+    if (bg) std::memcpy(r.bg, bg, 3);
+
+    // ---- Blur ----
+    if (id == "filter.blur.average") { r.label = "Average"; }
+    else if (id == "filter.blur.blur") { r.label = "Blur"; }
+    else if (id == "filter.blur.blurMore") { r.label = "Blur More"; }
+    else if (id == "filter.blur.boxBlur") { r.label = "Box Blur"; r.pf[0] = 6.0f; }
+    else if (id == "filter.blur.gaussianBlur") { r.label = "Gaussian Blur"; r.pf[0] = 4.0f; }
+    else if (id == "filter.blur.motionBlur") { r.label = "Motion Blur"; r.pf[0] = 0.0f; r.pf[1] = 10.0f; }
+    else if (id == "filter.blur.radialBlur") {
+        r.label = "Radial Blur";
+        r.pf[0] = 10.0f; r.pi[0] = 0; r.pi[1] = 1; r.pf[1] = 0.5f; r.pf[2] = 0.5f;
+    }
+    else if (id == "filter.blur.surfaceBlur") {
+        // PhotoCraft defaults: radius=5 (1..100), threshold=15 (2..255)
+        r.label = "Surface Blur";
+        r.pf[0] = 5.0f;
+        r.pf[1] = 15.0f;
+    }
+    else if (id == "filter.blur.smartBlur") {
+        // PhotoCraft defaults: radius=3 (0.1..100), threshold=25 (0.1..100), quality=high(2), mode=normal(0)
+        r.label = "Smart Blur";
+        r.pf[0] = 3.0f;
+        r.pf[1] = 25.0f;
+        r.pi[0] = FX_BLUR_HIGH;
+        r.pi[1] = FX_SMART_NORMAL;
+    }
+    else if (id == "filter.blur.shapeBlur") {
+        // PhotoCraft defaults: radius=10 (5..1000), shape=circle(0)
+        r.label = "Shape Blur";
+        r.pf[0] = 10.0f;
+        r.pi[0] = FX_SHAPE_CIRCLE;
+    }
+    else if (id == "filter.blur.lensBlur") {
+        // PhotoCraft defaults: radius=15, blades=6 (index 3), curvature=0, rotation=0,
+        // depth=none(0), focal=0, invert=false, brightness=0, threshold=255, noise=0, uniform(0), mono=false
+        r.label = "Lens Blur";
+        r.pf[0] = 15.0f;   // radius
+        r.pf[1] = 0.0f;    // curvature
+        r.pf[2] = 0.0f;    // rotation
+        r.pf[3] = 0.0f;    // focal distance
+        r.pf[4] = 0.0f;    // specular brightness
+        r.pf[5] = 255.0f;  // specular threshold
+        r.pf[6] = 0.0f;    // noise amount
+        r.pi[0] = 3;       // iris blades index: 0=3..5=8 (3 -> hexagon=6)
+        r.pi[1] = FX_DEPTH_NONE;
+        r.pi[2] = 0;       // distribution: 0=uniform, 1=gaussian
+        r.pi[3] = 1;       // seed
+        r.pb[0] = false;   // invert depth
+        r.pb[1] = false;   // monochromatic noise
+    }
+    // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
+    else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
+    else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
+    else if (id == "filter.distort.spherize") { r.label = "Spherize"; r.pf[0] = 100.0f; r.pi[0] = 0; }
+    else if (id == "filter.distort.wave") {
+        r.label = "Wave";
+        r.pi[0] = 5; r.pf[0] = 10.0f; r.pf[1] = 120.0f; r.pf[2] = 5.0f; r.pf[3] = 35.0f; r.pi[1] = 0; r.pi[2] = 1;
+    }
+    else if (id == "filter.distort.ripple") { r.label = "Ripple"; r.pf[0] = 100.0f; r.pi[0] = 1; }
+    else if (id == "filter.distort.polarCoordinates") { r.label = "Polar Coordinates"; r.pi[0] = 0; }
+    else if (id == "filter.noise.addNoise") { r.label = "Add Noise"; r.pf[0] = 12.5f; r.pb[0] = false; r.pb[1] = false; r.pi[0] = 1234; }
+    else if (id == "filter.noise.median") { r.label = "Median"; r.pi[0] = 2; }
+    else if (id == "filter.pixelate.crystallize") { r.label = "Crystallize"; r.pf[0] = 10.0f; r.pi[0] = 1; }
+    else if (id == "filter.pixelate.mosaic") { r.label = "Mosaic"; r.pf[0] = 10.0f; }
+    else if (id == "filter.pixelate.pointillize") { r.label = "Pointillize"; r.pf[0] = 6.0f; r.pi[0] = 1; }
+    else if (id == "filter.render.clouds") { r.label = "Clouds"; r.pi[0] = 1; }
+    else if (id == "filter.render.differenceClouds") { r.label = "Difference Clouds"; r.pi[0] = 1; }
+    else if (id == "filter.sharpen.unsharpMask") { r.label = "Unsharp Mask"; r.pf[0] = 100.0f; r.pf[1] = 2.0f; r.pf[2] = 0.0f; }
+    else if (id == "filter.stylize.emboss") { r.label = "Emboss"; r.pf[0] = 135.0f; r.pf[1] = 3.0f; r.pf[2] = 100.0f; }
+    else if (id == "filter.stylize.findEdges") { r.label = "Find Edges"; }
+    else if (id == "filter.stylize.solarize") { r.label = "Solarize"; }
+    else if (id == "filter.other.highPass") { r.label = "High Pass"; r.pf[0] = 10.0f; }
+
+    return r;
+}
+
+bool filterHasDialog(const std::string& id) {
+    if (id == "filter.blur.average" || id == "filter.blur.blur" || id == "filter.blur.blurMore" ||
+        id == "filter.render.clouds" || id == "filter.render.differenceClouds" ||
+        id == "filter.stylize.findEdges" || id == "filter.stylize.solarize" ||
+        id == "filter.noise.despeckle" || id == "filter.pixelate.facet" || id == "filter.pixelate.fragment" ||
+        id == "filter.sharpen.sharpen" || id == "filter.sharpen.sharpenEdges" || id == "filter.sharpen.sharpenMore" ||
+        id == "filter.video.ntscColors") {
+        return false;
+    }
+    return !id.empty();
+}
+
+bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) {
+    const std::string& id = r.id;
+    // ---- Blur ----
+    if (id == "filter.blur.average") {
+        Doc tmp = doc;
+        filterAverage(tmp, w);
+        return true;
+    }
+    if (id == "filter.blur.blur") { fxBlur(w); return true; }
+    if (id == "filter.blur.blurMore") { fxBlurMore(w); return true; }
+    if (id == "filter.blur.boxBlur") { filterBoxBlur(w, std::max(1, (int)std::lround(r.pf[0]))); return true; }
+    if (id == "filter.blur.gaussianBlur") { fxGaussianBlurExact(w, r.pf[0]); return true; }
+    if (id == "filter.blur.motionBlur") { fxMotionBlur(w, r.pf[0], r.pf[1]); return true; }
+    if (id == "filter.blur.radialBlur") { fxRadialBlur(w, b, r.pf[0], r.pi[0] == 1, r.pi[1], r.pf[1], r.pf[2]); return true; }
+    if (id == "filter.blur.surfaceBlur") { fxSurfaceBlur(w, r.pf[0], r.pf[1]); return true; }
+    if (id == "filter.blur.smartBlur") { fxSmartBlur(w, r.pf[0], r.pf[1], r.pi[0], r.pi[1]); return true; }
+    if (id == "filter.blur.shapeBlur") { fxShapeBlur(w, r.pf[0], r.pi[0]); return true; }
+    if (id == "filter.blur.lensBlur") {
+        FxLensBlurSpec sp;
+        sp.radius = r.pf[0];
+        sp.curvature = r.pf[1];
+        sp.rotation = r.pf[2];
+        sp.focal = r.pf[3];
+        sp.brightness = r.pf[4];
+        sp.threshold = r.pf[5];
+        sp.noise = r.pf[6];
+        sp.blades = 3 + std::clamp(r.pi[0], 0, 5);
+        sp.depth = r.pi[1];
+        sp.gaussianNoise = r.pi[2] == 1;
+        sp.seed = (uint32_t)r.pi[3];
+        sp.invert = r.pb[0];
+        sp.mono = r.pb[1];
+        if (sp.depth == FX_DEPTH_LAYER_MASK && !doc.layers.empty() && doc.active >= 0 && doc.active < (int)doc.layers.size()) {
+            const Layer& lay = doc.layers[doc.active];
+            if (lay.hasMask && !lay.mask.empty()) {
+                sp.maskData = &lay.mask;
+                sp.maskW = lay.img.w;
+                sp.maskH = lay.img.h;
+            }
+        }
+        fxLensBlur(w, sp);
+        return true;
+    }
+
+    // ---- Existing filters ----
+    if (id == "filter.distort.twirl") { fxTwirl(w, b, r.pf[0]); return true; }
+    if (id == "filter.distort.pinch") { fxPinch(w, b, r.pf[0]); return true; }
+    if (id == "filter.distort.spherize") { fxSpherize(w, b, r.pf[0], r.pi[0]); return true; }
+    if (id == "filter.distort.wave") { fxWave(w, b, r.pi[0], r.pf[0], r.pf[1], r.pf[2], r.pf[3], r.pi[1], (unsigned)r.pi[2]); return true; }
+    if (id == "filter.distort.ripple") { fxRipple(w, b, r.pf[0], r.pi[0]); return true; }
+    if (id == "filter.distort.polarCoordinates") { fxPolar(w, b, r.pi[0] == 0); return true; }
+    if (id == "filter.noise.addNoise") { filterAddNoise(w, r.pf[0], r.pb[0], r.pb[1], (unsigned)r.pi[0]); return true; }
+    if (id == "filter.noise.median") { fxMedian(w, r.pi[0]); return true; }
+    if (id == "filter.pixelate.crystallize") { fxCrystallize(w, b, r.pf[0], (unsigned)r.pi[0]); return true; }
+    if (id == "filter.pixelate.mosaic") { fxMosaic(w, b, r.pf[0]); return true; }
+    if (id == "filter.pixelate.pointillize") { fxPointillize(w, b, r.pf[0], (unsigned)r.pi[0], r.bg); return true; }
+    if (id == "filter.render.clouds") { fxClouds(w, b, r.fg, r.bg, (unsigned)r.pi[0], false); return true; }
+    if (id == "filter.render.differenceClouds") { fxClouds(w, b, r.fg, r.bg, (unsigned)r.pi[0], true); return true; }
+    if (id == "filter.sharpen.unsharpMask") { fxUnsharp(w, r.pf[0], r.pf[1], r.pf[2]); return true; }
+    if (id == "filter.stylize.emboss") { fxEmboss(w, r.pf[0], r.pf[1], r.pf[2]); return true; }
+    if (id == "filter.stylize.findEdges") { fxFindEdges(w); return true; }
+    if (id == "filter.stylize.solarize") { fxSolarize(w); return true; }
+    if (id == "filter.other.highPass") { fxHighPass(w, r.pf[0]); return true; }
+
+    return false;
+}
+
+bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
+    bool ch = false;
+    const std::string& id = r.id;
+
+    if (id == "filter.blur.surfaceBlur") {
+        ImGui::SliderFloat("Radius (px)", &r.pf[0], 1.0f, 100.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Threshold (levels)", &r.pf[1], 2.0f, 255.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.blur.smartBlur") {
+        ImGui::SliderFloat("Radius (px)", &r.pf[0], 0.1f, 100.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Threshold", &r.pf[1], 0.1f, 100.0f, "%.1f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* quals[] = {"Low", "Medium", "High"};
+        ch |= ImGui::Combo("Quality", &r.pi[0], quals, 3);
+        const char* modes[] = {"Normal", "Edge Only", "Overlay Edge"};
+        ch |= ImGui::Combo("Mode", &r.pi[1], modes, 3);
+    }
+    else if (id == "filter.blur.shapeBlur") {
+        ImGui::SliderFloat("Radius (px)", &r.pf[0], 5.0f, 1000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* shapes[] = {"Circle", "Ring", "Square", "Diamond", "Triangle", "Hexagon", "Star", "Heart", "Cross"};
+        ch |= ImGui::Combo("Shape", &r.pi[0], shapes, 9);
+    }
+    else if (id == "filter.blur.lensBlur") {
+        ImGui::SeparatorText("Depth Map");
+        const bool hasMask = !doc.layers.empty() && doc.active >= 0 && doc.active < (int)doc.layers.size() && doc.layers[doc.active].hasMask;
+        const char* depths[] = {"None", "Transparency", "Layer Mask"};
+        ch |= ImGui::Combo("Source", &r.pi[1], depths, hasMask ? 3 : 2);
+        if (r.pi[1] != FX_DEPTH_NONE) {
+            ImGui::SliderFloat("Blur Focal Distance", &r.pf[3], 0.0f, 255.0f, "%.0f");
+            ch |= ImGui::IsItemDeactivatedAfterEdit();
+            ch |= ImGui::Checkbox("Invert Depth", &r.pb[0]);
+        }
+        ImGui::SeparatorText("Iris");
+        const char* shapes[] = {"Triangle (3)", "Square (4)", "Pentagon (5)", "Hexagon (6)", "Heptagon (7)", "Octagon (8)"};
+        ch |= ImGui::Combo("Shape", &r.pi[0], shapes, 6);
+        ImGui::SliderFloat("Radius (px)", &r.pf[0], 0.0f, 100.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Blade Curvature", &r.pf[1], 0.0f, 100.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Rotation", &r.pf[2], 0.0f, 360.0f, "%.0f deg");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SeparatorText("Specular Highlights");
+        ImGui::SliderFloat("Brightness", &r.pf[4], 0.0f, 100.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Threshold", &r.pf[5], 0.0f, 255.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SeparatorText("Noise");
+        ImGui::SliderFloat("Amount", &r.pf[6], 0.0f, 100.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ch |= ImGui::RadioButton("Uniform", &r.pi[2], 0);
+        ImGui::SameLine();
+        ch |= ImGui::RadioButton("Gaussian", &r.pi[2], 1);
+        ch |= ImGui::Checkbox("Monochromatic", &r.pb[1]);
+        if (r.pf[6] > 0.0f && ImGui::Button("Randomize")) {
+            r.pi[3] = (int)(SDL_GetTicks() * 2654435761u >> 8);
+            ch = true;
+        }
+    }
+
+    return ch;
+}

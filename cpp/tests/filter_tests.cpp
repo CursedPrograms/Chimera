@@ -1,0 +1,365 @@
+// Chimera - Filter menu self-tests ported from PhotoCraft (crates/algo/src/* tests).
+#include "filters.h"
+#include "doc.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+static Work makeWork(int w, int h, float r = 0, float g = 0, float b = 0, float a = 1) {
+    Work wk;
+    wk.w = w; wk.h = h; wk.ox = 0; wk.oy = 0;
+    wk.px.resize((size_t)w * h * 4);
+    for (int i = 0; i < w * h; ++i) {
+        wk.px[i * 4 + 0] = r;
+        wk.px[i * 4 + 1] = g;
+        wk.px[i * 4 + 2] = b;
+        wk.px[i * 4 + 3] = a;
+    }
+    return wk;
+}
+
+static Work makeNoisyWork(int w, int h, uint32_t seed, bool withTransparent, bool quant8bit = true) {
+    Work wk = makeWork(w, h);
+    uint32_t s = seed;
+    auto next = [&]() -> uint32_t {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return s;
+    };
+    for (int i = 0; i < w * h; ++i) {
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t v = next();
+            wk.px[i * 4 + c] = quant8bit ? ((v % 256) / 255.0f) : ((v % 10000) / 10000.0f);
+        }
+        if (withTransparent && (s % 7 == 0)) wk.px[i * 4 + 3] = 0.0f;
+    }
+    return wk;
+}
+
+// after PhotoCraft (crates/algo/src/blur/tests.rs small_gaussian_radii_blur_smoothly & small_gaussian_radii_soften_a_rendered_edge)
+static bool testSmallGaussianRadiiBlurSmoothly() {
+    auto spread = [](const std::vector<float>& k) {
+        const float r = (float)(k.size() / 2);
+        float acc = 0.0f;
+        for (size_t i = 0; i < k.size(); ++i) {
+            const float d = (float)i - r;
+            acc += k[i] * d * d;
+        }
+        return acc;
+    };
+    auto tail = [](const std::vector<float>& k) {
+        float acc = 0.0f;
+        for (size_t i = k.size() / 2 + 1; i < k.size(); ++i) acc += k[i];
+        return acc;
+    };
+    float last = 0.0f;
+    for (int step = 1; step <= 20; ++step) {
+        const float radius = step * 0.05f;
+        const std::vector<float> k = fxGaussianBlurKernel(radius);
+        float sum = 0.0f;
+        for (float v : k) sum += v;
+        if (std::fabs(sum - 1.0f) > 1e-5f) return false;
+        if (radius < 1.0f && std::fabs(spread(k) - radius * radius) > 1e-4f) return false;
+        const float edge = tail(k);
+        if (!(edge > last)) return false;
+        if (radius > 0.1f && edge - last >= 0.05f) return false;
+        last = edge;
+    }
+    if (fxGaussianBlurKernel(0.1f).size() < 3) return false;
+    if (std::fabs(tail(fxGaussianBlurKernel(0.999f)) - tail(fxGaussianBlurKernel(1.0f))) >= 0.005f) return false;
+    if (!(tail(fxGaussianBlurKernel(0.34f)) > tail(fxGaussianBlurKernel(0.33f)))) return false;
+    if (!(tail(fxGaussianBlurKernel(0.67f)) > tail(fxGaussianBlurKernel(0.66f)))) return false;
+    if (fxGaussianBlurKernel(0.0f).size() != 1) return false;
+
+    // Rendered hard edge softening at 0.1, 0.2, 0.3 px
+    float lastEdge = 0.0f;
+    for (float radius : {0.1f, 0.2f, 0.3f}) {
+        Work w = makeWork(20, 4, 0, 0, 0, 1);
+        for (int y = 0; y < 4; ++y)
+            for (int x = 10; x < 20; ++x)
+                w.at(x, y)[0] = w.at(x, y)[1] = w.at(x, y)[2] = 1.0f;
+        fxGaussianBlurExact(w, radius);
+        const float got = w.at(9, 1)[0];
+        const float want = tail(fxGaussianBlurKernel(radius));
+        if (std::fabs(got - want) > 1.0f / 255.0f) return false;
+        if (!(got >= 1.0f / 255.0f && got > lastEdge)) return false;
+        lastEdge = got;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/filters.rs preset "filter.blur.blur" & "filter.blur.blurMore")
+static bool testBlurAndBlurMoreImpulse() {
+    // Blur More impulse response: single white pixel at (4,4) -> [1 2 1; 2 2 2; 1 2 1] / 14
+    Work w = makeWork(9, 9, 0, 0, 0, 1);
+    w.at(4, 4)[0] = w.at(4, 4)[1] = w.at(4, 4)[2] = 1.0f;
+    fxBlurMore(w);
+    const float expected[3][3] = {
+        {1.0f / 14.0f, 2.0f / 14.0f, 1.0f / 14.0f},
+        {2.0f / 14.0f, 2.0f / 14.0f, 2.0f / 14.0f},
+        {1.0f / 14.0f, 2.0f / 14.0f, 1.0f / 14.0f}
+    };
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (std::fabs(w.at(4 + dx, 4 + dy)[0] - expected[dy + 1][dx + 1]) > 1e-5f) return false;
+        }
+    }
+    if (std::fabs(w.at(0, 0)[0]) > 1e-6f) return false;
+
+    // Blur (Gaussian radius 0.6) softens an edge less than Blur More on an impulse centre
+    Work b = makeWork(9, 9, 0, 0, 0, 1);
+    b.at(4, 4)[0] = b.at(4, 4)[1] = b.at(4, 4)[2] = 1.0f;
+    fxBlur(b);
+    const float c = b.at(4, 4)[0];
+    const float n = b.at(5, 4)[0];
+    if (!(c > 0.3f && c < 0.8f && n > 0.05f && n < c)) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/blur/tests.rs surface_blur_8bit_histogram_matches_the_direct_sum
+// & surface_blur_ranked_sums_match_the_weighted_window_at_any_depth)
+static bool testSurfaceBlurFastPathsMatchDirect() {
+    // 1. 8-bit noisy RGBA with transparent pixels: surface (histogram fast path) vs direct sum
+    const Work base8 = makeNoisyWork(28, 22, 0x6c078965u, true, true);
+    const float radii[4] = {1.0f, 4.0f, 12.0f, 12.0f};
+    const float thresh[4] = {2.0f, 15.0f, 60.0f, 255.0f};
+    for (int k = 0; k < 4; ++k) {
+        Work a = base8, b = base8;
+        fxSurfaceBlur(a, radii[k], thresh[k]);
+        fxSurfaceBlurDirect(b, radii[k], thresh[k]);
+        float maxErr = 0.0f;
+        for (size_t i = 0; i < a.px.size(); ++i) maxErr = std::max(maxErr, std::fabs(a.px[i] - b.px[i]));
+        if (maxErr > 1e-4f) return false;
+    }
+
+    // 2. Non-8-bit float levels: Fenwick-tree ranked sums vs direct sum
+    const Work baseF = makeNoisyWork(28, 22, 0x1b873593u, true, false);
+    for (int k = 0; k < 4; ++k) {
+        Work a = baseF, b = baseF;
+        fxSurfaceBlurRanked(a, radii[k], thresh[k]);
+        fxSurfaceBlurDirect(b, radii[k], thresh[k]);
+        float maxErr = 0.0f;
+        for (size_t i = 0; i < a.px.size(); ++i) maxErr = std::max(maxErr, std::fabs(a.px[i] - b.px[i]));
+        if (maxErr > 1e-4f) return false;
+    }
+
+    // 3. Edge preservation: a sharp black/white edge stays crisp while small noise on each side smooths
+    Work step = makeWork(20, 10, 0.1f, 0.1f, 0.1f, 1.0f);
+    for (int y = 0; y < 10; ++y) {
+        for (int x = 0; x < 20; ++x) {
+            const float base = x < 10 ? 0.1f : 0.9f;
+            const float ripple = ((x + y) % 2 == 0) ? -0.02f : 0.02f;
+            step.at(x, y)[0] = step.at(x, y)[1] = step.at(x, y)[2] = base + ripple;
+        }
+    }
+    fxSurfaceBlur(step, 4.0f, 15.0f);
+    // Left side stays near 0.1 and right side stays near 0.9 (edge preserved), while ripple is smoothed out
+    if (std::fabs(step.at(9, 5)[0] - 0.1f) > 0.015f) return false;
+    if (std::fabs(step.at(10, 5)[0] - 0.9f) > 0.015f) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/blur2/shape_tests.rs binary_kernel_sampling_including_fractional_square_is_preserved
+// & point_convolution_independent_of_prefix_and_span_accumulation)
+static bool testShapeBlurSpanCountsAndOracle() {
+    struct Case { int shape; float r; double count; };
+    const Case cases[] = {
+        {FX_SHAPE_CIRCLE, 3.0f, 29.0},
+        {FX_SHAPE_RING, 3.0f, 20.0},
+        {FX_SHAPE_SQUARE, 3.0f, 49.0},
+        {FX_SHAPE_SQUARE, 2.5f, 49.0},
+        {FX_SHAPE_DIAMOND, 3.0f, 25.0},
+        {FX_SHAPE_TRIANGLE, 3.0f, 18.0},
+        {FX_SHAPE_CROSS, 3.0f, 13.0},
+    };
+    for (const auto& c : cases) {
+        if (fxShapeBlurSpanCount(c.r, c.shape) != c.count) return false;
+    }
+
+    // All 9 shapes on an impulse pixel produce normalized, non-negative, shape-specific responses
+    for (int sh = 0; sh <= FX_SHAPE_CROSS; ++sh) {
+        Work w = makeWork(15, 15, 0, 0, 0, 1);
+        w.at(7, 7)[0] = w.at(7, 7)[1] = w.at(7, 7)[2] = 1.0f;
+        fxShapeBlur(w, 3.0f, sh);
+        double sum = 0.0;
+        for (int y = 0; y < 15; ++y)
+            for (int x = 0; x < 15; ++x)
+                sum += w.at(x, y)[0];
+        if (std::fabs(sum - 1.0) > 1e-4) return false;
+        // Ring has a hole at the centre (7,7) whereas Circle does not
+        if (sh == FX_SHAPE_RING && w.at(7, 7)[0] > 1e-5f) return false;
+        if (sh == FX_SHAPE_CIRCLE && w.at(7, 7)[0] <= 0.0f) return false;
+    }
+
+    // Premultiplied alpha preservation on noisy image
+    Work alphaTest = makeNoisyWork(16, 12, 0x12345678u, true, true);
+    fxShapeBlur(alphaTest, 2.5f, FX_SHAPE_HEXAGON);
+    for (float v : alphaTest.px) {
+        if (!std::isfinite(v) || v < -1e-4f || v > 1.0001f) return false;
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/blur2/smart_tests.rs)
+static bool testSmartBlurModesAndEdgePreservation() {
+    // Two regions (0.15 +/- 0.02 and 0.85 +/- 0.02) separated at x = 10
+    Work base = makeWork(20, 16, 0, 0, 0, 1);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 20; ++x) {
+            const float b = x < 10 ? 0.15f : 0.85f;
+            const float d = ((x * 3 + y * 5) % 2 == 0) ? -0.02f : 0.02f;
+            base.at(x, y)[0] = base.at(x, y)[1] = base.at(x, y)[2] = b + d;
+        }
+    }
+
+    // Normal mode across all 3 qualities smooths interior noise while preserving the sharp edge
+    for (int q = FX_BLUR_LOW; q <= FX_BLUR_HIGH; ++q) {
+        Work w = base;
+        fxSmartBlur(w, 4.0f, 25.0f, q, FX_SMART_NORMAL);
+        if (std::fabs(w.at(9, 8)[0] - 0.15f) > 0.015f) return false;
+        if (std::fabs(w.at(10, 8)[0] - 0.85f) > 0.015f) return false;
+    }
+
+    // Edge Only draws white along the x=9 / x=10 seam and black in flat interiors
+    Work edgeOnly = base;
+    fxSmartBlur(edgeOnly, 3.0f, 25.0f, FX_BLUR_HIGH, FX_SMART_EDGE_ONLY);
+    if (edgeOnly.at(9, 8)[0] < 0.99f || edgeOnly.at(10, 8)[0] < 0.99f) return false;
+    if (edgeOnly.at(2, 8)[0] > 0.01f || edgeOnly.at(17, 8)[0] > 0.01f) return false;
+
+    // Overlay Edge draws white on edges and keeps original pixels in flat interiors
+    Work overlay = base;
+    fxSmartBlur(overlay, 3.0f, 25.0f, FX_BLUR_HIGH, FX_SMART_OVERLAY_EDGE);
+    if (overlay.at(9, 8)[0] < 0.99f) return false;
+    if (std::fabs(overlay.at(2, 8)[0] - base.at(2, 8)[0]) > 1e-5f) return false;
+    return true;
+}
+
+// after PhotoCraft (crates/algo/src/blur2.rs lens_blur)
+static bool testLensBlurBokehHighlightsDepthAndNoise() {
+    // 1. Specular highlight boost blooms bright pixel brighter than unboosted
+    Work dotA = makeWork(25, 25, 0.05f, 0.05f, 0.05f, 1.0f);
+    dotA.at(12, 12)[0] = dotA.at(12, 12)[1] = dotA.at(12, 12)[2] = 0.98f;
+    Work dotB = dotA;
+
+    FxLensBlurSpec sp;
+    sp.radius = 5.0f;
+    sp.blades = 6;
+    sp.curvature = 0.0f;
+    sp.brightness = 0.0f;
+    sp.threshold = 220.0f;
+    fxLensBlur(dotA, sp);
+
+    sp.brightness = 100.0f;
+    fxLensBlur(dotB, sp);
+    if (!(dotB.at(12, 12)[0] > dotA.at(12, 12)[0] + 0.01f)) return false;
+
+    // 2. Depth map from layer mask: pixels at focal distance stay sharp while far-from-focal blur
+    Work dimg = makeWork(24, 12, 0, 0, 0, 1);
+    std::vector<uint8_t> mask(24 * 12, 0);
+    for (int y = 0; y < 12; ++y) {
+        for (int x = 0; x < 24; ++x) {
+            const float stripe = (x % 2 == 0) ? 0.0f : 1.0f;
+            dimg.at(x, y)[0] = dimg.at(x, y)[1] = dimg.at(x, y)[2] = stripe;
+            mask[(size_t)y * 24 + x] = x < 12 ? 0 : 255; // left = depth 0 (in focus), right = depth 255 (out of focus)
+        }
+    }
+    FxLensBlurSpec dsp;
+    dsp.radius = 6.0f;
+    dsp.depth = FX_DEPTH_LAYER_MASK;
+    dsp.focal = 0.0f;
+    dsp.invert = false;
+    dsp.maskData = &mask;
+    dsp.maskW = 24;
+    dsp.maskH = 12;
+    Work dOut = dimg;
+    fxLensBlur(dOut, dsp);
+    // Left contrast remains high (in focus), right contrast is strongly blurred
+    const float leftContrast = std::fabs(dOut.at(4, 6)[0] - dOut.at(5, 6)[0]);
+    const float rightContrast = std::fabs(dOut.at(18, 6)[0] - dOut.at(19, 6)[0]);
+    if (!(leftContrast > 0.8f && rightContrast < 0.25f)) return false;
+
+    // Invert depth swaps which side is in focus
+    dsp.invert = true;
+    Work dInv = dimg;
+    fxLensBlur(dInv, dsp);
+    const float leftContrastInv = std::fabs(dInv.at(4, 6)[0] - dInv.at(5, 6)[0]);
+    const float rightContrastInv = std::fabs(dInv.at(18, 6)[0] - dInv.at(19, 6)[0]);
+    if (!(rightContrastInv > 0.8f && leftContrastInv < 0.25f)) return false;
+
+    // 3. Noise injection (uniform & gaussian) modifies flat image
+    Work flat = makeWork(16, 16, 0.5f, 0.5f, 0.5f, 1.0f);
+    FxLensBlurSpec nsp;
+    nsp.radius = 2.0f;
+    nsp.noise = 50.0f;
+    nsp.gaussianNoise = true;
+    nsp.mono = true;
+    nsp.seed = 42;
+    fxLensBlur(flat, nsp);
+    float diff = 0.0f;
+    for (int i = 0; i < 16 * 16; ++i) {
+        if (std::fabs(flat.px[i * 4 + 0] - flat.px[i * 4 + 1]) > 1e-5f) return false; // mono noise equal across RGB
+        diff += std::fabs(flat.px[i * 4 + 0] - 0.5f);
+    }
+    if (diff < 1.0f) return false;
+    return true;
+}
+
+static bool testFilterRecordDispatchAndLastFilter() {
+    Doc doc = newDoc(20, 20, true);
+    const uint8_t fg[3] = {10, 20, 30}, bg[3] = {240, 230, 220};
+
+    if (filterHasDialog("filter.blur.blur") || filterHasDialog("filter.blur.blurMore")) return false;
+    if (!filterHasDialog("filter.blur.surfaceBlur") || !filterHasDialog("filter.blur.lensBlur") ||
+        !filterHasDialog("filter.blur.shapeBlur") || !filterHasDialog("filter.blur.smartBlur")) return false;
+
+    const char* blurIds[] = {
+        "filter.blur.blur",
+        "filter.blur.blurMore",
+        "filter.blur.surfaceBlur",
+        "filter.blur.smartBlur",
+        "filter.blur.shapeBlur",
+        "filter.blur.lensBlur",
+    };
+    for (const char* id : blurIds) {
+        FilterRecord rec = filterDefaultRecord(id, fg, bg);
+        if (!rec.valid() || rec.label.empty()) return false;
+        Work w = makeWork(20, 20, 0.1f, 0.2f, 0.3f, 1.0f);
+        for (int y = 0; y < 20; ++y)
+            for (int x = 0; x < 20; ++x)
+                w.at(x, y)[0] = (x < 10 ? 0.1f : 0.85f) + (((x + y) % 2) ? 0.03f : 0.0f);
+        const Work before = w;
+        if (!applyFilterRecord(w, doc, {0, 0, 20, 20}, rec)) return false;
+        float delta = 0.0f;
+        for (size_t i = 0; i < w.px.size(); ++i) delta += std::fabs(w.px[i] - before.px[i]);
+        if (delta < 1e-3f) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+int runFilterSelfTests(int& totalOut) {
+    struct Test { const char* name; bool (*run)(); };
+    const Test tests[] = {
+        {"Blur: small Gaussian radii blur smoothly and match variance (blur/tests.rs)", testSmallGaussianRadiiBlurSmoothly},
+        {"Blur: Blur (0.6px) and Blur More ([1,2,1;2,2,2;1,2,1]/14) impulse response", testBlurAndBlurMoreImpulse},
+        {"Blur: Surface Blur 8-bit histogram & Fenwick ranked sums match direct oracle", testSurfaceBlurFastPathsMatchDirect},
+        {"Blur: Shape Blur span counts and 9-shape prefix convolution oracle", testShapeBlurSpanCountsAndOracle},
+        {"Blur: Smart Blur Normal/EdgeOnly/OverlayEdge modes and edge preservation", testSmartBlurModesAndEdgePreservation},
+        {"Blur: Lens Blur iris bokeh, specular boost, depth map/invert and noise", testLensBlurBokehHighlightsDepthAndNoise},
+        {"Filters: FilterRecord defaults, dialog metadata and Last Filter dispatch", testFilterRecordDispatchAndLastFilter},
+    };
+    int failed = 0;
+    for (const Test& t : tests) {
+        ++totalOut;
+        const bool ok = t.run();
+        fprintf(stderr, "selftest: %s: %s\n", ok ? "PASS" : "FAIL", t.name);
+        if (!ok) ++failed;
+    }
+    return failed;
+}

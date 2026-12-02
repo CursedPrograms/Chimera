@@ -1,0 +1,88 @@
+// Chimera - PhotoCraft Filter menu algorithms, dialogs and Last Filter dispatch.
+// Ported from PhotoCraft (github.com/storytold/photocraft, crates/algo/src/*, crates/engine/src/filters*.rs,
+// MIT OR Apache-2.0).
+#pragma once
+#include "fx.h"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+// ---------- shared filter record (used by dialogs, Last Filter, and Smart Filters) ----------
+struct FilterRecord {
+    std::string id;         // PhotoCraft command id, e.g. "filter.blur.surfaceBlur"
+    std::string label;      // Display / history name, e.g. "Surface Blur"
+    float pf[16] = {};      // Float parameters
+    int pi[16] = {};        // Int / enum parameters
+    bool pb[8] = {};        // Bool parameters
+    uint8_t fg[3] = {0, 0, 0};
+    uint8_t bg[3] = {255, 255, 255};
+    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    std::vector<float> extraF;
+    std::vector<int> extraI;
+    std::string extraStr;
+
+    bool valid() const { return !id.empty(); }
+};
+
+// Shared deterministic hash in [0, 1) after PhotoCraft (crates/algo/src/noise.rs hash01)
+float fxHash01(int x, int y, uint32_t c, uint32_t seed);
+// Rec. 601 luma after PhotoCraft (crates/algo/src/fxutil.rs luma)
+inline float fxLuma(const float* px) { return 0.299f * px[0] + 0.587f * px[1] + 0.114f * px[2]; }
+// Smoothstep after PhotoCraft (crates/algo/src/fxutil.rs smoothstep)
+float fxSmoothstep(float edge0, float edge1, float x);
+
+// ---------- Group 1: Blur (filter_blur.cpp) ----------
+// after PhotoCraft (crates/algo/src/blur.rs, blur2.rs, shape_blur.rs)
+
+enum FxBlurQuality { FX_BLUR_LOW = 0, FX_BLUR_MEDIUM = 1, FX_BLUR_HIGH = 2 };
+enum FxSmartBlurMode { FX_SMART_NORMAL = 0, FX_SMART_EDGE_ONLY = 1, FX_SMART_OVERLAY_EDGE = 2 };
+enum FxBlurShape {
+    FX_SHAPE_CIRCLE = 0,
+    FX_SHAPE_RING = 1,
+    FX_SHAPE_SQUARE = 2,
+    FX_SHAPE_DIAMOND = 3,
+    FX_SHAPE_TRIANGLE = 4,
+    FX_SHAPE_HEXAGON = 5,
+    FX_SHAPE_STAR = 6,
+    FX_SHAPE_HEART = 7,
+    FX_SHAPE_CROSS = 8
+};
+enum FxDepthSource { FX_DEPTH_NONE = 0, FX_DEPTH_TRANSPARENCY = 1, FX_DEPTH_LAYER_MASK = 2 };
+
+struct FxLensBlurSpec {
+    float radius = 15.0f;
+    int blades = 6;             // 3..8 (triangle..octagon)
+    float curvature = 0.0f;     // 0..100
+    float rotation = 0.0f;      // degrees
+    int depth = FX_DEPTH_NONE;  // FxDepthSource
+    float focal = 0.0f;         // 0..255
+    bool invert = false;
+    float brightness = 0.0f;    // 0..100 specular boost
+    float threshold = 255.0f;   // 0..255 specular threshold
+    float noise = 0.0f;         // 0..100
+    bool gaussianNoise = false; // false = uniform, true = gaussian
+    bool mono = false;
+    uint32_t seed = 0;
+    const std::vector<uint8_t>* maskData = nullptr;
+    int maskW = 0;
+    int maskH = 0;
+};
+
+std::vector<float> fxGaussianKernel(float sigma);
+std::vector<float> fxGaussianBlurKernel(float radius);
+void fxGaussianBlurExact(Work& w, float radius);
+void fxBlur(Work& w);
+void fxBlurMore(Work& w);
+void fxSurfaceBlur(Work& w, float radius, float threshold);
+void fxSurfaceBlurDirect(Work& w, float radius, float threshold);
+void fxSurfaceBlurRanked(Work& w, float radius, float threshold);
+void fxSmartBlur(Work& w, float radius, float threshold, int quality, int mode);
+void fxShapeBlur(Work& w, float radius, int shape);
+double fxShapeBlurSpanCount(float radius, int shape);
+void fxLensBlur(Work& w, const FxLensBlurSpec& spec);
+
+// ---------- Dispatcher & Dialog UI (filters.cpp) ----------
+FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
+bool filterHasDialog(const std::string& id);
+bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& rec);
+bool drawFilterDialogUI(FilterRecord& rec, const Doc& doc);

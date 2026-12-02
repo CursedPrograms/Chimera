@@ -4,6 +4,7 @@
 #include "blend.h"
 #include "refine.h"
 #include "fx.h"
+#include "filters.h"
 #include "bathos.h"
 #include "mimicplug.h"
 #include "style.h"
@@ -960,8 +961,10 @@ static void clearSelection() {
 enum Dlg { D_NONE, D_NEW, D_IMGSIZE, D_CANVAS, D_BC, D_HS, D_BW, D_CURVES, D_LEVELS, D_GAUSS, D_BOX, D_NOISE, D_FEATHER, D_GROW, D_THRESH, D_RENAME, D_ABOUT, D_TRANSFORM, D_REFINE,
           D_UNSHARP, D_HIGHPASS, D_TWIRL, D_PINCH, D_SPHERIZE, D_WAVE, D_RIPPLE, D_POLAR, D_MOSAIC, D_EMBOSS,   // previewed filters
           D_MOTION, D_RADIAL, D_MEDIAN, D_CRYSTAL, D_POINTIL,
-          D_EXPAND, D_CONTRACT, D_SMOOTH, D_BORDER, D_PATHSEL, D_PATHFILL, D_PATHSTROKE, D_PATHDEFINE };
+          D_EXPAND, D_CONTRACT, D_SMOOTH, D_BORDER, D_PATHSEL, D_PATHFILL, D_PATHSTROKE, D_PATHDEFINE, D_FILTER };
 static int dlg = D_NONE; static bool dlgOpen = false;
+static FilterRecord activeFilter;
+static FilterRecord lastFilter;
 static Doc dlgBackup; static Work dlgOrig; static bool dlgPreview = true, dlgDirty = false;
 static bool dlgTransformsPath = false;
 static BezierPath dlgPathBackup;
@@ -975,7 +978,7 @@ static bool dlgOpening = false;                    // a --capture script presses
 // Select and Mask: what it started from, the picture, the answer so far
 static std::vector<float> rfSrc, rfRgb, rfOut; static RefineCache rfCache;
 
-static bool needsTarget(int d) { return (d >= D_BC && d <= D_THRESH && d != D_FEATHER && d != D_GROW) || (d >= D_UNSHARP && d <= D_POINTIL); }
+static bool needsTarget(int d) { return (d >= D_BC && d <= D_THRESH && d != D_FEATHER && d != D_GROW) || (d >= D_UNSHARP && d <= D_POINTIL) || d == D_FILTER; }
 static bool pixelLayer();
 static bool lsBlend(const char* label, int* mode);
 static const BezierPath* pathDocumentTarget(const Doc& source, const std::string& name);
@@ -1191,7 +1194,7 @@ static void preview() {
         case D_BW: adjBlackWhite(r, bwW, pb[0], bwTint); break;
         case D_CURVES: { uint8_t lut[4][256]; for (int c = 0; c < 4; ++c) curveLUT(cx[c], cy[c], lut[c]); adjCurves(r, lut); break; }
         case D_LEVELS: adjLevels(r, p[0] / 255, p[1] / 255, p[2], p[3] / 255, p[4] / 255); break;
-        case D_GAUSS: filterGaussianBlur(r, p[0]); break;
+        case D_GAUSS: fxGaussianBlurExact(r, p[0]); break;
         case D_BOX: filterBoxBlur(r, (int)p[0]); break;
         case D_NOISE: filterAddNoise(r, p[0], pb[0], pb[1], 1234); break;
         case D_THRESH: adjThreshold(r, p[0] / 255); break;
@@ -1210,9 +1213,75 @@ static void preview() {
         case D_MEDIAN: fxMedian(r, pi[0]); break;
         case D_CRYSTAL: fxCrystallize(r, fxBounds(doc, r), p[0], (unsigned)pi[0]); break;
         case D_POINTIL: fxPointillize(r, fxBounds(doc, r), p[0], (unsigned)pi[0], bgc); break;
+        case D_FILTER: applyFilterRecord(r, doc, fxBounds(doc, r), activeFilter); break;
         }
     }
     putWork(doc, dlgOrig, r);
+    changed();
+}
+
+// Record a legacy filter dialog's parameters into `lastFilter` for Filter > Last Filter (Ctrl+F).
+static void recordLegacyFilter(int d) {
+    FilterRecord rec;
+    memcpy(rec.fg, fg, 3);
+    memcpy(rec.bg, bgc, 3);
+    switch (d) {
+    case D_GAUSS: rec = filterDefaultRecord("filter.blur.gaussianBlur", fg, bgc); rec.pf[0] = p[0]; break;
+    case D_BOX: rec = filterDefaultRecord("filter.blur.boxBlur", fg, bgc); rec.pf[0] = p[0]; break;
+    case D_NOISE: rec = filterDefaultRecord("filter.noise.addNoise", fg, bgc); rec.pf[0] = p[0]; rec.pb[0] = pb[0]; rec.pb[1] = pb[1]; rec.pi[0] = 1234; break;
+    case D_UNSHARP: rec = filterDefaultRecord("filter.sharpen.unsharpMask", fg, bgc); rec.pf[0] = p[0]; rec.pf[1] = p[1]; rec.pf[2] = p[2]; break;
+    case D_HIGHPASS: rec = filterDefaultRecord("filter.other.highPass", fg, bgc); rec.pf[0] = p[0]; break;
+    case D_TWIRL: rec = filterDefaultRecord("filter.distort.twirl", fg, bgc); rec.pf[0] = p[0]; break;
+    case D_PINCH: rec = filterDefaultRecord("filter.distort.pinch", fg, bgc); rec.pf[0] = p[0]; break;
+    case D_SPHERIZE: rec = filterDefaultRecord("filter.distort.spherize", fg, bgc); rec.pf[0] = p[0]; rec.pi[0] = pi[0]; break;
+    case D_WAVE: rec = filterDefaultRecord("filter.distort.wave", fg, bgc); rec.pi[0] = pi[0]; rec.pf[0] = p[0]; rec.pf[1] = p[1]; rec.pf[2] = p[2]; rec.pf[3] = p[3]; rec.pi[1] = pi[1]; rec.pi[2] = pi[2]; break;
+    case D_RIPPLE: rec = filterDefaultRecord("filter.distort.ripple", fg, bgc); rec.pf[0] = p[0]; rec.pi[0] = pi[0]; break;
+    case D_POLAR: rec = filterDefaultRecord("filter.distort.polarCoordinates", fg, bgc); rec.pi[0] = pi[0]; break;
+    case D_MOSAIC: rec = filterDefaultRecord("filter.pixelate.mosaic", fg, bgc); rec.pf[0] = p[0]; break;
+    case D_EMBOSS: rec = filterDefaultRecord("filter.stylize.emboss", fg, bgc); rec.pf[0] = p[0]; rec.pf[1] = p[1]; rec.pf[2] = p[2]; break;
+    case D_MOTION: rec = filterDefaultRecord("filter.blur.motionBlur", fg, bgc); rec.pf[0] = p[0]; rec.pf[1] = p[1]; break;
+    case D_RADIAL: rec = filterDefaultRecord("filter.blur.radialBlur", fg, bgc); rec.pf[0] = p[0]; rec.pi[0] = pi[0]; rec.pi[1] = pi[1]; rec.pf[1] = p[1]; rec.pf[2] = p[2]; break;
+    case D_MEDIAN: rec = filterDefaultRecord("filter.noise.median", fg, bgc); rec.pi[0] = pi[0]; break;
+    case D_CRYSTAL: rec = filterDefaultRecord("filter.pixelate.crystallize", fg, bgc); rec.pf[0] = p[0]; rec.pi[0] = pi[0]; break;
+    case D_POINTIL: rec = filterDefaultRecord("filter.pixelate.pointillize", fg, bgc); rec.pf[0] = p[0]; rec.pi[0] = pi[0]; break;
+    default: return;
+    }
+    if (rec.valid()) lastFilter = rec;
+}
+
+static void openFilterDlg(const std::string& id) {
+    if (!pixelLayer()) { say("Filters need a pixel layer"); return; }
+    activeFilter = filterDefaultRecord(id, fg, bgc);
+    openDlg(D_FILTER);
+}
+
+static void runOneShotFilter(const std::string& id) {
+    if (!pixelLayer()) { say("Filters need a pixel layer"); return; }
+    FilterRecord rec = filterDefaultRecord(id, fg, bgc);
+    if (!rec.valid()) return;
+    if (id == "filter.render.clouds" || id == "filter.render.differenceClouds") {
+        rec.pi[0] = (int)(SDL_GetTicks() * 2654435761u);
+    }
+    remember(rec.label.c_str());
+    Work o = getWork(doc), r = o;
+    applyFilterRecord(r, doc, fxBounds(doc, r), rec);
+    putWork(doc, o, r);
+    lastFilter = rec;
+    changed();
+}
+
+static void repeatLastFilter(bool reopenDialog = false) {
+    if (!lastFilter.valid()) { say("No filter applied yet"); return; }
+    if (!pixelLayer()) { say("Filters need a pixel layer"); return; }
+    if (reopenDialog && filterHasDialog(lastFilter.id)) {
+        activeFilter = lastFilter;
+        openDlg(D_FILTER);
+        return;
+    }
+    remember(lastFilter.label.c_str());
+    Work o = getWork(doc), r = o;
+    applyFilterRecord(r, doc, fxBounds(doc, r), lastFilter);
+    putWork(doc, o, r);
     changed();
 }
 
@@ -1236,7 +1305,16 @@ static void closeDlg(bool ok) {
         dlgPathBackup.clear(); dlgPathName.clear(); dlgTransformsPath = false;
     }
     if (needsTarget(dlg)) {
-        if (ok) { if (!dlgPreview) { dlgPreview = true; preview(); } hist.push(dlgBackup, "Adjustment"); }
+        if (ok) {
+            if (!dlgPreview) { dlgPreview = true; preview(); }
+            if (dlg == D_FILTER) {
+                hist.push(dlgBackup, activeFilter.label.empty() ? "Filter" : activeFilter.label.c_str());
+                lastFilter = activeFilter;
+            } else {
+                recordLegacyFilter(dlg);
+                hist.push(dlgBackup, "Adjustment");
+            }
+        }
         else { putWork(doc, dlgOrig, dlgOrig); changed(); }
         dlgBackup = Doc(); dlgOrig = Work();
     }
@@ -1291,7 +1369,7 @@ static void drawDialog() {
                             "Levels", "Gaussian Blur", "Box Blur", "Add Noise", "Feather Selection", "Grow / Shrink Selection", "Threshold", "Rename Layer", "About Chimera", "Free Transform", "Select and Mask",
                             "Unsharp Mask", "High Pass", "Twirl", "Pinch", "Spherize", "Wave", "Ripple", "Polar Coordinates", "Mosaic", "Emboss",
                             "Motion Blur", "Radial Blur", "Median", "Crystallize", "Pointillize",
-                            "Expand Selection", "Contract Selection", "Smooth Selection", "Border Selection", "Make Selection", "Fill Path", "Stroke Path", "Define Custom Shape"};
+                            "Expand Selection", "Contract Selection", "Smooth Selection", "Border Selection", "Make Selection", "Fill Path", "Stroke Path", "Define Custom Shape", "Filter"};
     if (dlg == D_REFINE) {   // beside the canvas, so the edge stays in view
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - 340, vp->Pos.y + 90), ImGuiCond_Appearing, ImVec2(1, 0));
@@ -1300,7 +1378,9 @@ static void drawDialog() {
     ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg] = dlg == D_REFINE ? ImVec4(0, 0, 0, 0) : dim;   // no dimming over the edge being judged
     if (!ImGui::BeginPopupModal("dlg", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) return;
     ImGui::PushStyleColor(ImGuiCol_Text, col4(C_PINK));
-    ImGui::TextUnformatted(dlg == D_TRANSFORM && dlgTransformsPath ? "Free Transform Path" : titles[dlg]);
+    const char* dlgTitle = dlg == D_TRANSFORM && dlgTransformsPath ? "Free Transform Path"
+                         : (dlg == D_FILTER && !activeFilter.label.empty() ? activeFilter.label.c_str() : titles[dlg]);
+    ImGui::TextUnformatted(dlgTitle);
     ImGui::PopStyleColor();
     ImGui::Separator();
     bool ch = false;
@@ -1516,6 +1596,9 @@ static void drawDialog() {
         ImGui::Dummy(ImVec2(Splash::W, Splash::H));
         break;
     }
+    case D_FILTER:
+        ch |= drawFilterDialogUI(activeFilter, doc);
+        break;
     }
     ImGui::PopItemWidth();
     if (needsTarget(dlg)) { if (ImGui::Checkbox("Preview", &dlgPreview)) ch = true; }
@@ -12204,12 +12287,21 @@ static void menus() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Filter", !noDoc)) {
+        const std::string lastLabel = lastFilter.valid() ? ("Last Filter (" + lastFilter.label + ")") : "Last Filter";
+        if (item(lastLabel.c_str(), "Ctrl+F", lastFilter.valid())) repeatLastFilter(false);
+        ImGui::Separator();
         if (ImGui::BeginMenu("Blur")) {
-            if (item("Average")) { remember("Average"); Work o = getWork(doc), r = o; filterAverage(doc, r); putWork(doc, o, r); changed(); }
+            if (item("Average")) runOneShotFilter("filter.blur.average");
+            if (item("Blur")) runOneShotFilter("filter.blur.blur");
+            if (item("Blur More")) runOneShotFilter("filter.blur.blurMore");
             if (item("Box Blur...")) openDlg(D_BOX);
             if (item("Gaussian Blur...")) openDlg(D_GAUSS);
+            if (item("Lens Blur...")) openFilterDlg("filter.blur.lensBlur");
             if (item("Motion Blur...")) openDlg(D_MOTION);
             if (item("Radial Blur...")) openDlg(D_RADIAL);
+            if (item("Shape Blur...")) openFilterDlg("filter.blur.shapeBlur");
+            if (item("Smart Blur...")) openFilterDlg("filter.blur.smartBlur");
+            if (item("Surface Blur...")) openFilterDlg("filter.blur.surfaceBlur");
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Distort")) {
@@ -12229,21 +12321,15 @@ static void menus() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Render")) {
-            // between the foreground and background colours, new every time
-            const bool diff = item("Difference Clouds");
-            if (item("Clouds") || diff) {
-                remember(diff ? "Difference Clouds" : "Clouds");
-                Work o = getWork(doc), r = o;
-                fxClouds(r, fxBounds(doc, r), fg, bgc, SDL_GetTicks() * 2654435761u, diff);
-                putWork(doc, o, r); changed();
-            }
+            if (item("Clouds")) runOneShotFilter("filter.render.clouds");
+            if (item("Difference Clouds")) runOneShotFilter("filter.render.differenceClouds");
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Sharpen")) { if (item("Unsharp Mask...")) openDlg(D_UNSHARP); ImGui::EndMenu(); }
         if (ImGui::BeginMenu("Stylize")) {
             if (item("Emboss...")) openDlg(D_EMBOSS);
-            if (item("Find Edges")) { remember("Find Edges"); Work o = getWork(doc), r = o; fxFindEdges(r); putWork(doc, o, r); changed(); }
-            if (item("Solarize")) { remember("Solarize"); Work o = getWork(doc), r = o; fxSolarize(r); putWork(doc, o, r); changed(); }
+            if (item("Find Edges")) runOneShotFilter("filter.stylize.findEdges");
+            if (item("Solarize")) runOneShotFilter("filter.stylize.solarize");
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Other")) { if (item("High Pass...")) openDlg(D_HIGHPASS); ImGui::EndMenu(); }
@@ -12329,6 +12415,7 @@ static void keys() {
             else { hist.doUndo(doc); say("Select a contiguous range of layers to group"); }
         }
         else if (k(ImGuiKey_E)) { if (shift) { remember("Merge Visible"); mergeVisible(doc); } else { remember("Merge Down"); mergeDown(doc); } changed(); }
+        else if (k(ImGuiKey_F)) repeatLastFilter(alt);
         else if (k(ImGuiKey_M)) openDlg(D_CURVES);
         else if (k(ImGuiKey_L)) openDlg(D_LEVELS);
         else if (k(ImGuiKey_U)) { if (shift) { remember("Desaturate"); Work o = getWork(doc), r = o; adjDesaturate(r); putWork(doc, o, r); changed(); } else openDlg(D_HS); }

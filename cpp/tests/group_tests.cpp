@@ -3759,6 +3759,8 @@ int runSelfTests() {
     failed += runPsdSelfTests(total);
     extern int runCodecSelfTests(int& totalOut);
     failed += runCodecSelfTests(total);
+    extern int runFilterSelfTests(int& totalOut);
+    failed += runFilterSelfTests(total);
     fprintf(stderr, "selftest: %d/%d passed\n", total - failed, total);
     return failed ? 1 : 0;
 }
