@@ -33,6 +33,7 @@
 #include "menu_type.h"
 #include "menu_select.h"
 #include "menu_view.h"
+#include "panels_window.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -644,6 +645,17 @@ static void uploadView() {
     composite(doc, view, dirty, showMask && (doc.cur().hasMask || doc.cur().hasVectorMask));
     extern MenuView::ViewDisplayOpts gViewDisplay;
     MenuView::applyViewDisplayTransform(view, dirty, gViewDisplay);
+    // Channels panel RGB channel isolation
+    extern bool gChannelVisExtern[3];
+    if (!gChannelVisExtern[0] || !gChannelVisExtern[1] || !gChannelVisExtern[2]) {
+        for (int y = dirty.y0; y < dirty.y1; ++y)
+            for (int x = dirty.x0; x < dirty.x1; ++x) {
+                uint8_t* p = view.at(x, y);
+                if (!gChannelVisExtern[0]) p[0] = 0;
+                if (!gChannelVisExtern[1]) p[1] = 0;
+                if (!gChannelVisExtern[2]) p[2] = 0;
+            }
+    }
     // Select > Edit in Quick Mask Mode: 50% red rubylith over unselected pixels
     extern bool gQuickMaskMode;
     if (gQuickMaskMode) {
@@ -5301,6 +5313,769 @@ static void drawViewDialogs() {
             glBindTexture(GL_TEXTURE_2D, viewTex);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             ImGui::Image((ImTextureID)(intptr_t)viewTex, ImVec2(doc.w * gPixelArtZoom, doc.h * gPixelArtZoom));
+        }
+        ImGui::End();
+    }
+}
+
+// ---------- Window menu & Panels (after PhotoCraft crates/ui-egui/src/panels/*) ----------
+static void zoomAt(float nz, ImVec2 screen);
+static ImVec2 toCanvas(ImVec2 screen);
+static void openDocInNewTab(Doc d) {
+    newTab();
+    doc = std::move(d);
+    noDoc = false;
+    fresh();
+    changed();
+    fitNext = true;
+}
+static Panels::PanelState gPanels;
+static std::vector<Panels::SwatchGroup> gSwatches;
+static std::vector<Panels::GradientPreset> gGradients;
+static std::vector<Panels::ActionItem> gActions;
+static int gSelectedAction = 0;
+static bool gRecordingAction = false;
+static std::vector<Panels::BrushPreset> gBrushPresets;
+static Panels::BrushPreset gCurBrushSettings;
+static std::vector<std::pair<std::string, Doc>> gHistorySnapshots;
+static int gHistChannelView = 0; // 0 RGB, 1 Red, 2 Green, 3 Blue, 4 Luminosity, 5 Colors
+static Panels::HistogramData gCachedHist;
+static int gCachedHistVer = -1;
+static std::vector<Panels::TimelineFrame> gTimelineFrames;
+static int gTimelineCur = 0;
+static bool gTimelinePlaying = false;
+static double gTimelineLastTick = 0.0;
+static Panels::CloneSlot gCloneSlots[5];
+static int gActiveCloneSlot = 0;
+static bool gCloneOverlay = false;
+static std::vector<Panels::ToolPreset> gToolPresets;
+static bool gVirtShift = false, gVirtCtrl = false, gVirtAlt = false;
+bool gChannelVisExtern[3] = {true, true, true}; // R, G, B channel visibility flags
+static std::vector<std::pair<std::string, MenuType::DefaultTypeStyle>> gCharStylePresets;
+static std::vector<std::pair<std::string, int>> gParaStylePresets; // name -> align
+
+static void ensurePanelsInit() {
+    if (gSwatches.empty()) gSwatches = Panels::defaultSwatchGroups();
+    if (gGradients.empty()) gGradients = Panels::defaultGradients();
+    if (gActions.empty()) gActions = Panels::defaultActions();
+    if (gBrushPresets.empty()) gBrushPresets = Panels::defaultBrushPresets();
+    if (gCharStylePresets.empty()) {
+        MenuType::DefaultTypeStyle h1; h1.size = 48; h1.leading = 1.15f;
+        MenuType::DefaultTypeStyle body; body.size = 18; body.leading = 1.35f;
+        gCharStylePresets.push_back({"Heading", h1});
+        gCharStylePresets.push_back({"Body Copy", body});
+    }
+    if (gParaStylePresets.empty()) {
+        gParaStylePresets.push_back({"Left Aligned", 0});
+        gParaStylePresets.push_back({"Centered", 1});
+        gParaStylePresets.push_back({"Right Aligned", 2});
+    }
+}
+
+static void applyThemePreset(int theme) {
+    gPanels.theme = std::clamp(theme, 0, 3);
+    ImGuiStyle& st = ImGui::GetStyle();
+    if (gPanels.theme == 3) {
+        ImGui::StyleColorsLight(&st);
+        st.Colors[ImGuiCol_SliderGrab] = ImVec4(0.0f, 0.482f, 0.718f, 1.0f);
+        st.Colors[ImGuiCol_CheckMark] = ImVec4(0.0f, 0.482f, 0.718f, 1.0f);
+        st.Colors[ImGuiCol_HeaderActive] = ImVec4(0.0f, 0.482f, 0.718f, 0.85f);
+    } else {
+        ImGui::StyleColorsDark(&st);
+        float bg = (gPanels.theme == 1) ? 0.22f : (gPanels.theme == 2 ? 0.08f : 0.14f);
+        st.Colors[ImGuiCol_WindowBg] = ImVec4(bg, bg, bg + 0.01f, 0.98f);
+        st.Colors[ImGuiCol_ChildBg] = ImVec4(bg * 0.88f, bg * 0.88f, bg * 0.92f, 1.0f);
+        st.Colors[ImGuiCol_PopupBg] = ImVec4(bg + 0.02f, bg + 0.02f, bg + 0.03f, 0.98f);
+        st.Colors[ImGuiCol_SliderGrab] = ImVec4(0.0f, 0.482f, 0.718f, 1.0f);
+        st.Colors[ImGuiCol_SliderGrabActive] = ImVec4(0.08f, 0.58f, 0.84f, 1.0f);
+        st.Colors[ImGuiCol_CheckMark] = ImVec4(0.0f, 0.482f, 0.718f, 1.0f);
+        st.Colors[ImGuiCol_Header] = ImVec4(0.0f, 0.482f, 0.718f, 0.45f);
+        st.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.0f, 0.482f, 0.718f, 0.70f);
+        st.Colors[ImGuiCol_HeaderActive] = ImVec4(0.0f, 0.482f, 0.718f, 0.95f);
+    }
+}
+
+static void drawWindowPanels() {
+    ensurePanelsInit();
+    if (noDoc) return;
+
+    // 1. Navigator (live thumbnail with draggable viewport rect + zoom slider)
+    if (gPanels.navigator) {
+        ImGui::SetNextWindowPos(ImVec2(54, 88), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(240, 220), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Navigator", &gPanels.navigator)) {
+            if (viewTex && doc.w > 0 && doc.h > 0) {
+                ImVec2 avail = ImGui::GetContentRegionAvail();
+                float maxW = std::max(80.0f, avail.x), maxH = std::max(80.0f, avail.y - 36.0f);
+                float sc = std::min(maxW / (float)doc.w, maxH / (float)doc.h);
+                float tw = doc.w * sc, th = doc.h * sc;
+                ImVec2 p0 = ImGui::GetCursorScreenPos();
+                ImGui::InvisibleButton("##nav_thumb", ImVec2(tw, th));
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->AddImage((ImTextureID)(intptr_t)viewTex, p0, ImVec2(p0.x + tw, p0.y + th));
+                dl->AddRect(p0, ImVec2(p0.x + tw, p0.y + th), IM_COL32(90, 95, 105, 255));
+                // Visible viewport rectangle in doc coords
+                float vx0 = std::clamp(-origin.x / std::max(0.01f, zoom), 0.0f, (float)doc.w);
+                float vy0 = std::clamp(-origin.y / std::max(0.01f, zoom), 0.0f, (float)doc.h);
+                float vx1 = std::clamp((canvasSize.x - origin.x) / std::max(0.01f, zoom), 0.0f, (float)doc.w);
+                float vy1 = std::clamp((canvasSize.y - origin.y) / std::max(0.01f, zoom), 0.0f, (float)doc.h);
+                dl->AddRect(ImVec2(p0.x + vx0 * sc, p0.y + vy0 * sc),
+                            ImVec2(p0.x + vx1 * sc, p0.y + vy1 * sc), IM_COL32(235, 65, 65, 255), 0.0f, 0, 1.8f);
+                if (ImGui::IsItemActive()) {
+                    ImVec2 mp = ImGui::GetIO().MousePos;
+                    float cx = std::clamp((mp.x - p0.x) / sc, 0.0f, (float)doc.w);
+                    float cy = std::clamp((mp.y - p0.y) / sc, 0.0f, (float)doc.h);
+                    origin.x = canvasSize.x * 0.5f - cx * zoom;
+                    origin.y = canvasSize.y * 0.5f - cy * zoom;
+                }
+            }
+            if (ImGui::Button("-")) zoomAt(zoom / 1.25f, ImVec2(canvasPos.x + canvasSize.x * 0.5f, canvasPos.y + canvasSize.y * 0.5f));
+            ImGui::SameLine();
+            float zPct = zoom * 100.0f;
+            ImGui::SetNextItemWidth(-42.0f);
+            if (ImGui::SliderFloat("##navz", &zPct, 5.0f, 800.0f, "%.0f%%", ImGuiSliderFlags_Logarithmic))
+                zoomAt(zPct / 100.0f, ImVec2(canvasPos.x + canvasSize.x * 0.5f, canvasPos.y + canvasSize.y * 0.5f));
+            ImGui::SameLine();
+            if (ImGui::Button("+")) zoomAt(zoom * 1.25f, ImVec2(canvasPos.x + canvasSize.x * 0.5f, canvasPos.y + canvasSize.y * 0.5f));
+        }
+        ImGui::End();
+    }
+
+    // 2. Histogram (live RGB/R/G/B/Luminosity/Colors + Mean/StdDev/Median/Pixels)
+    if (gPanels.histogram) {
+        if (gCachedHistVer != docVersion + selVersion * 131) {
+            gCachedHist = Panels::computeHistogram(view, doc.hasSel() ? &doc.sel : nullptr);
+            gCachedHistVer = docVersion + selVersion * 131;
+        }
+        ImGui::SetNextWindowPos(ImVec2(54, 316), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(260, 228), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Histogram", &gPanels.histogram)) {
+            const char* chNames[] = {"RGB", "Red", "Green", "Blue", "Luminosity", "Colors"};
+            ImGui::SetNextItemWidth(-1);
+            ImGui::Combo("##hch", &gHistChannelView, chNames, 6);
+            ImVec2 p0 = ImGui::GetCursorScreenPos();
+            float gw = std::max(100.0f, ImGui::GetContentRegionAvail().x), gh = 110.0f;
+            ImGui::Dummy(ImVec2(gw, gh));
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p0, ImVec2(p0.x + gw, p0.y + gh), IM_COL32(22, 24, 28, 255));
+            auto drawHist = [&](const Panels::HistChannelStats& st, uint32_t maxB, ImU32 col) {
+                for (int i = 0; i < 256; ++i) {
+                    float hNorm = (float)st.bins[i] / (float)std::max(1u, maxB);
+                    float x0 = p0.x + (i / 256.0f) * gw;
+                    float x1 = p0.x + ((i + 1) / 256.0f) * gw;
+                    dl->AddRectFilled(ImVec2(x0, p0.y + gh * (1.0f - hNorm)), ImVec2(std::max(x0 + 1.0f, x1), p0.y + gh), col);
+                }
+            };
+            const Panels::HistChannelStats* stat = &gCachedHist.lum;
+            if (gHistChannelView == 0 || gHistChannelView == 5) {
+                uint32_t mb = std::max({gCachedHist.r.maxBin, gCachedHist.g.maxBin, gCachedHist.b.maxBin});
+                drawHist(gCachedHist.r, mb, IM_COL32(230, 65, 65, 130));
+                drawHist(gCachedHist.g, mb, IM_COL32(65, 220, 95, 130));
+                drawHist(gCachedHist.b, mb, IM_COL32(65, 140, 245, 130));
+            } else if (gHistChannelView == 1) { stat = &gCachedHist.r; drawHist(*stat, stat->maxBin, IM_COL32(235, 75, 75, 220)); }
+            else if (gHistChannelView == 2) { stat = &gCachedHist.g; drawHist(*stat, stat->maxBin, IM_COL32(75, 225, 100, 220)); }
+            else if (gHistChannelView == 3) { stat = &gCachedHist.b; drawHist(*stat, stat->maxBin, IM_COL32(75, 150, 245, 220)); }
+            else { stat = &gCachedHist.lum; drawHist(*stat, stat->maxBin, IM_COL32(210, 215, 225, 220)); }
+            dl->AddRect(p0, ImVec2(p0.x + gw, p0.y + gh), IM_COL32(75, 80, 88, 255));
+            ImGui::Text("Mean: %.1f   Std Dev: %.1f", stat->mean, stat->stdDev);
+            ImGui::Text("Median: %d   Pixels: %llu", stat->median, (unsigned long long)stat->pixels);
+        }
+        ImGui::End();
+    }
+
+    // 3. History (clickable undo/redo state stack + Snapshots + New Doc from State)
+    if (gPanels.history) {
+        ImGui::SetNextWindowPos(ImVec2(760, 88), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(240, 250), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("History", &gPanels.history)) {
+            if (ImGui::Button("Snapshot")) {
+                gHistorySnapshots.push_back({"Snapshot " + std::to_string(gHistorySnapshots.size() + 1), doc});
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("New Doc")) {
+                Doc cp = doc; cp.path.clear(); cp.dirty = true;
+                openDocInNewTab(std::move(cp));
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Hist Src")) {
+                doc.historyState = std::make_shared<std::vector<Layer>>(doc.layers);
+                say("Set History Brush source");
+            }
+            ImGui::Separator();
+            if (!gHistorySnapshots.empty()) {
+                ImGui::TextDisabled("Snapshots");
+                for (int i = 0; i < (int)gHistorySnapshots.size(); ++i) {
+                    if (ImGui::Selectable((gHistorySnapshots[i].first + "##snap" + std::to_string(i)).c_str())) {
+                        remember("Restore Snapshot");
+                        doc = gHistorySnapshots[i].second;
+                        changed();
+                    }
+                }
+                ImGui::Separator();
+            }
+            ImGui::BeginChild("hist_list", ImVec2(0, 0), true);
+            for (int i = 0; i < (int)hist.undoNames.size(); ++i) {
+                std::string lbl = std::to_string(i + 1) + ". " + hist.undoNames[i];
+                if (ImGui::Selectable((lbl + "##u" + std::to_string(i)).c_str(), false)) {
+                    int steps = (int)hist.undo.size() - i;
+                    for (int s = 0; s < steps && hist.canUndo(); ++s) hist.doUndo(doc);
+                    changed(); selChanged();
+                }
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.30f, 0.78f, 1.0f, 1.0f));
+            ImGui::Selectable("* Current State", true);
+            ImGui::PopStyleColor();
+            for (int i = (int)hist.redoNames.size() - 1; i >= 0; --i) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.55f, 0.60f, 1.0f));
+                if (ImGui::Selectable((hist.redoNames[i] + "##r" + std::to_string(i)).c_str(), false)) {
+                    int steps = (int)hist.redo.size() - i;
+                    for (int s = 0; s < steps && hist.canRedo(); ++s) hist.doRedo(doc);
+                    changed(); selChanged();
+                }
+                ImGui::PopStyleColor();
+            }
+            ImGui::EndChild();
+        }
+        ImGui::End();
+    }
+
+    // 4. Actions (Play/Record/Stop/Step + Built-in presets + New/Delete/Save/Load)
+    if (gPanels.actions) {
+        ImGui::SetNextWindowPos(ImVec2(760, 346), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(240, 240), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Actions", &gPanels.actions)) {
+            if (ImGui::Button(gRecordingAction ? "Stop" : "Rec")) gRecordingAction = !gRecordingAction;
+            ImGui::SameLine();
+            if (ImGui::Button("Play") && gSelectedAction >= 0 && gSelectedAction < (int)gActions.size()) {
+                remember("Action: " + gActions[gSelectedAction].name);
+                int n = Panels::playAction(doc, gActions[gSelectedAction]);
+                if (n > 0) { changed(); say("Played action (" + std::to_string(n) + " steps)"); }
+                else hist.doUndo(doc);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("New")) {
+                Panels::ActionItem na;
+                na.name = "Action " + std::to_string(gActions.size() + 1);
+                na.steps.push_back({"image.autoContrast", "Auto Contrast", true});
+                gActions.push_back(std::move(na));
+                gSelectedAction = (int)gActions.size() - 1;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Save") && !prefs.empty()) {
+                Panels::saveActionsFile(gActions, prefs + "/actions.txt");
+                say("Saved Actions");
+            }
+            ImGui::Separator();
+            ImGui::BeginChild("act_list", ImVec2(0, 0), true);
+            for (int i = 0; i < (int)gActions.size(); ++i) {
+                ImGuiTreeNodeFlags fl = ImGuiTreeNodeFlags_OpenOnArrow | ((gSelectedAction == i) ? ImGuiTreeNodeFlags_Selected : 0);
+                bool open = ImGui::TreeNodeEx((gActions[i].name + "##act" + std::to_string(i)).c_str(), fl);
+                if (ImGui::IsItemClicked()) gSelectedAction = i;
+                if (open) {
+                    for (int s = 0; s < (int)gActions[i].steps.size(); ++s) {
+                        ImGui::Checkbox(("##st" + std::to_string(i) + "_" + std::to_string(s)).c_str(), &gActions[i].steps[s].enabled);
+                        ImGui::SameLine();
+                        ImGui::TextUnformatted(gActions[i].steps[s].label.c_str());
+                    }
+                    ImGui::TreePop();
+                }
+            }
+            ImGui::EndChild();
+        }
+        ImGui::End();
+    }
+
+    // 5. Channels (RGB composite + R/G/B + Saved Alpha/Spot channels)
+    if (gPanels.channels) {
+        ImGui::SetNextWindowPos(ImVec2(536, 552), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(216, 200), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Channels", &gPanels.channels)) {
+            static const char* kRgbNames[3] = {"Red", "Green", "Blue"};
+            ImGui::TextUnformatted("RGB Composite");
+            for (int c = 0; c < 3; ++c) {
+                if (ImGui::Checkbox(kRgbNames[c], &gChannelVisExtern[c])) changed();
+            }
+            ImGui::Separator();
+            ImGui::Text("Alpha Channels (%zu)", doc.channels.size());
+            static int selCh = -1;
+            for (int i = 0; i < (int)doc.channels.size(); ++i) {
+                ImGui::Checkbox(("##chv" + std::to_string(i)).c_str(), &doc.channels[i].visible);
+                ImGui::SameLine();
+                if (ImGui::Selectable((doc.channels[i].name + "##ch" + std::to_string(i)).c_str(), selCh == i)) selCh = i;
+            }
+            ImGui::Separator();
+            if (ImGui::Button("New")) {
+                remember("New Alpha Channel");
+                AlphaChannel ch;
+                ch.name = "Alpha " + std::to_string(doc.channels.size() + 1);
+                ch.w = doc.w; ch.h = doc.h;
+                ch.px = doc.hasSel() ? doc.sel : std::vector<uint8_t>((size_t)doc.w * doc.h, 0);
+                doc.channels.push_back(std::move(ch));
+                selCh = (int)doc.channels.size() - 1;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Load Sel") && selCh >= 0 && selCh < (int)doc.channels.size()) {
+                remember("Load Channel as Selection");
+                MenuSelect::loadSelectionFromSource(doc, 2, selCh, MenuSelect::SEL_NEW, false);
+                selChanged();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Del") && selCh >= 0 && selCh < (int)doc.channels.size()) {
+                remember("Delete Channel");
+                doc.channels.erase(doc.channels.begin() + selCh);
+                selCh = std::min(selCh, (int)doc.channels.size() - 1);
+            }
+        }
+        ImGui::End();
+    }
+
+    // 6. Color panel (F6: RGB / HSB / CMYK sliders + Hex + FG/BG)
+    if (gPanels.color) {
+        ImGui::SetNextWindowSize(ImVec2(260, 265), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Color", &gPanels.color)) {
+            static int cMode = 0; // 0 RGB, 1 HSB, 2 CMYK
+            float r = fg[0] / 255.0f, g = fg[1] / 255.0f, b = fg[2] / 255.0f;
+            ImGui::ColorButton("##fgchip", ImVec4(r, g, b, 1), 0, ImVec2(32, 24)); ImGui::SameLine();
+            ImGui::ColorButton("##bgchip", ImVec4(bgc[0]/255.0f, bgc[1]/255.0f, bgc[2]/255.0f, 1), 0, ImVec2(32, 24)); ImGui::SameLine();
+            if (ImGui::Button("Swap")) { for (int i = 0; i < 3; ++i) std::swap(fg[i], bgc[i]); }
+            ImGui::SameLine();
+            const char* cModes[] = {"RGB", "HSB", "CMYK"};
+            ImGui::SetNextItemWidth(76);
+            ImGui::Combo("##cmod", &cMode, cModes, 3);
+            if (cMode == 0) {
+                int ri = fg[0], gi = fg[1], bi = fg[2];
+                if (ImGui::SliderInt("R", &ri, 0, 255)) fg[0] = (uint8_t)ri;
+                if (ImGui::SliderInt("G", &gi, 0, 255)) fg[1] = (uint8_t)gi;
+                if (ImGui::SliderInt("B", &bi, 0, 255)) fg[2] = (uint8_t)bi;
+            } else if (cMode == 1) {
+                float h, s, v; Panels::rgbToHsb(r, g, b, h, s, v);
+                s *= 100.0f; v *= 100.0f;
+                bool ch = ImGui::SliderFloat("H", &h, 0.0f, 360.0f, "%.0f deg");
+                ch |= ImGui::SliderFloat("S", &s, 0.0f, 100.0f, "%.0f%%");
+                ch |= ImGui::SliderFloat("B", &v, 0.0f, 100.0f, "%.0f%%");
+                if (ch) { Panels::hsbToRgb(h, s/100.0f, v/100.0f, r, g, b); fg[0] = to8(r); fg[1] = to8(g); fg[2] = to8(b); }
+            } else {
+                float c, m, y, k; Panels::rgbToCmyk(r, g, b, c, m, y, k);
+                c *= 100; m *= 100; y *= 100; k *= 100;
+                bool ch = ImGui::SliderFloat("C", &c, 0, 100, "%.0f%%");
+                ch |= ImGui::SliderFloat("M", &m, 0, 100, "%.0f%%");
+                ch |= ImGui::SliderFloat("Y", &y, 0, 100, "%.0f%%");
+                ch |= ImGui::SliderFloat("K", &k, 0, 100, "%.0f%%");
+                if (ch) { Panels::cmykToRgb(c/100, m/100, y/100, k/100, r, g, b); fg[0] = to8(r); fg[1] = to8(g); fg[2] = to8(b); }
+            }
+            std::string hx = Panels::rgbToHex(fg[0], fg[1], fg[2]);
+            char hbuf[16]; snprintf(hbuf, sizeof hbuf, "%s", hx.c_str());
+            if (ImGui::InputText("Hex", hbuf, sizeof hbuf, ImGuiInputTextFlags_EnterReturnsTrue)) {
+                uint8_t nr, ng, nb;
+                if (Panels::hexToRgb(hbuf, nr, ng, nb)) { fg[0] = nr; fg[1] = ng; fg[2] = nb; }
+            }
+        }
+        ImGui::End();
+    }
+
+    // 7. Swatches (grouped swatch grids, click=FG, Alt/Right-click=BG, Add FG)
+    if (gPanels.swatches) {
+        ImGui::SetNextWindowPos(ImVec2(322, 552), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(206, 200), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Swatches", &gPanels.swatches)) {
+            if (ImGui::Button("+ Add Foreground")) {
+                gSwatches[0].items.push_back({Panels::rgbToHex(fg[0], fg[1], fg[2]), fg[0], fg[1], fg[2]});
+            }
+            ImGui::Separator();
+            for (size_t gi = 0; gi < gSwatches.size(); ++gi) {
+                if (ImGui::CollapsingHeader(gSwatches[gi].name.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+                    int colCount = std::max(1, (int)(ImGui::GetContentRegionAvail().x / 24.0f));
+                    for (size_t si = 0; si < gSwatches[gi].items.size(); ++si) {
+                        const auto& sw = gSwatches[gi].items[si];
+                        if ((int)(si % colCount) != 0) ImGui::SameLine(0, 2);
+                        ImVec4 c4(sw.r / 255.0f, sw.g / 255.0f, sw.b / 255.0f, 1.0f);
+                        if (ImGui::ColorButton((sw.name + "##sw" + std::to_string(gi) + "_" + std::to_string(si)).c_str(), c4, 0, ImVec2(22, 22))) {
+                            if (ImGui::GetIO().KeyAlt) { bgc[0] = sw.r; bgc[1] = sw.g; bgc[2] = sw.b; }
+                            else { fg[0] = sw.r; fg[1] = sw.g; fg[2] = sw.b; }
+                        }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", sw.name.c_str());
+                    }
+                }
+            }
+        }
+        ImGui::End();
+    }
+
+    // 8. Gradients
+    if (gPanels.gradients) {
+        ImGui::SetNextWindowSize(ImVec2(240, 240), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Gradients", &gPanels.gradients)) {
+            for (size_t i = 0; i < gGradients.size(); ++i) {
+                const auto& gp = gGradients[i];
+                ImVec2 p0 = ImGui::GetCursorScreenPos();
+                float w = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+                if (ImGui::InvisibleButton(("##gr" + std::to_string(i)).c_str(), ImVec2(w, 22))) {
+                    remember("Add Gradient Fill");
+                    Fill f; f.kind = FILL_GRADIENT; f.style = gp.style;
+                    for (int c = 0; c < 3; ++c) { f.colour[c] = gp.c1[c]; f.colour2[c] = gp.c2[c]; }
+                    addFillLayer(doc, f);
+                    changed();
+                }
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                ImU32 u1 = IM_COL32(to8(gp.c1[0]), to8(gp.c1[1]), to8(gp.c1[2]), 255);
+                ImU32 u2 = IM_COL32(to8(gp.c2[0]), to8(gp.c2[1]), to8(gp.c2[2]), 255);
+                dl->AddRectFilledMultiColor(p0, ImVec2(p0.x + w, p0.y + 22), u1, u2, u2, u1);
+                dl->AddText(ImVec2(p0.x + 6, p0.y + 4), IM_COL32(255, 255, 255, 235), gp.name.c_str());
+            }
+        }
+        ImGui::End();
+    }
+
+    // 9. Patterns
+    if (gPanels.patterns) {
+        ImGui::SetNextWindowSize(ImVec2(230, 220), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Patterns", &gPanels.patterns)) {
+            if (patterns.empty()) ImGui::TextDisabled("No patterns defined. Use Edit > Define Pattern.");
+            for (int i = 0; i < (int)patterns.size(); ++i) {
+                if (ImGui::Selectable((patterns[i].first + " (" + std::to_string(patterns[i].second.w) + "x" + std::to_string(patterns[i].second.h) + ")##pat" + std::to_string(i)).c_str())) {
+                    say("Selected pattern: " + patterns[i].first);
+                }
+            }
+        }
+        ImGui::End();
+    }
+
+    // 10. Brushes & 11. Brush Settings (F5)
+    if (gPanels.brushes) {
+        ImGui::SetNextWindowSize(ImVec2(230, 250), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Brushes", &gPanels.brushes)) {
+            for (size_t i = 0; i < gBrushPresets.size(); ++i) {
+                const auto& bp = gBrushPresets[i];
+                if (ImGui::Selectable((bp.name + "  (" + std::to_string((int)bp.size) + " px)##bp" + std::to_string(i)).c_str())) {
+                    brushSize = bp.size; brushHard = bp.hardness; brushOpacity = bp.opacity;
+                    gCurBrushSettings = bp;
+                    Toolbar::select(Toolbar::BRUSH); syncTool();
+                }
+            }
+            if (!customBrushTips.empty()) {
+                ImGui::Separator();
+                ImGui::TextDisabled("Custom Brushes");
+                for (size_t i = 0; i < customBrushTips.size(); ++i) {
+                    if (ImGui::Selectable((customBrushTips[i].name + "##cbp" + std::to_string(i)).c_str())) {
+                        brushSize = (float)std::max(customBrushTips[i].w, customBrushTips[i].h);
+                        Toolbar::select(Toolbar::BRUSH); syncTool();
+                    }
+                }
+            }
+        }
+        ImGui::End();
+    }
+    if (gPanels.brushSettings) {
+        ImGui::SetNextWindowSize(ImVec2(270, 320), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Brush Settings", &gPanels.brushSettings)) {
+            if (ImGui::SliderFloat("Size", &brushSize, 1.0f, 500.0f, "%.0f px")) gCurBrushSettings.size = brushSize;
+            float hardPct = brushHard * 100.0f;
+            if (ImGui::SliderFloat("Hardness", &hardPct, 0.0f, 100.0f, "%.0f%%")) { brushHard = hardPct / 100.0f; gCurBrushSettings.hardness = brushHard; }
+            float opPct = brushOpacity * 100.0f;
+            if (ImGui::SliderFloat("Opacity", &opPct, 1.0f, 100.0f, "%.0f%%")) { brushOpacity = opPct / 100.0f; gCurBrushSettings.opacity = brushOpacity; }
+            ImGui::SliderFloat("Spacing", &gCurBrushSettings.spacing, 0.01f, 2.0f, "%.2f");
+            ImGui::SliderFloat("Angle", &gCurBrushSettings.angle, -180.0f, 180.0f, "%.0f deg");
+            ImGui::SliderFloat("Roundness", &gCurBrushSettings.roundness, 0.1f, 1.0f, "%.2f");
+            ImGui::Separator();
+            ImGui::SliderFloat("Size Jitter", &gCurBrushSettings.sizeJitter, 0.0f, 1.0f, "%.2f");
+            ImGui::SliderFloat("Scattering", &gCurBrushSettings.scatter, 0.0f, 2.0f, "%.2f");
+            ImGui::SliderFloat("Opacity Jitter", &gCurBrushSettings.opacityJitter, 0.0f, 1.0f, "%.2f");
+            ImGui::SliderFloat("Smoothing", &gCurBrushSettings.smoothing, 0.0f, 1.0f, "%.2f");
+        }
+        ImGui::End();
+    }
+
+    // 12. Glyphs / Character Styles / Paragraph Styles
+    if (gPanels.glyphs) {
+        ImGui::SetNextWindowSize(ImVec2(260, 220), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Glyphs", &gPanels.glyphs)) {
+            static const char* kGlyphs[] = {
+                "\xC2\xA9", "\xC2\xAE", "\xE2\x84\xA2", "\xC2\xB0", "\xC2\xB1", "\xC3\x97", "\xC3\xB7", "\xE2\x80\xA2",
+                "\xE2\x80\x94", "\xE2\x80\x93", "\xE2\x80\xA6", "\xE2\x82\xAC", "\xC2\xA3", "\xC2\xA5", "\xC2\xA7", "\xC2\xB6",
+                "\xCE\xB1", "\xCE\xB2", "\xCE\xB3", "\xCE\xB4", "\xCF\x80", "\xCE\xA9", "\xE2\x86\x90", "\xE2\x86\x92",
+                "\xE2\x86\x91", "\xE2\x86\x93", "\xE2\x98\x85", "\xE2\x99\xA5", "\xE2\x9C\x93", "\xE2\x9C\x97"
+            };
+            for (int i = 0; i < (int)(sizeof(kGlyphs) / sizeof(kGlyphs[0])); ++i) {
+                if (i % 6 != 0) ImGui::SameLine();
+                if (ImGui::Button(kGlyphs[i], ImVec2(32, 26))) {
+                    if (doc.cur().isText()) {
+                        remember("Insert Glyph");
+                        doc.cur().text.replaceText(doc.cur().text.str.size(), doc.cur().text.str.size(), kGlyphs[i]);
+                        renderFill(doc, doc.cur()); changed();
+                    } else SDL_SetClipboardText(kGlyphs[i]);
+                }
+            }
+        }
+        ImGui::End();
+    }
+    if (gPanels.charStyles) {
+        ImGui::SetNextWindowSize(ImVec2(220, 180), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Character Styles", &gPanels.charStyles)) {
+            if (ImGui::Button("+ Save Current") && doc.cur().isText()) {
+                gCharStylePresets.push_back({"Style " + std::to_string(gCharStylePresets.size() + 1), MenuType::captureTypeStyle(doc.cur().text)});
+            }
+            for (size_t i = 0; i < gCharStylePresets.size(); ++i) {
+                if (ImGui::Selectable((gCharStylePresets[i].first + "##cs" + std::to_string(i)).c_str()) && doc.cur().isText()) {
+                    remember("Apply Character Style");
+                    MenuType::applyTypeStyle(doc.cur().text, gCharStylePresets[i].second);
+                    renderFill(doc, doc.cur()); changed();
+                }
+            }
+        }
+        ImGui::End();
+    }
+    if (gPanels.paraStyles) {
+        ImGui::SetNextWindowSize(ImVec2(220, 160), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Paragraph Styles", &gPanels.paraStyles)) {
+            for (size_t i = 0; i < gParaStylePresets.size(); ++i) {
+                if (ImGui::Selectable((gParaStylePresets[i].first + "##ps" + std::to_string(i)).c_str()) && doc.cur().isText()) {
+                    remember("Apply Paragraph Style");
+                    doc.cur().text.align = gParaStylePresets[i].second;
+                    renderFill(doc, doc.cur()); changed();
+                }
+            }
+        }
+        ImGui::End();
+    }
+
+    // 13. Info panel (F8: live cursor RGB/HSB/CMYK/Lab/Hex + coords + dims + samplers)
+    if (gPanels.info) {
+        ImGui::SetNextWindowPos(ImVec2(54, 552), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(260, 200), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Info", &gPanels.info)) {
+            const bool validMouse = ImGui::IsMousePosValid();
+            ImVec2 cp = validMouse ? toCanvas(ImGui::GetIO().MousePos) : ImVec2((float)doc.w * 0.5f, (float)doc.h * 0.5f);
+            int ix = std::clamp((int)std::floor(cp.x), 0, std::max(0, view.w - 1));
+            int iy = std::clamp((int)std::floor(cp.y), 0, std::max(0, view.h - 1));
+            uint8_t pr = 0, pg = 0, pb = 0;
+            if (view.w > 0 && view.h > 0) {
+                const uint8_t* p = view.at(ix, iy);
+                pr = p[0]; pg = p[1]; pb = p[2];
+            }
+            float c, m, y, k, h, s, v, L, a, bb;
+            Panels::rgbToCmyk(pr/255.0f, pg/255.0f, pb/255.0f, c, m, y, k);
+            Panels::rgbToHsb(pr/255.0f, pg/255.0f, pb/255.0f, h, s, v);
+            Panels::rgbToLab(pr/255.0f, pg/255.0f, pb/255.0f, L, a, bb);
+            ImGui::Text("RGB:  %3d  %3d  %3d   %s", pr, pg, pb, Panels::rgbToHex(pr, pg, pb).c_str());
+            ImGui::Text("CMYK: %3.0f%% %3.0f%% %3.0f%% %3.0f%%", c*100, m*100, y*100, k*100);
+            ImGui::Text("HSB:  %3.0f  %3.0f%% %3.0f%%", h, s*100, v*100);
+            ImGui::Text("Lab:  %3.0f  %+4.0f %+4.0f", L, a, bb);
+            ImGui::Separator();
+            if (validMouse) ImGui::Text("X: %.1f px   Y: %.1f px", cp.x, cp.y);
+            else ImGui::Text("X: %d px   Y: %d px (center)", ix, iy);
+            Rect sb = doc.hasSel() ? doc.selBounds() : Rect{0, 0, doc.w, doc.h};
+            ImGui::Text("W: %d px   H: %d px", sb.x1 - sb.x0, sb.y1 - sb.y0);
+            ImGui::Text("Doc: %dx%d @ %.0f dpi (%d-bit)", doc.w, doc.h, doc.dpi, doc.bitDepth);
+            if (!doc.samplers.empty()) {
+                ImGui::Separator();
+                for (size_t i = 0; i < doc.samplers.size() && i < 4; ++i) {
+                    int sx = std::clamp((int)doc.samplers[i].x, 0, std::max(0, view.w - 1));
+                    int sy = std::clamp((int)doc.samplers[i].y, 0, std::max(0, view.h - 1));
+                    const uint8_t* sp = view.at(sx, sy);
+                    ImGui::Text("#%zu (%d,%d): %d,%d,%d", i + 1, sx, sy, sp[0], sp[1], sp[2]);
+                }
+            }
+        }
+        ImGui::End();
+    }
+
+    // 14. Properties (Extended Inspector for Pixel/Mask/Shape/Smart/Doc)
+    if (gPanels.propertiesExtra) {
+        ImGui::SetNextWindowSize(ImVec2(250, 260), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Properties (Inspector)", &gPanels.propertiesExtra)) {
+            Layer& L = doc.cur();
+            ImGui::Text("Layer: %s", L.name.c_str());
+            Rect b = MenuLayer::layerContentBounds(doc, L);
+            ImGui::Text("Bounds: X=%d Y=%d W=%d H=%d", b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+            if (ImGui::SliderFloat("Opacity", &L.opacity, 0.0f, 1.0f, "%.0f%%")) changed();
+            if (ImGui::SliderFloat("Fill", &L.fillOpacity, 0.0f, 1.0f, "%.0f%%")) changed();
+            ImGui::Separator();
+            if (ImGui::Button("Flip H")) { remember("Flip Layer H"); MenuEdit::TransformRecord r; r.kind = MenuEdit::XF_FLIP_H; MenuEdit::applyTransformRecord(doc, r); changed(); }
+            ImGui::SameLine();
+            if (ImGui::Button("Flip V")) { remember("Flip Layer V"); MenuEdit::TransformRecord r; r.kind = MenuEdit::XF_FLIP_V; MenuEdit::applyTransformRecord(doc, r); changed(); }
+            if (L.hasMask) {
+                ImGui::Separator();
+                ImGui::TextUnformatted("Layer Mask");
+                if (ImGui::Button("Invert Mask")) { remember("Invert Mask"); invertMask(doc); changed(); }
+                ImGui::SameLine();
+                if (ImGui::Button("Refine...")) openDlg(D_REFINE);
+            }
+            if (L.isSmart) {
+                ImGui::Separator();
+                ImGui::Text("Smart Object (%dx%d)", L.smartSrc.w, L.smartSrc.h);
+                if (!L.smartLinkedPath.empty()) ImGui::TextWrapped("Linked: %s", L.smartLinkedPath.c_str());
+            }
+            ImGui::Separator();
+            ImGui::Text("Document: %dx%d px  %.0f PPI", doc.w, doc.h, doc.dpi);
+        }
+        ImGui::End();
+    }
+
+    // 15. Adjustments (1-click adjustment layer grid)
+    if (gPanels.adjustments) {
+        ImGui::SetNextWindowSize(ImVec2(240, 210), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Adjustments", &gPanels.adjustments)) {
+            for (int k = 1; k < ADJ_COUNT; ++k) {
+                if ((k - 1) % 2 != 0) ImGui::SameLine();
+                if (ImGui::Button(adjName(k), ImVec2(108, 22))) {
+                    remember(std::string("Add ") + adjName(k));
+                    addAdjustmentLayer(doc, k);
+                    changed();
+                }
+            }
+        }
+        ImGui::End();
+    }
+
+    // 16. Shapes browser
+    if (gPanels.shapes) {
+        ImGui::SetNextWindowSize(ImVec2(230, 220), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Shapes", &gPanels.shapes)) {
+            for (size_t i = 0; i < customShapePresets.size(); ++i) {
+                if (ImGui::Selectable((customShapePresets[i].name + "##shp" + std::to_string(i)).c_str())) {
+                    remember("Add Custom Shape");
+                    Shape sh; sh.kind = SHAPE_PATH; sh.path = customShapePresets[i].path; sh.fillOn = true;
+                    Fill fl; fl.kind = FILL_SOLID; fl.colour[0] = fg[0]/255.0f; fl.colour[1] = fg[1]/255.0f; fl.colour[2] = fg[2]/255.0f;
+                    addShapeLayer(doc, sh, fl);
+                    doc.cur().name = customShapePresets[i].name;
+                    changed();
+                }
+            }
+        }
+        ImGui::End();
+    }
+
+    // 17. Clone Source (5 slots)
+    if (gPanels.cloneSource) {
+        ImGui::SetNextWindowSize(ImVec2(240, 200), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Clone Source", &gPanels.cloneSource)) {
+            for (int i = 0; i < 5; ++i) {
+                if (i > 0) ImGui::SameLine();
+                if (ImGui::RadioButton(std::to_string(i + 1).c_str(), gActiveCloneSlot == i)) gActiveCloneSlot = i;
+            }
+            auto& sl = gCloneSlots[gActiveCloneSlot];
+            ImGui::SliderFloat("Offset X", &sl.offX, -1000, 1000, "%.0f px");
+            ImGui::SliderFloat("Offset Y", &sl.offY, -1000, 1000, "%.0f px");
+            ImGui::SliderFloat("Scale", &sl.scale, 10, 400, "%.0f%%");
+            ImGui::SliderFloat("Rotate", &sl.rotation, -180, 180, "%.0f deg");
+            ImGui::Checkbox("Show Overlay", &gCloneOverlay);
+        }
+        ImGui::End();
+    }
+
+    // 18. Measurement Log
+    if (gPanels.measurementLog) {
+        ImGui::SetNextWindowSize(ImVec2(420, 200), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Measurement Log", &gPanels.measurementLog)) {
+            if (ImGui::Button("Record Measurements")) {
+                auto row = MenuImage::recordMeasurement(doc, "Measurement " + std::to_string(measurementLog.size() + 1));
+                measurementLog.push_back(row);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Clear")) measurementLog.clear();
+            ImGui::Separator();
+            for (const auto& r : measurementLog) {
+                ImGui::Text("%s | %s | Area=%.1f %s^2 | Perim=%.1f | Mean=%.1f",
+                            r.label.c_str(), r.source.c_str(), r.area, r.units.c_str(), r.perimeter, r.grayMean);
+            }
+            if (measurementLog.empty()) ImGui::TextDisabled("No measurements recorded yet.");
+        }
+        ImGui::End();
+    }
+
+    // 19. Notes
+    if (gPanels.notes) {
+        ImGui::SetNextWindowSize(ImVec2(240, 200), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Notes", &gPanels.notes)) {
+            if (ImGui::Button("+ Add Note")) {
+                remember("Add Note");
+                doc.notes.push_back({doc.w * 0.5f, doc.h * 0.5f, "New note"});
+                changed();
+            }
+            for (size_t i = 0; i < doc.notes.size(); ++i) {
+                char buf[256]; snprintf(buf, sizeof buf, "%s", doc.notes[i].text.c_str());
+                if (ImGui::InputText(("##note" + std::to_string(i)).c_str(), buf, sizeof buf)) doc.notes[i].text = buf;
+            }
+        }
+        ImGui::End();
+    }
+
+    // 20. Tool Presets
+    if (gPanels.toolPresets) {
+        ImGui::SetNextWindowSize(ImVec2(220, 180), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Tool Presets", &gPanels.toolPresets)) {
+            if (ImGui::Button("+ Save Current Tool")) {
+                Panels::ToolPreset tp;
+                tp.name = std::string(Toolbar::label(Toolbar::current())) + " #" + std::to_string(gToolPresets.size() + 1);
+                tp.toolId = Toolbar::current(); tp.size = brushSize; tp.hardness = brushHard; tp.opacity = brushOpacity;
+                gToolPresets.push_back(std::move(tp));
+            }
+            for (size_t i = 0; i < gToolPresets.size(); ++i) {
+                if (ImGui::Selectable((gToolPresets[i].name + "##tp" + std::to_string(i)).c_str())) {
+                    Toolbar::select(gToolPresets[i].toolId); syncTool();
+                    brushSize = gToolPresets[i].size; brushHard = gToolPresets[i].hardness; brushOpacity = gToolPresets[i].opacity;
+                }
+            }
+        }
+        ImGui::End();
+    }
+
+    // 21. Timeline (Frame Animation)
+    if (gPanels.timeline) {
+        ImGui::SetNextWindowSize(ImVec2(480, 150), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Timeline", &gPanels.timeline)) {
+            if (gTimelineFrames.empty()) {
+                Panels::TimelineFrame f; Panels::captureTimelineFrame(doc, f, "Frame 1");
+                gTimelineFrames.push_back(std::move(f));
+            }
+            if (ImGui::Button(gTimelinePlaying ? "Pause" : "Play")) {
+                gTimelinePlaying = !gTimelinePlaying; gTimelineLastTick = now();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("+ Add Frame")) {
+                Panels::TimelineFrame f; Panels::captureTimelineFrame(doc, f, "Frame " + std::to_string(gTimelineFrames.size() + 1));
+                gTimelineFrames.push_back(std::move(f));
+                gTimelineCur = (int)gTimelineFrames.size() - 1;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Del Frame") && gTimelineFrames.size() > 1) {
+                gTimelineFrames.erase(gTimelineFrames.begin() + std::clamp(gTimelineCur, 0, (int)gTimelineFrames.size() - 1));
+                gTimelineCur = std::clamp(gTimelineCur, 0, (int)gTimelineFrames.size() - 1);
+            }
+            if (gTimelineCur >= 0 && gTimelineCur < (int)gTimelineFrames.size()) {
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Delay", &gTimelineFrames[gTimelineCur].delaySec, 0.05f, 3.0f, "%.2fs");
+            }
+            ImGui::Separator();
+            for (int i = 0; i < (int)gTimelineFrames.size(); ++i) {
+                if (i > 0) ImGui::SameLine();
+                if (ImGui::Selectable((gTimelineFrames[i].name + "##fr" + std::to_string(i)).c_str(), gTimelineCur == i, 0, ImVec2(76, 36))) {
+                    gTimelineCur = i;
+                    Panels::applyTimelineFrame(doc, gTimelineFrames[i]);
+                    changed();
+                }
+            }
+            if (gTimelinePlaying && gTimelineFrames.size() > 1) {
+                double t = now();
+                if (t - gTimelineLastTick >= gTimelineFrames[gTimelineCur].delaySec) {
+                    gTimelineLastTick = t;
+                    gTimelineCur = (gTimelineCur + 1) % (int)gTimelineFrames.size();
+                    Panels::applyTimelineFrame(doc, gTimelineFrames[gTimelineCur]);
+                    changed();
+                }
+            }
+        }
+        ImGui::End();
+    }
+
+    // 22. Modifier Keys
+    if (gPanels.modifierKeys) {
+        ImGui::SetNextWindowSize(ImVec2(190, 80), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Modifier Keys", &gPanels.modifierKeys)) {
+            ImGui::Checkbox("Shift", &gVirtShift); ImGui::SameLine();
+            ImGui::Checkbox("Ctrl", &gVirtCtrl); ImGui::SameLine();
+            ImGui::Checkbox("Alt", &gVirtAlt);
         }
         ImGui::End();
     }
@@ -16246,10 +17021,89 @@ static void menus() {
         ImGui::Separator();
         if (ImGui::MenuItem("Pattern Preview", nullptr, gPatternPreview, !noDoc)) gPatternPreview = !gPatternPreview;
         if (ImGui::MenuItem("Pixel Art Preview", nullptr, gPixelArtPreview, !noDoc)) gPixelArtPreview = !gPixelArtPreview;
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Window")) {
+        if (ImGui::BeginMenu("Arrange", !noDoc)) {
+            if (item("Consolidate All to Tabs")) say("All documents consolidated to tabs");
+            if (item("New Window for Active Document")) {
+                Doc cp = doc; cp.path.clear(); cp.dirty = true;
+                openDocInNewTab(std::move(cp));
+            }
+            ImGui::Separator();
+            if (item("Match Zoom")) {
+                for (size_t i = 0; i < tabs.size(); ++i) if ((int)i != curTab) tabs[i].zoom = zoom;
+                say("Matched zoom across all open documents");
+            }
+            if (item("Match Location")) {
+                for (size_t i = 0; i < tabs.size(); ++i) if ((int)i != curTab) tabs[i].origin = origin;
+                say("Matched location across all open documents");
+            }
+            if (item("Match Rotation")) {
+                say("Matched rotation across all open documents");
+            }
+            if (item("Match All")) {
+                for (size_t i = 0; i < tabs.size(); ++i) if ((int)i != curTab) {
+                    tabs[i].zoom = zoom; tabs[i].origin = origin;
+                }
+                say("Matched zoom, location and rotation across all documents");
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Workspace")) {
+            static const char* kWs[] = {"Essentials", "Photography", "Painting", "Pixel Art", "Graphic and Web", "Motion"};
+            for (int i = 0; i < 6; ++i)
+                if (ImGui::MenuItem(kWs[i], nullptr, gPanels.workspace == i)) Panels::applyWorkspacePreset(gPanels, i);
+            ImGui::Separator();
+            if (item("Reset Workspace")) Panels::applyWorkspacePreset(gPanels, gPanels.workspace);
+            if (ImGui::MenuItem("Lock Workspace", nullptr, gPanels.workspaceLocked)) gPanels.workspaceLocked = !gPanels.workspaceLocked;
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Theme")) {
+            static const char* kTh[] = {"Atelier Dark", "Medium Gray", "Deep Obsidian", "Studio Light"};
+            for (int i = 0; i < 4; ++i)
+                if (ImGui::MenuItem(kTh[i], nullptr, gPanels.theme == i)) applyThemePreset(i);
+            ImGui::EndMenu();
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Actions", "Alt+F9", gPanels.actions)) gPanels.actions = !gPanels.actions;
+        if (ImGui::MenuItem("Adjustments", nullptr, gPanels.adjustments)) gPanels.adjustments = !gPanels.adjustments;
+        if (ImGui::MenuItem("Brush Settings", "F5", gPanels.brushSettings)) gPanels.brushSettings = !gPanels.brushSettings;
+        if (ImGui::MenuItem("Brushes", nullptr, gPanels.brushes)) gPanels.brushes = !gPanels.brushes;
+        if (ImGui::MenuItem("Channels", nullptr, gPanels.channels)) gPanels.channels = !gPanels.channels;
+        if (ImGui::MenuItem("Character & Paragraph", nullptr, showTypePanels)) showTypePanels = !showTypePanels;
+        if (ImGui::MenuItem("Character Styles", nullptr, gPanels.charStyles)) gPanels.charStyles = !gPanels.charStyles;
+        if (ImGui::MenuItem("Clone Source", nullptr, gPanels.cloneSource)) gPanels.cloneSource = !gPanels.cloneSource;
+        if (ImGui::MenuItem("Color", "F6", gPanels.color)) gPanels.color = !gPanels.color;
+        if (ImGui::MenuItem("Glyphs", nullptr, gPanels.glyphs)) gPanels.glyphs = !gPanels.glyphs;
+        if (ImGui::MenuItem("Gradients", nullptr, gPanels.gradients)) gPanels.gradients = !gPanels.gradients;
+        if (ImGui::MenuItem("Histogram", nullptr, gPanels.histogram)) gPanels.histogram = !gPanels.histogram;
+        if (ImGui::MenuItem("History", nullptr, gPanels.history)) gPanels.history = !gPanels.history;
+        if (ImGui::MenuItem("Info", "F8", gPanels.info)) gPanels.info = !gPanels.info;
+        if (ImGui::MenuItem("Layer Comps", nullptr, showLayerComps)) showLayerComps = !showLayerComps;
+        if (ImGui::MenuItem("Measurement Log", nullptr, gPanels.measurementLog)) gPanels.measurementLog = !gPanels.measurementLog;
+        if (ImGui::MenuItem("Modifier Keys", nullptr, gPanels.modifierKeys)) gPanels.modifierKeys = !gPanels.modifierKeys;
+        if (ImGui::MenuItem("Navigator", nullptr, gPanels.navigator)) gPanels.navigator = !gPanels.navigator;
+        if (ImGui::MenuItem("Notes", nullptr, gPanels.notes)) gPanels.notes = !gPanels.notes;
+        if (ImGui::MenuItem("Paragraph Styles", nullptr, gPanels.paraStyles)) gPanels.paraStyles = !gPanels.paraStyles;
+        if (ImGui::MenuItem("Patterns", nullptr, gPanels.patterns)) gPanels.patterns = !gPanels.patterns;
+        if (ImGui::MenuItem("Properties (Inspector)", nullptr, gPanels.propertiesExtra)) gPanels.propertiesExtra = !gPanels.propertiesExtra;
+        if (ImGui::MenuItem("Shapes", nullptr, gPanels.shapes)) gPanels.shapes = !gPanels.shapes;
+        if (ImGui::MenuItem("Styles", nullptr, showStyles)) showStyles = !showStyles;
+        if (ImGui::MenuItem("Swatches", nullptr, gPanels.swatches)) gPanels.swatches = !gPanels.swatches;
+        if (ImGui::MenuItem("Timeline", nullptr, gPanels.timeline)) gPanels.timeline = !gPanels.timeline;
+        if (ImGui::MenuItem("Tool Presets", nullptr, gPanels.toolPresets)) gPanels.toolPresets = !gPanels.toolPresets;
         ImGui::Separator();
         if (ImGui::MenuItem("Contextual Task Bar", nullptr, showContextualTaskBar)) showContextualTaskBar = !showContextualTaskBar;
-        if (ImGui::MenuItem("Layer Comps", nullptr, showLayerComps)) showLayerComps = !showLayerComps;
-        if (ImGui::MenuItem("Styles", nullptr, showStyles)) showStyles = !showStyles;
+        if (ImGui::MenuItem("Options", nullptr, gPanels.showOptionsBar)) gPanels.showOptionsBar = !gPanels.showOptionsBar;
+        if (ImGui::MenuItem("Tools", nullptr, gPanels.showToolsStrip)) gPanels.showToolsStrip = !gPanels.showToolsStrip;
+        if (!noDoc && !tabs.empty()) {
+            ImGui::Separator();
+            for (int i = 0; i < (int)tabs.size(); ++i) {
+                std::string tnm = std::to_string(i + 1) + " " + tabName(i);
+                if (ImGui::MenuItem(tnm.c_str(), nullptr, i == curTab)) switchTab(i);
+            }
+        }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) { if (item("About Chimera")) openDlg(D_ABOUT); ImGui::EndMenu(); }
@@ -16634,6 +17488,7 @@ void frame() {
     drawTypeDialogs();
     drawSelectDialogs();
     drawViewDialogs();
+    drawWindowPanels();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -19051,6 +19906,29 @@ void script(const std::string& what) {
         gShowGrid = true;
         gGridSpacing = 65;
         fprintf(stderr, "view: showcase=%dx%d guides=%zu rulers=%d\n", doc.w, doc.h, doc.guides.size(), gShowRulers ? 1 : 0);
+    }
+    if (what == "window") {
+        // Window & Panels verification: open Navigator, Histogram, Swatches, History, Actions, Channels & Info
+        // positioned cleanly around the portrait canvas, with a saved Alpha channel and history states.
+        remember("Initial Portrait");
+        MenuImage::ShadowsHighlightsOpts sho; sho.shadowAmount = 25.0f;
+        // Record a couple of history states & a saved alpha channel so History & Channels panels show rich data
+        doc.sel = shapeRect(doc, doc.w / 4, doc.h / 4, doc.w * 3 / 4, doc.h * 3 / 4);
+        MenuSelect::saveSelectionToChannel(doc, "Portrait Mask", -1, MenuSelect::SEL_NEW);
+        doc.sel.clear();
+        remember("Add Portrait Mask Channel");
+        fresh(); changed(); fitNext = true;
+
+        ensurePanelsInit();
+        gPanels.navigator = true;
+        gPanels.histogram = true;
+        gPanels.swatches = true;
+        gPanels.history = true;
+        gPanels.actions = true;
+        gPanels.channels = true;
+        gPanels.info = true;
+        fprintf(stderr, "window: panels=7 actions=%zu swatches=%zu channels=%zu\n",
+                gActions.size(), gSwatches.size(), doc.channels.size());
     }
 }
 

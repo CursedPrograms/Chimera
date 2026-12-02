@@ -12,6 +12,7 @@
 #include "menu_type.h"
 #include "menu_select.h"
 #include "menu_view.h"
+#include "panels_window.h"
 #include "util.h"
 #include <algorithm>
 #include <cmath>
@@ -976,6 +977,91 @@ static bool testViewProofGamutHdrAndGuides() {
     return true;
 }
 
+// 19. Window Panels: Histogram stats, Color conversions (HSB/CMYK/Lab/Hex), Swatches, Gradients & Brushes
+// after PhotoCraft (crates/ui-egui/src/panels/histogram_panel.rs, color.rs, swatches_ui.rs, brush_panel.rs)
+static bool testWindowHistogramColorSwatchesAndBrushes() {
+    // Histogram: half pixels value 50, half pixels value 150 -> mean=100, stdDev=50, pixels=64
+    Image im(8, 8);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x) {
+            uint8_t v = (x < 4) ? 50 : 150;
+            uint8_t* p = im.at(x, y);
+            p[0] = p[1] = p[2] = v; p[3] = 255;
+        }
+    auto hd = Panels::computeHistogram(im);
+    if (hd.lum.pixels != 64 || std::abs(hd.lum.mean - 100.0) > 1e-4 || std::abs(hd.lum.stdDev - 50.0) > 1e-4) return false;
+
+    // Selection-scoped histogram counts only selected left half (mean=50, stdDev=0)
+    std::vector<uint8_t> sel(64, 0);
+    for (int y = 0; y < 8; ++y) for (int x = 0; x < 4; ++x) sel[y * 8 + x] = 255;
+    auto hsel = Panels::computeHistogram(im, &sel);
+    if (hsel.lum.pixels != 32 || std::abs(hsel.lum.mean - 50.0) > 1e-4 || hsel.lum.stdDev > 1e-4) return false;
+
+    // Color conversions round-trip: Atelier blue (0, 123, 183)
+    float r = 0.0f, g = 123.0f / 255.0f, b = 183.0f / 255.0f;
+    float h, s, v, r2, g2, b2;
+    Panels::rgbToHsb(r, g, b, h, s, v);
+    Panels::hsbToRgb(h, s, v, r2, g2, b2);
+    if (std::abs(r - r2) > 1e-3f || std::abs(g - g2) > 1e-3f || std::abs(b - b2) > 1e-3f) return false;
+
+    float c, m, y, k;
+    Panels::rgbToCmyk(r, g, b, c, m, y, k);
+    Panels::cmykToRgb(c, m, y, k, r2, g2, b2);
+    if (std::abs(r - r2) > 1e-3f || std::abs(g - g2) > 1e-3f || std::abs(b - b2) > 1e-3f) return false;
+
+    float L, a, bb;
+    Panels::rgbToLab(1.0f, 1.0f, 1.0f, L, a, bb);
+    if (std::abs(L - 100.0f) > 0.5f || std::abs(a) > 0.5f || std::abs(bb) > 0.5f) return false;
+
+    if (Panels::rgbToHex(0, 123, 183) != "#007BB7") return false;
+    uint8_t hr, hg, hb;
+    if (!Panels::hexToRgb("#007bb7", hr, hg, hb) || hr != 0 || hg != 123 || hb != 183) return false;
+
+    // Preset libraries non-empty
+    if (Panels::defaultSwatchGroups().size() < 5 || Panels::defaultGradients().size() < 6 || Panels::defaultBrushPresets().size() < 6) return false;
+    return true;
+}
+
+// 20. Window Panels: Actions Engine (play + save/load round-trip), Timeline Frames & Workspace Presets
+// after PhotoCraft (crates/engine/src/actions_cmds.rs, panels/timeline_ui.rs)
+static bool testWindowActionsTimelineAndWorkspaces() {
+    auto acts = Panels::defaultActions();
+    if (acts.size() < 5) return false;
+
+    // Play Sepia Toning + Atelier Frame on a test doc
+    Doc d = newDoc(32, 32, true);
+    for (int i = 0; i < 32 * 32; ++i) { d.layers[0].img.px[i * 4 + 0] = 60; d.layers[0].img.px[i * 4 + 1] = 120; d.layers[0].img.px[i * 4 + 2] = 200; }
+    int ranSepia = Panels::playAction(d, acts[2]); // Sepia Toning
+    if (ranSepia != 1 || !(d.layers[0].img.at(16, 16)[0] > d.layers[0].img.at(16, 16)[2])) return false;
+    int ranFrame = Panels::playAction(d, acts[4]); // Atelier Frame
+    if (ranFrame != 1 || d.layers.size() != 2 || d.layers[1].img.at(0, 0)[2] != 183) return false;
+
+    // Save/Load Actions round-trip
+    std::string p = (std::filesystem::temp_directory_path() / "chimera_actions_test.txt").string();
+    if (!Panels::saveActionsFile(acts, p)) return false;
+    std::vector<Panels::ActionItem> loaded;
+    if (!Panels::loadActionsFile(loaded, p)) return false;
+    std::error_code ec; std::filesystem::remove(p, ec);
+    if (loaded.size() != acts.size() || loaded[0].name != acts[0].name) return false;
+
+    // Timeline capture/apply restores layer visibility states
+    Panels::TimelineFrame f1, f2;
+    d.layers[1].visible = true; Panels::captureTimelineFrame(d, f1, "F1");
+    d.layers[1].visible = false; Panels::captureTimelineFrame(d, f2, "F2");
+    Panels::applyTimelineFrame(d, f1);
+    if (!d.layers[1].visible) return false;
+    Panels::applyTimelineFrame(d, f2);
+    if (d.layers[1].visible) return false;
+
+    // Workspace presets configure distinct panel sets
+    Panels::PanelState ps;
+    Panels::applyWorkspacePreset(ps, 1); // Photography
+    if (!ps.histogram || !ps.navigator || !ps.info) return false;
+    Panels::applyWorkspacePreset(ps, 5); // Motion
+    if (!ps.timeline || ps.histogram) return false;
+    return true;
+}
+
 } // namespace
 
 int runMenuSelfTests(int& totalOut) {
@@ -999,6 +1085,8 @@ int runMenuSelfTests(int& totalOut) {
         {"Select: Grow, Similar, Transform Selection, Convert to Shape, Save/Load Channel & Find Layers", testSelectGrowSimilarTransformShapeAndChannels},
         {"Filter extras: Relight (Retinex Lambertian) & Color to Alpha (exact unmix round-trip)", testFilterRelightAndColorToAlpha},
         {"View: Proof Setup (Viénot Protanopia/CMYK Plates), Gamut Warning, 32-bit Preview & Guide Layout", testViewProofGamutHdrAndGuides},
+        {"Window: Histogram stats, Color conversions (HSB/CMYK/Lab/Hex), Swatches, Gradients & Brushes", testWindowHistogramColorSwatchesAndBrushes},
+        {"Window: Actions Engine (play + persistence), Timeline Frame Animation & Workspace Presets", testWindowActionsTimelineAndWorkspaces},
     };
     int failed = 0;
     for (const Test& t : tests) {
