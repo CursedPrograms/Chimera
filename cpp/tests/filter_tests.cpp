@@ -792,6 +792,92 @@ static bool testSharpenPresetsExactAndSmart() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/stylize2.rs, stylize2/tests.rs, oil.rs tests)
+static bool testStylizeDiffuseExtrudeTilesTraceWindOil() {
+    // 1. Diffuse: Darken Only never brightens, Lighten Only never darkens, Anisotropic reduces noise
+    Work base = makeNoisyWork(24, 20, 0x13579bdfu, false, true);
+    Work dDark = base, dLight = base, dAniso = base;
+    fxDiffuse(dDark, FX_DIFFUSE_DARKEN, 11u);
+    fxDiffuse(dLight, FX_DIFFUSE_LIGHTEN, 11u);
+    fxDiffuse(dAniso, FX_DIFFUSE_ANISOTROPIC, 11u);
+    for (int i = 0; i < 24 * 20; ++i) {
+        const float l0 = fxLuma(&base.px[i * 4]);
+        if (fxLuma(&dDark.px[i * 4]) > l0 + 1e-5f) return false;
+        if (fxLuma(&dLight.px[i * 4]) < l0 - 1e-5f) return false;
+    }
+    if (dAniso.px == base.px) return false;
+
+    // 2. Extrude: swept blocks match direct reference bit-for-bit across flags; Pyramids shade faces
+    Work exBase = makeNoisyWork(32, 24, 0x2545f491u, false, true);
+    for (int flags = 0; flags < 8; ++flags) {
+        FxExtrudeSpec sp;
+        sp.kind = FX_EXTRUDE_BLOCKS;
+        sp.size = 7.0f; sp.depth = 120.0f; sp.seed = 17u;
+        sp.levelBased = (flags & 1) != 0;
+        sp.solidFront = (flags & 2) != 0;
+        sp.maskIncomplete = (flags & 4) != 0;
+        Work fast = exBase, ref = exBase;
+        fxExtrude(fast, {0, 0, 32, 24}, sp);
+        fxExtrudeDirect(ref, {0, 0, 32, 24}, sp);
+        for (size_t i = 0; i < fast.px.size(); ++i)
+            if (std::fabs(fast.px[i] - ref.px[i]) > 1e-5f) return false;
+    }
+    FxExtrudeSpec pyr; pyr.kind = FX_EXTRUDE_PYRAMIDS; pyr.size = 8.0f; pyr.depth = 100.0f;
+    Work exPyr = exBase;
+    fxExtrude(exPyr, {0, 0, 32, 24}, pyr);
+    if (exPyr.px == exBase.px) return false;
+
+    // 3. Wind: scatter streaks match wind_direct bit-for-bit for Wind & Blast in both directions; Stagger shifts rows
+    for (int method : {FX_WIND_WIND, FX_WIND_BLAST}) {
+        for (bool right : {false, true}) {
+            Work fast = exBase, ref = exBase;
+            fxWind(fast, method, right, 777u);
+            fxWindDirect(ref, method, right, 777u);
+            for (size_t i = 0; i < fast.px.size(); ++i)
+                if (std::fabs(fast.px[i] - ref.px[i]) > 1e-5f) return false;
+        }
+    }
+    Work stag = exBase;
+    fxWind(stag, FX_WIND_STAGGER, true, 777u);
+    if (stag.px == exBase.px) return false;
+
+    // 4. Tiles: zero offset is identity; nonzero offset creates shifted tiles and gap fills
+    const uint8_t fg[3] = {255, 0, 0}, bg[3] = {0, 0, 255};
+    Work tZero = exBase;
+    fxTiles(tZero, {0, 0, 32, 24}, 4, 0.0f, FX_TILE_BG, 5u, fg, bg);
+    if (tZero.px != exBase.px) return false;
+    Work tShift = exBase;
+    fxTiles(tShift, {0, 0, 32, 24}, 4, 40.0f, FX_TILE_FG, 5u, fg, bg);
+    if (tShift.px == exBase.px) return false;
+
+    // 5. Trace Contour: draws 1-px black line on lower vs upper side of step edge, white elsewhere
+    Work tc = makeWork(20, 10, 0, 0, 0, 1);
+    for (int y = 0; y < 10; ++y)
+        for (int x = 0; x < 20; ++x)
+            tc.at(x, y)[0] = tc.at(x, y)[1] = tc.at(x, y)[2] = (x < 10 ? 0.2f : 0.8f);
+    Work tcLo = tc, tcHi = tc;
+    fxTraceContour(tcLo, 128.0f, false);
+    fxTraceContour(tcHi, 128.0f, true);
+    if (tcLo.at(9, 5)[0] != 0.0f || tcLo.at(10, 5)[0] != 1.0f || tcLo.at(2, 5)[0] != 1.0f) return false;
+    if (tcHi.at(10, 5)[0] != 0.0f || tcHi.at(9, 5)[0] != 1.0f || tcHi.at(17, 5)[0] != 1.0f) return false;
+
+    // 6. Oil Paint: round_i32 binade test (oil.rs) and flow smoothing + relief lighting
+    const float belowHalf = 0.49999997f;
+    if (fxOilRoundI32(belowHalf) != 0 || fxOilRoundI32(-belowHalf) != 0) return false;
+    if (fxOilRoundI32(0.5f) != 1 || fxOilRoundI32(-0.5f) != -1 || fxOilRoundI32(std::numeric_limits<float>::quiet_NaN()) != 0) return false;
+    Work oil = makeWork(32, 32, 0, 0, 0, 1);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x)
+            oil.at(x, y)[0] = (float)x / 31.0f, oil.at(x, y)[1] = (x < 16 ? 0.2f : 0.8f), oil.at(x, y)[2] = (float)y / 31.0f;
+    FxOilPaintSpec osp;
+    Work oilLit = oil, oilFlat = oil;
+    osp.lighting = true; fxOilPaint(oilLit, osp);
+    osp.lighting = false; fxOilPaint(oilFlat, osp);
+    if (oilLit.px == oil.px || oilLit.px == oilFlat.px) return false;
+    for (float v : oilLit.px) if (!std::isfinite(v) || v < -1e-4f || v > 1.0001f) return false;
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -812,6 +898,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Render: Fibers streaks, Lens Flare (4 lenses + finite guard) and Lighting Effects bump", testRenderFibersLensFlareLighting},
         {"Render: Flame (6 types), Tree (34 species + clip) and Picture Frame (16 styles)", testRenderFlameTreePictureFrame},
         {"Sharpen: Sharpen/More/Edges, exact Unsharp Mask threshold & Smart Sharpen NR", testSharpenPresetsExactAndSmart},
+        {"Stylize: Diffuse, Extrude (swept==direct), Wind (scatter==direct), Tiles, Trace, Oil Paint", testStylizeDiffuseExtrudeTilesTraceWindOil},
     };
     int failed = 0;
     for (const Test& t : tests) {

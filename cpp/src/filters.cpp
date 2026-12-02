@@ -251,6 +251,50 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pf[1] = 1.0f;   // radius (0.1..64 px)
         r.pf[2] = 10.0f;  // reduceNoise (0..100%)
     }
+    // ---- Stylize ----
+    else if (id == "filter.stylize.diffuse") {
+        r.label = "Diffuse";
+        r.pi[0] = FX_DIFFUSE_NORMAL;
+        r.pi[1] = 0; // seed
+    }
+    else if (id == "filter.stylize.extrude") {
+        r.label = "Extrude";
+        r.pi[0] = FX_EXTRUDE_BLOCKS;
+        r.pi[1] = 0; // depthMode: 0=Random, 1=Level-based
+        r.pi[2] = 0; // seed
+        r.pf[0] = 30.0f; // size (2..255)
+        r.pf[1] = 30.0f; // depth (1..255)
+        r.pb[0] = false; // solidFrontFaces
+        r.pb[1] = false; // maskIncompleteBlocks
+    }
+    else if (id == "filter.stylize.oilPaint") {
+        r.label = "Oil Paint";
+        r.pf[0] = 4.0f;   // stylization (0.1..10)
+        r.pf[1] = 5.0f;   // cleanliness (0..10)
+        r.pf[2] = 1.0f;   // scale (0.1..10)
+        r.pf[3] = 5.0f;   // bristleDetail (0..10)
+        r.pf[4] = -60.0f; // angle (-180..180)
+        r.pf[5] = 1.0f;   // shine (0..10)
+        r.pb[0] = true;   // lighting
+    }
+    else if (id == "filter.stylize.tiles") {
+        r.label = "Tiles";
+        r.pi[0] = 10;          // count (1..99)
+        r.pi[1] = FX_TILE_BG;  // fill
+        r.pi[2] = 0;           // seed
+        r.pf[0] = 10.0f;       // maxOffset (1..99%)
+    }
+    else if (id == "filter.stylize.traceContour") {
+        r.label = "Trace Contour";
+        r.pf[0] = 128.0f; // level (0..255)
+        r.pi[0] = 0;      // 0=Lower, 1=Upper
+    }
+    else if (id == "filter.stylize.wind") {
+        r.label = "Wind";
+        r.pi[0] = FX_WIND_WIND;
+        r.pi[1] = 0; // 0=From the Right, 1=From the Left
+        r.pi[2] = 0; // seed
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -517,6 +561,31 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
     if (id == "filter.sharpen.sharpenEdges") { fxSharpenEdges(w); return true; }
     if (id == "filter.sharpen.sharpenMore") { fxSharpenMore(w); return true; }
     if (id == "filter.sharpen.smartSharpen") { fxSmartSharpen(w, r.pf[0], r.pf[1], r.pf[2]); return true; }
+
+    // ---- Stylize ----
+    if (id == "filter.stylize.diffuse") { fxDiffuse(w, r.pi[0], (uint32_t)r.pi[1]); return true; }
+    if (id == "filter.stylize.extrude") {
+        FxExtrudeSpec sp;
+        sp.kind = r.pi[0]; sp.levelBased = (r.pi[1] == 1); sp.seed = (uint32_t)r.pi[2];
+        sp.size = r.pf[0]; sp.depth = r.pf[1];
+        sp.solidFront = r.pb[0]; sp.maskIncomplete = r.pb[1];
+        fxExtrude(w, b, sp);
+        return true;
+    }
+    if (id == "filter.stylize.oilPaint") {
+        FxOilPaintSpec sp;
+        sp.stylization = r.pf[0]; sp.cleanliness = r.pf[1]; sp.scale = r.pf[2];
+        sp.bristleDetail = r.pf[3]; sp.angle = r.pf[4]; sp.shine = r.pf[5];
+        sp.lighting = r.pb[0];
+        fxOilPaint(w, sp);
+        return true;
+    }
+    if (id == "filter.stylize.tiles") {
+        fxTiles(w, b, r.pi[0], r.pf[0], r.pi[1], (uint32_t)r.pi[2], r.fg, r.bg);
+        return true;
+    }
+    if (id == "filter.stylize.traceContour") { fxTraceContour(w, r.pf[0], r.pi[0] == 1); return true; }
+    if (id == "filter.stylize.wind") { fxWind(w, r.pi[0], r.pi[1] == 0, (uint32_t)r.pi[2]); return true; }
 
     // ---- Existing filters ----
     if (id == "filter.distort.twirl") { fxTwirl(w, b, r.pf[0]); return true; }
@@ -930,6 +999,52 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
         ch |= ImGui::IsItemDeactivatedAfterEdit();
         ImGui::SliderFloat("Reduce Noise", &r.pf[2], 0.0f, 100.0f, "%.0f%%");
         ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.stylize.diffuse") {
+        const char* modes[] = {"Normal", "Darken Only", "Lighten Only", "Anisotropic"};
+        ch |= ImGui::Combo("Mode", &r.pi[0], modes, 4);
+        if (ImGui::Button("Randomize")) { r.pi[1] = (int)(SDL_GetTicks() * 2654435761u >> 8); ch = true; }
+    }
+    else if (id == "filter.stylize.extrude") {
+        const char* types[] = {"Blocks", "Pyramids"};
+        ch |= ImGui::Combo("Type", &r.pi[0], types, 2);
+        ImGui::SliderFloat("Size (px)", &r.pf[0], 2.0f, 255.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Depth", &r.pf[1], 1.0f, 255.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* dmodes[] = {"Random", "Level-based"};
+        ch |= ImGui::Combo("Depth Mode", &r.pi[1], dmodes, 2);
+        ch |= ImGui::Checkbox("Solid Front Faces", &r.pb[0]);
+        ch |= ImGui::Checkbox("Mask Incomplete Blocks", &r.pb[1]);
+        if (r.pi[1] == 0 && ImGui::Button("Randomize")) { r.pi[2] = (int)(SDL_GetTicks() * 2654435761u >> 8); ch = true; }
+    }
+    else if (id == "filter.stylize.oilPaint") {
+        ImGui::SliderFloat("Stylization", &r.pf[0], 0.1f, 10.0f, "%.1f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Cleanliness", &r.pf[1], 0.0f, 10.0f, "%.1f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Scale", &r.pf[2], 0.1f, 10.0f, "%.1f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Bristle Detail", &r.pf[3], 0.0f, 10.0f, "%.1f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ch |= ImGui::Checkbox("Lighting", &r.pb[0]);
+        if (r.pb[0]) {
+            ImGui::SliderFloat("Angle", &r.pf[4], -180.0f, 180.0f, "%.0f deg"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::SliderFloat("Shine", &r.pf[5], 0.0f, 10.0f, "%.1f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        }
+    }
+    else if (id == "filter.stylize.tiles") {
+        ImGui::SliderInt("Number of Tiles", &r.pi[0], 1, 99); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Maximum Offset", &r.pf[0], 1.0f, 99.0f, "%.0f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* fills[] = {"Background Color", "Foreground Color", "Inverse Image", "Unaltered Image"};
+        ch |= ImGui::Combo("Fill Empty Area With", &r.pi[1], fills, 4);
+        if (ImGui::Button("Randomize")) { r.pi[2] = (int)(SDL_GetTicks() * 2654435761u >> 8); ch = true; }
+    }
+    else if (id == "filter.stylize.traceContour") {
+        ImGui::SliderFloat("Level", &r.pf[0], 0.0f, 255.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* edges[] = {"Lower", "Upper"};
+        ch |= ImGui::Combo("Edge", &r.pi[0], edges, 2);
+    }
+    else if (id == "filter.stylize.wind") {
+        const char* methods[] = {"Wind", "Blast", "Stagger"};
+        ch |= ImGui::Combo("Method", &r.pi[0], methods, 3);
+        const char* dirs[] = {"From the Right", "From the Left"};
+        ch |= ImGui::Combo("Direction", &r.pi[1], dirs, 2);
+        if (ImGui::Button("Randomize")) { r.pi[2] = (int)(SDL_GetTicks() * 2654435761u >> 8); ch = true; }
     }
 
     return ch;

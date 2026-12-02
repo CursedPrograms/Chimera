@@ -12363,9 +12363,15 @@ static void menus() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Stylize")) {
+            if (item("Diffuse...")) openFilterDlg("filter.stylize.diffuse");
             if (item("Emboss...")) openDlg(D_EMBOSS);
+            if (item("Extrude...")) openFilterDlg("filter.stylize.extrude");
             if (item("Find Edges")) runOneShotFilter("filter.stylize.findEdges");
+            if (item("Oil Paint...")) openFilterDlg("filter.stylize.oilPaint");
             if (item("Solarize")) runOneShotFilter("filter.stylize.solarize");
+            if (item("Tiles...")) openFilterDlg("filter.stylize.tiles");
+            if (item("Trace Contour...")) openFilterDlg("filter.stylize.traceContour");
+            if (item("Wind...")) openFilterDlg("filter.stylize.wind");
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Other")) { if (item("High Pass...")) openDlg(D_HIGHPASS); ImGui::EndMenu(); }

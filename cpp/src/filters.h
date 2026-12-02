@@ -262,6 +262,43 @@ void fxSharpenMore(Work& w);
 void fxSharpenEdges(Work& w);
 void fxSmartSharpen(Work& w, float amount, float radius, float reduceNoise);
 
+// ---------- Group 8: Stylize (filter_stylize.cpp) ----------
+// after PhotoCraft (crates/algo/src/stylize2.rs, stylize2/extrude.rs, stylize2/wind.rs, oil.rs)
+enum FxDiffuseMode { FX_DIFFUSE_NORMAL = 0, FX_DIFFUSE_DARKEN = 1, FX_DIFFUSE_LIGHTEN = 2, FX_DIFFUSE_ANISOTROPIC = 3 };
+enum FxExtrudeType { FX_EXTRUDE_BLOCKS = 0, FX_EXTRUDE_PYRAMIDS = 1 };
+enum FxTileFill { FX_TILE_BG = 0, FX_TILE_FG = 1, FX_TILE_INVERSE = 2, FX_TILE_UNALTERED = 3 };
+enum FxWindMethod { FX_WIND_WIND = 0, FX_WIND_BLAST = 1, FX_WIND_STAGGER = 2 };
+
+struct FxExtrudeSpec {
+    int kind = FX_EXTRUDE_BLOCKS;
+    float size = 30.0f;       // 2..255
+    float depth = 30.0f;      // 1..255
+    bool levelBased = false;
+    bool solidFront = false;
+    bool maskIncomplete = false;
+    uint32_t seed = 0;
+};
+
+struct FxOilPaintSpec {
+    float stylization = 4.0f;   // 0.1..10
+    float cleanliness = 5.0f;   // 0..10
+    float scale = 1.0f;         // 0.1..10
+    float bristleDetail = 5.0f; // 0..10
+    bool lighting = true;
+    float angle = -60.0f;       // -180..180
+    float shine = 1.0f;         // 0..10
+};
+
+void fxDiffuse(Work& w, int mode, uint32_t seed);
+void fxExtrude(Work& w, FxBox b, const FxExtrudeSpec& spec);
+void fxExtrudeDirect(Work& w, FxBox b, const FxExtrudeSpec& spec);
+int fxOilRoundI32(float v);
+void fxOilPaint(Work& w, const FxOilPaintSpec& spec);
+void fxTiles(Work& w, FxBox b, int count, float maxOffset, int fillMode, uint32_t seed, const uint8_t fg[3], const uint8_t bg[3]);
+void fxTraceContour(Work& w, float level, bool upper);
+void fxWind(Work& w, int method, bool fromRight, uint32_t seed);
+void fxWindDirect(Work& w, int method, bool fromRight, uint32_t seed);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);
