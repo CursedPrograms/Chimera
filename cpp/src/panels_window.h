@@ -139,4 +139,20 @@ struct PanelState {
 
 void applyWorkspacePreset(PanelState& ps, int wsIndex);
 
+// ---- Help Menu: Live Search (after PhotoCraft crates/ui-egui/src/menus/search.rs) ----
+struct HelpMenuEntry {
+    std::string id;
+    std::string path;      // e.g. "Image > Adjustments"
+    std::string label;
+    std::string shortcut;
+};
+constexpr int HELP_SEARCH_MAX = 15;
+// 0 prefix of label, 1 prefix of word in label, 2 substring in label, 3 substring in path, -1 no match
+int helpSearchRank(const std::string& query, const std::string& label, const std::string& path);
+std::vector<int> helpSearchEntries(const std::vector<HelpMenuEntry>& items, const std::string& query);
+std::string buildSystemInfoText(const std::string& appVersion, const std::string& glVendor,
+                                const std::string& glRenderer, const std::string& glVersion,
+                                const std::string& sdlVersion, const std::string& imguiVersion,
+                                int cpuCores, const Doc* activeDoc);
+
 } // namespace Panels

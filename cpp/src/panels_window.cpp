@@ -379,4 +379,88 @@ void applyWorkspacePreset(PanelState& ps, int wsIndex) {
     }
 }
 
+// ---------- Help Menu Search (after PhotoCraft crates/ui-egui/src/menus/search.rs) ----------
+
+static std::string toLowerAscii(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return out;
+}
+
+static std::string trimStr(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+// after PhotoCraft (crates/ui-egui/src/menus/search.rs search_rank_in)
+int helpSearchRank(const std::string& query, const std::string& label, const std::string& path) {
+    std::string q = toLowerAscii(trimStr(query));
+    if (q.empty()) return -1;
+    std::string l = toLowerAscii(label);
+    if (l.rfind(q, 0) == 0) return 0;
+    // Any word in label starts with q
+    bool wordStart = true;
+    for (size_t i = 0; i < l.size(); ++i) {
+        unsigned char c = (unsigned char)l[i];
+        bool alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if (alnum) {
+            if (wordStart && l.compare(i, q.size(), q) == 0) return 1;
+            wordStart = false;
+        } else {
+            wordStart = true;
+        }
+    }
+    if (l.find(q) != std::string::npos) return 2;
+    std::string p = toLowerAscii(path);
+    if (p.find(q) != std::string::npos) return 3;
+    return -1;
+}
+
+std::vector<int> helpSearchEntries(const std::vector<HelpMenuEntry>& items, const std::string& query) {
+    std::string q = trimStr(query);
+    if (q.empty()) return {};
+    struct Hit { int rank; int idx; };
+    std::vector<Hit> hits;
+    for (int i = 0; i < (int)items.size(); ++i) {
+        int r = helpSearchRank(q, items[i].label, items[i].path);
+        if (r >= 0) hits.push_back({r, i});
+    }
+    std::stable_sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+        return a.rank != b.rank ? a.rank < b.rank : a.idx < b.idx;
+    });
+    std::vector<int> out;
+    for (const auto& h : hits) {
+        if ((int)out.size() >= HELP_SEARCH_MAX) break;
+        out.push_back(h.idx);
+    }
+    return out;
+}
+
+std::string buildSystemInfoText(const std::string& appVersion, const std::string& glVendor,
+                                const std::string& glRenderer, const std::string& glVersion,
+                                const std::string& sdlVersion, const std::string& imguiVersion,
+                                int cpuCores, const Doc* activeDoc) {
+    std::ostringstream ss;
+    ss << "Atelier Chimera " << appVersion << "\n"
+       << "Platform: Windows x64 (C++17 / SDL2 / OpenGL 3 / Dear ImGui)\n"
+       << "CPU Logical Cores: " << std::max(1, cpuCores) << "\n"
+       << "OpenGL Vendor:   " << (glVendor.empty() ? "Unknown" : glVendor) << "\n"
+       << "OpenGL Renderer: " << (glRenderer.empty() ? "Unknown" : glRenderer) << "\n"
+       << "OpenGL Version:  " << (glVersion.empty() ? "Unknown" : glVersion) << "\n"
+       << "SDL2 Version:    " << sdlVersion << "\n"
+       << "Dear ImGui:      " << imguiVersion << "\n";
+    if (activeDoc && activeDoc->w > 0 && activeDoc->h > 0) {
+        ss << "\nActive Document:\n"
+           << "  Canvas: " << activeDoc->w << " x " << activeDoc->h << " px @ " << (int)std::lround(activeDoc->dpi) << " PPI\n"
+           << "  Bit Depth: " << activeDoc->bitDepth << "-bit/channel\n"
+           << "  Layers: " << activeDoc->layers.size()
+           << "  Groups: " << activeDoc->groups.size()
+           << "  Channels: " << activeDoc->channels.size()
+           << "  Guides: " << activeDoc->guides.size() << "\n";
+    }
+    return ss.str();
+}
+
 } // namespace Panels

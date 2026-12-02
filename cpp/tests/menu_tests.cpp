@@ -1062,6 +1062,31 @@ static bool testWindowActionsTimelineAndWorkspaces() {
     return true;
 }
 
+// 21. Help: Live Command Search 4-tier ranking, cap 15 & System Info formatting
+// after PhotoCraft (crates/ui-egui/src/menus/search.rs)
+static bool testHelpSearchRankAndSystemInfo() {
+    if (Panels::helpSearchRank("col", "Color Range...", "Select") != 0) return false;        // prefix of label
+    if (Panels::helpSearchRank("ran", "Color Range...", "Select") != 1) return false;        // prefix of word
+    if (Panels::helpSearchRank("ang", "Color Range...", "Select") != 2) return false;        // substring of label
+    if (Panels::helpSearchRank("sel", "Color Range...", "Select") != 3) return false;        // substring of path
+    if (Panels::helpSearchRank("zzz", "Color Range...", "Select") != -1) return false;       // no match
+
+    std::vector<Panels::HelpMenuEntry> items = {
+        {"a", "Select", "Focus Area", ""},
+        {"b", "Select > Color", "Match Tone", ""},
+        {"c", "Image", "Match Color", ""},
+        {"d", "Select", "Color Range", ""},
+    };
+    auto hits = Panels::helpSearchEntries(items, "color");
+    // Expected order: rank 0 ("Color Range"), rank 1 ("Match Color"), rank 3 ("Match Tone" via path)
+    if (hits.size() != 3 || hits[0] != 3 || hits[1] != 2 || hits[2] != 1) return false;
+
+    Doc d = newDoc(800, 600, true);
+    std::string info = Panels::buildSystemInfoText("1.0", "TestVendor", "TestGPU", "4.6", "2.30.9", "1.90.4", 8, &d);
+    if (info.find("TestGPU") == std::string::npos || info.find("800 x 600 px") == std::string::npos) return false;
+    return true;
+}
+
 } // namespace
 
 int runMenuSelfTests(int& totalOut) {
@@ -1087,6 +1112,7 @@ int runMenuSelfTests(int& totalOut) {
         {"View: Proof Setup (Viénot Protanopia/CMYK Plates), Gamut Warning, 32-bit Preview & Guide Layout", testViewProofGamutHdrAndGuides},
         {"Window: Histogram stats, Color conversions (HSB/CMYK/Lab/Hex), Swatches, Gradients & Brushes", testWindowHistogramColorSwatchesAndBrushes},
         {"Window: Actions Engine (play + persistence), Timeline Frame Animation & Workspace Presets", testWindowActionsTimelineAndWorkspaces},
+        {"Help: Live Menu Search 4-tier ranking & System Info formatting", testHelpSearchRankAndSystemInfo},
     };
     int failed = 0;
     for (const Test& t : tests) {

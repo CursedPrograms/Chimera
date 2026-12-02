@@ -6081,6 +6081,192 @@ static void drawWindowPanels() {
     }
 }
 
+// ---------- Help menu dialogs & live command search (after PhotoCraft crates/ui-egui/src/menus/search.rs) ----------
+static char gHelpSearchBuf[128] = "";
+static bool gHelpShortcutsAsk = false;
+static bool gHelpSysInfoAsk = false;
+static std::string gHelpSysInfoText;
+static char gShortcutFilter[64] = "";
+
+static const std::vector<Panels::HelpMenuEntry>& helpMenuCatalog() {
+    static const std::vector<Panels::HelpMenuEntry> kItems = {
+        {"file.new", "File", "New...", "Ctrl+N"},
+        {"file.open", "File", "Open...", "Ctrl+O"},
+        {"file.save", "File", "Save", "Ctrl+S"},
+        {"file.exportAs", "File > Export", "Export As...", "Alt+Shift+Ctrl+W"},
+        {"file.saveForWeb", "File > Export", "Save for Web (Legacy)...", "Alt+Shift+Ctrl+S"},
+        {"file.fileInfo", "File", "File Info...", "Alt+Shift+Ctrl+I"},
+        {"file.photomerge", "File > Automate", "Photomerge...", ""},
+        {"file.hdrPro", "File > Automate", "Merge to HDR Pro...", ""},
+        {"file.contactSheet", "File > Automate", "Contact Sheet II...", ""},
+        {"edit.fill", "Edit", "Fill...", "Shift+F5"},
+        {"edit.stroke", "Edit", "Stroke...", ""},
+        {"edit.caf", "Edit", "Content-Aware Fill...", ""},
+        {"edit.cas", "Edit", "Content-Aware Scale", "Alt+Shift+Ctrl+C"},
+        {"edit.puppetWarp", "Edit", "Puppet Warp", ""},
+        {"edit.perspWarp", "Edit", "Perspective Warp", ""},
+        {"edit.fade", "Edit", "Fade...", "Shift+Ctrl+F"},
+        {"image.shadowsHighlights", "Image > Adjustments", "Shadows/Highlights...", ""},
+        {"image.hdrToning", "Image > Adjustments", "HDR Toning...", ""},
+        {"image.matchColor", "Image > Adjustments", "Match Color...", ""},
+        {"image.replaceColor", "Image > Adjustments", "Replace Color...", ""},
+        {"image.trim", "Image", "Trim...", ""},
+        {"image.revealAll", "Image", "Reveal All", ""},
+        {"image.applyImage", "Image", "Apply Image...", ""},
+        {"image.calculations", "Image", "Calculations...", ""},
+        {"layer.newLayer", "Layer > New", "Layer...", "Ctrl+Shift+N"},
+        {"layer.copyCss", "Layer", "Copy CSS", ""},
+        {"layer.createLayerFromStyle", "Layer > Layer Style", "Create Layer", ""},
+        {"layer.defringe", "Layer > Matting", "Defringe...", ""},
+        {"layer.decontaminate", "Layer > Matting", "Color Decontaminate...", ""},
+        {"type.warpText", "Type", "Warp Text...", ""},
+        {"type.loremIpsum", "Type", "Paste Lorem Ipsum", ""},
+        {"type.resolveFonts", "Type", "Resolve Missing Fonts...", ""},
+        {"select.colorRange", "Select", "Color Range...", ""},
+        {"select.focusArea", "Select", "Focus Area...", ""},
+        {"select.sky", "Select", "Sky", ""},
+        {"select.quickMask", "Select", "Edit in Quick Mask Mode", "Q"},
+        {"filter.cameraRaw", "Filter", "RAW Develop Filter...", "Shift+Ctrl+A"},
+        {"filter.liquify", "Filter", "Liquify...", "Shift+Ctrl+X"},
+        {"filter.relight", "Filter > Render", "Relight...", ""},
+        {"filter.colorToAlpha", "Filter > Other", "Color to Alpha...", ""},
+        {"view.proofColors", "View", "Proof Colors", "Ctrl+Y"},
+        {"view.gamutWarning", "View", "Gamut Warning", "Ctrl+Shift+Y"},
+        {"view.rulers", "View", "Rulers", "Ctrl+R"},
+        {"view.guideLayout", "View > Guides", "New Guide Layout...", ""},
+        {"view.patternPreview", "View", "Pattern Preview", ""},
+        {"window.history", "Window", "History Panel", ""},
+        {"window.actions", "Window", "Actions Panel", "Alt+F9"},
+        {"window.histogram", "Window", "Histogram Panel", ""},
+        {"window.navigator", "Window", "Navigator Panel", ""},
+        {"window.info", "Window", "Info Panel", "F8"},
+        {"window.swatches", "Window", "Swatches Panel", ""},
+        {"window.channels", "Window", "Channels Panel", ""},
+        {"help.shortcuts", "Help", "Keyboard Shortcuts Reference...", ""},
+        {"help.sysInfo", "Help", "System Info...", ""},
+        {"help.about", "Help", "About Chimera", ""},
+    };
+    return kItems;
+}
+
+static void invokeHelpSearchCommand(const std::string& id) {
+    if (id == "file.new") openDlg(D_NEW);
+    else if (id == "file.open") { std::string p = fileDialog(false, "Pictures & projects|*.png;*.jpg;*.jpeg;*.psd;*.psb;*.tif;*.tiff;*.chimera;*.bmp;*.tga;*.exr;*.hdr;*.qoi;*.dds|", nullptr, ""); if (!p.empty()) open(p); }
+    else if (id == "file.save") save();
+    else if (id == "file.exportAs") exportAsAsk = true;
+    else if (id == "file.saveForWeb") saveWebAsk = true;
+    else if (id == "file.fileInfo") fileInfoAsk = true;
+    else if (id == "file.photomerge") openPhotomerge();
+    else if (id == "file.hdrPro") hdrAsk = true;
+    else if (id == "file.contactSheet") contactSheetAsk = true;
+    else if (id == "edit.fill") fillDlgAsk = true;
+    else if (id == "edit.stroke") strokeDlgAsk = true;
+    else if (id == "edit.caf") cafDlgAsk = true;
+    else if (id == "edit.cas") casDlgAsk = true;
+    else if (id == "edit.puppetWarp") openPuppetWarpDialog();
+    else if (id == "edit.perspWarp") openPerspectiveWarpDialog();
+    else if (id == "edit.fade") fadeAsk = true;
+    else if (id == "image.shadowsHighlights") shDlgAsk = true;
+    else if (id == "image.hdrToning") hdrToneAsk = true;
+    else if (id == "image.matchColor") matchColAsk = true;
+    else if (id == "image.replaceColor") repColAsk = true;
+    else if (id == "image.trim") trimAsk = true;
+    else if (id == "image.revealAll") { remember("Reveal All"); if (MenuImage::revealAllDoc(doc)) changed(); else hist.doUndo(doc); }
+    else if (id == "image.applyImage") applyImgAsk = true;
+    else if (id == "image.calculations") calcAsk = true;
+    else if (id == "layer.newLayer") newLayerDlgAsk = true;
+    else if (id == "layer.copyCss") { copyCssText = MenuLayer::copyCssForLayers(doc, currentSelectedLayers()); if (!copyCssText.empty()) { SDL_SetClipboardText(copyCssText.c_str()); copyCssDlgAsk = true; } }
+    else if (id == "layer.createLayerFromStyle") { remember("Create Layer"); if (MenuLayer::createLayersFromStyle(doc, doc.active) > 0) changed(); else hist.doUndo(doc); }
+    else if (id == "layer.defringe") defringeDlgAsk = true;
+    else if (id == "layer.decontaminate") decontamDlgAsk = true;
+    else if (id == "type.warpText") { if (canWarpText()) openWarpText(); }
+    else if (id == "type.loremIpsum") { remember("Paste Lorem Ipsum"); float c[3] = {fg[0]/255.0f, fg[1]/255.0f, fg[2]/255.0f}; MenuType::pasteLoremIpsum(doc, c, false); changed(); }
+    else if (id == "type.resolveFonts") resolveFontsDlgAsk = true;
+    else if (id == "select.colorRange") crDlgAsk = true;
+    else if (id == "select.focusArea") faDlgAsk = true;
+    else if (id == "select.sky") { remember("Select Sky"); Image comp(doc.w, doc.h); composite(doc, comp, {0, 0, doc.w, doc.h}, false); doc.sel = MenuSelect::computeSelectSky(comp); selChanged(); }
+    else if (id == "select.quickMask") { gQuickMaskMode = !gQuickMaskMode; changed(); }
+    else if (id == "filter.cameraRaw") openFilterDlg("filter.cameraRaw");
+    else if (id == "filter.liquify") openFilterDlg("filter.liquify");
+    else if (id == "filter.relight") relightDlgAsk = true;
+    else if (id == "filter.colorToAlpha") c2aDlgAsk = true;
+    else if (id == "view.proofColors") { gViewDisplay.proofColors = !gViewDisplay.proofColors; changed(); }
+    else if (id == "view.gamutWarning") { gViewDisplay.gamutWarning = !gViewDisplay.gamutWarning; changed(); }
+    else if (id == "view.rulers") gShowRulers = !gShowRulers;
+    else if (id == "view.guideLayout") guideLayoutDlgAsk = true;
+    else if (id == "view.patternPreview") gPatternPreview = !gPatternPreview;
+    else if (id == "window.history") gPanels.history = !gPanels.history;
+    else if (id == "window.actions") gPanels.actions = !gPanels.actions;
+    else if (id == "window.histogram") gPanels.histogram = !gPanels.histogram;
+    else if (id == "window.navigator") gPanels.navigator = !gPanels.navigator;
+    else if (id == "window.info") gPanels.info = !gPanels.info;
+    else if (id == "window.swatches") gPanels.swatches = !gPanels.swatches;
+    else if (id == "window.channels") gPanels.channels = !gPanels.channels;
+    else if (id == "help.shortcuts") gHelpShortcutsAsk = true;
+    else if (id == "help.sysInfo") gHelpSysInfoAsk = true;
+    else if (id == "help.about") openDlg(D_ABOUT);
+}
+
+static void drawHelpDialogs() {
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+
+    // 1. Keyboard Shortcuts Reference...
+    if (gHelpShortcutsAsk) { ImGui::OpenPopup("Keyboard Shortcuts Reference"); gHelpShortcutsAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Keyboard Shortcuts Reference", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputTextWithHint("##scfilt", "Filter shortcuts...", gShortcutFilter, sizeof gShortcutFilter);
+        ImGui::Separator();
+        ImGui::BeginChild("sc_table", ImVec2(480, 320), true);
+        if (ImGui::BeginTable("sctbl", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+            ImGui::TableSetupColumn("Menu", ImGuiTableColumnFlags_WidthFixed, 140);
+            ImGui::TableSetupColumn("Command", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Shortcut", ImGuiTableColumnFlags_WidthFixed, 120);
+            ImGui::TableHeadersRow();
+            for (const auto& e : helpMenuCatalog()) {
+                if (e.shortcut.empty()) continue;
+                if (gShortcutFilter[0] && Panels::helpSearchRank(gShortcutFilter, e.label + " " + e.shortcut, e.path) < 0) continue;
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(e.path.c_str());
+                ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(e.label.c_str());
+                ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(e.shortcut.c_str());
+            }
+            ImGui::EndTable();
+        }
+        ImGui::EndChild();
+        ImGui::Separator();
+        if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 2. System Info...
+    if (gHelpSysInfoAsk) {
+        const char* gv = (const char*)glGetString(GL_VENDOR);
+        const char* gr = (const char*)glGetString(GL_RENDERER);
+        const char* gver = (const char*)glGetString(GL_VERSION);
+        SDL_version sv; SDL_GetVersion(&sv);
+        char sdlBuf[32]; snprintf(sdlBuf, sizeof sdlBuf, "%d.%d.%d", sv.major, sv.minor, sv.patch);
+        gHelpSysInfoText = Panels::buildSystemInfoText(
+            LT_VERSION, gv ? gv : "", gr ? gr : "", gver ? gver : "",
+            sdlBuf, IMGUI_VERSION, (int)std::thread::hardware_concurrency(), noDoc ? nullptr : &doc);
+        ImGui::OpenPopup("System Info");
+        gHelpSysInfoAsk = false;
+    }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("System Info", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::BeginChild("sysinfo_box", ImVec2(480, 230), true);
+        ImGui::TextUnformatted(gHelpSysInfoText.c_str());
+        ImGui::EndChild();
+        ImGui::Separator();
+        if (ImGui::Button("Copy to Clipboard", ImVec2(150, 0))) {
+            SDL_SetClipboardText(gHelpSysInfoText.c_str());
+            say("System Info copied to clipboard");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
 // ---------- Filter > Style Transfer: repainted in a painting's style (four ready styles, or any picture's) ----------
 static bool stAsk = false;
 static int stSource = 0;                         // 0 the whole picture (merged), 1 this layer
@@ -17106,7 +17292,37 @@ static void menus() {
         }
         ImGui::EndMenu();
     }
-    if (ImGui::BeginMenu("Help")) { if (item("About Chimera")) openDlg(D_ABOUT); ImGui::EndMenu(); }
+    if (ImGui::BeginMenu("Help")) {
+        ImGui::SetNextItemWidth(220.0f);
+        bool enterHit = ImGui::InputTextWithHint("##help_search", "Search menus...", gHelpSearchBuf, sizeof gHelpSearchBuf, ImGuiInputTextFlags_EnterReturnsTrue);
+        if (gHelpSearchBuf[0]) {
+            const auto& cat = helpMenuCatalog();
+            auto hits = Panels::helpSearchEntries(cat, gHelpSearchBuf);
+            if (enterHit && !hits.empty()) {
+                invokeHelpSearchCommand(cat[hits[0]].id);
+                gHelpSearchBuf[0] = 0;
+                ImGui::CloseCurrentPopup();
+            }
+            if (hits.empty()) {
+                ImGui::TextDisabled("No matching commands");
+            } else {
+                for (int hi : hits) {
+                    const auto& e = cat[hi];
+                    std::string row = e.path + " > " + e.label;
+                    if (ImGui::MenuItem(row.c_str(), e.shortcut.empty() ? nullptr : e.shortcut.c_str())) {
+                        invokeHelpSearchCommand(e.id);
+                        gHelpSearchBuf[0] = 0;
+                    }
+                }
+            }
+        }
+        ImGui::Separator();
+        if (item("Keyboard Shortcuts Reference...")) gHelpShortcutsAsk = true;
+        if (item("System Info...")) gHelpSysInfoAsk = true;
+        ImGui::Separator();
+        if (item("About Chimera")) openDlg(D_ABOUT);
+        ImGui::EndMenu();
+    }
     ImGui::EndMainMenuBar();
 }
 
@@ -17489,6 +17705,7 @@ void frame() {
     drawSelectDialogs();
     drawViewDialogs();
     drawWindowPanels();
+    drawHelpDialogs();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -19929,6 +20146,13 @@ void script(const std::string& what) {
         gPanels.info = true;
         fprintf(stderr, "window: panels=7 actions=%zu swatches=%zu channels=%zu\n",
                 gActions.size(), gSwatches.size(), doc.channels.size());
+    }
+    if (what == "help") {
+        // Help menu verification: test live command search ranking & open System Info dialog.
+        const auto& cat = helpMenuCatalog();
+        auto hits = Panels::helpSearchEntries(cat, "color");
+        gHelpSysInfoAsk = true;
+        fprintf(stderr, "help: catalog=%zu searchColorHits=%zu\n", cat.size(), hits.size());
     }
 }
 
