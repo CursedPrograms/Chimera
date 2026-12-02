@@ -201,7 +201,15 @@ struct ExportCtx {
         const bool valid = (mw > 0 && mh > 0 && mask.size() >= size_t(mw) * size_t(mh));
         uint8_t flags = maskOn ? 0 : LayerMask::FLAG_DISABLED;
         PsdRect rect = valid ? PsdRect{my, mx, my + mh, mx + mw} : PsdRect{};
-        LayerMask lm = LayerMask::make(rect, 255, flags);
+        uint8_t defaultColor = 255;
+        if (valid) {
+            const uint8_t c00 = mask[0];
+            const uint8_t c10 = mask[size_t(mw - 1)];
+            const uint8_t c01 = mask[size_t(mh - 1) * size_t(mw)];
+            const uint8_t c11 = mask[size_t(mh - 1) * size_t(mw) + size_t(mw - 1)];
+            if (c00 == 0 && c10 == 0 && c01 == 0 && c11 == 0) defaultColor = 0;
+        }
+        LayerMask lm = LayerMask::make(rect, defaultColor, flags);
         lm.trailing = {0, 0};
         MaskData md;
         md.kind = MaskData::Parsed;

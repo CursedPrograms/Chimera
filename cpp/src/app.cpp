@@ -14204,6 +14204,176 @@ void script(const std::string& what) {
         if (tl) fclose(tl);
         changed(); selChanged(); fitNext = true;
     }
+    if (what == "psd" || what == "psd-before") {
+        // Build a rich document: base photo + masked styled Blend-If badge + Hue/Sat adjustment inside a group
+        // + shape layer + text layer + Layer Comps; save as PSD, reopen, compare pixels & fields.
+        if (noDoc || doc.w < 64 || doc.h < 64) {
+            doc = newDoc(640, 480, true);
+            for (int y = 0; y < doc.h; ++y)
+                for (int x = 0; x < doc.w; ++x) {
+                    uint8_t* p = doc.layers[0].img.at(x, y);
+                    p[0] = uint8_t(40 + x * 180 / doc.w);
+                    p[1] = uint8_t(60 + y * 140 / doc.h);
+                    p[2] = uint8_t(140 - x * 60 / doc.w);
+                    p[3] = 255;
+                }
+            fresh();
+        }
+        Toolbar::select(Toolbar::MOVE); syncTool();
+        doc.layers[0].name = "Background";
+
+        // 1. Masked pixel layer with Layer Styles (Drop Shadow + Stroke + Bevel) and Blend If
+        Layer badge;
+        badge.name = "Styled Badge";
+        const int bw = doc.w * 42 / 100, bh = doc.h * 34 / 100;
+        badge.x = doc.w * 10 / 100;
+        badge.y = doc.h * 14 / 100;
+        badge.img = Image(bw, bh);
+        for (int y = 0; y < bh; ++y) {
+            for (int x = 0; x < bw; ++x) {
+                uint8_t* p = badge.img.at(x, y);
+                const float fx = float(x) / float((std::max)(1, bw - 1));
+                const float fy = float(y) / float((std::max)(1, bh - 1));
+                p[0] = to8(0.05f + 0.10f * fx);
+                p[1] = to8(0.45f + 0.25f * fy);
+                p[2] = to8(0.72f + 0.20f * (1.0f - fx));
+                p[3] = 255;
+            }
+        }
+        badge.hasMask = true;
+        badge.maskOn = true;
+        badge.mask.assign(size_t(bw) * size_t(bh), 0);
+        const float rx = bw * 0.46f, ry = bh * 0.46f, cx = bw * 0.5f, cy = bh * 0.5f;
+        for (int y = 0; y < bh; ++y) {
+            for (int x = 0; x < bw; ++x) {
+                const float dx = (x - cx) / rx, dy = (y - cy) / ry;
+                const float d = std::sqrt(dx * dx + dy * dy);
+                const float cov = std::clamp((1.0f - d) * 14.0f, 0.0f, 1.0f);
+                badge.mask[size_t(y) * size_t(bw) + size_t(x)] = to8(cov);
+            }
+        }
+        badge.opacity = 0.95f;
+        badge.blendIf[0][1][0] = 20; badge.blendIf[0][1][1] = 80; // Underlying shadows punch through smoothly
+        {
+            LayerEffect ds = defaultEffect(FX_DROP_SHADOW);
+            ds.distance = 10.0f; ds.size = 14.0f; ds.opacity = 0.65f;
+            LayerEffect st = defaultEffect(FX_STROKE);
+            st.size = 4.0f; st.position = STROKE_OUTSIDE;
+            st.color[0] = 1.0f; st.color[1] = 0.92f; st.color[2] = 0.25f;
+            LayerEffect bv = defaultEffect(FX_BEVEL);
+            bv.size = 6.0f; bv.depth = 1.4f;
+            badge.effects = {ds, st, bv};
+            badge.effectsOn = true;
+        }
+        doc.layers.push_back(std::move(badge));
+        const int badgeIdx = int(doc.layers.size()) - 1;
+
+        // 2. Hue/Saturation adjustment layer masked to right half
+        Layer adj = emptyLayer(doc, "Warm Hue/Sat");
+        adj.adj = Adjustment::make(ADJ_HUE_SATURATION);
+        adj.adj.v[0] = 18.0f; adj.adj.v[1] = 24.0f; adj.adj.v[2] = 4.0f;
+        adj.hasMask = true;
+        adj.maskOn = true;
+        adj.mask.assign(size_t(doc.w) * size_t(doc.h), 0);
+        for (int y = 0; y < doc.h; ++y)
+            for (int x = doc.w / 2; x < doc.w; ++x)
+                adj.mask[size_t(y) * size_t(doc.w) + size_t(x)] = 255;
+        doc.layers.push_back(std::move(adj));
+        const int adjIdx = int(doc.layers.size()) - 1;
+
+        // 3. Group badge + adjustment
+        groupLayers(doc, {badgeIdx, adjIdx});
+        doc.groups.back().name = "PSD Effects Group";
+        doc.groups.back().expanded = true;
+        doc.groups.back().opacity = 0.95f;
+
+        // 4. Live Shape layer & Text layer (at root level above the group)
+        Shape sh;
+        sh.kind = SHAPE_ELLIPSE;
+        sh.x0 = doc.w * 0.64f; sh.y0 = doc.h * 0.14f; sh.x1 = doc.w * 0.90f; sh.y1 = doc.h * 0.44f;
+        sh.fillOn = true; sh.strokeOn = true; sh.strokeWidth = 4.0f;
+        sh.stroke[0] = 1.0f; sh.stroke[1] = 1.0f; sh.stroke[2] = 1.0f;
+        Fill sf; sf.kind = FILL_SOLID; sf.colour[0] = 0.0f; sf.colour[1] = 0.482f; sf.colour[2] = 0.718f;
+        addShapeLayer(doc, sh, sf);
+        doc.cur().name = "Accent Ellipse";
+        doc.cur().groupId = 0;
+
+        Text tx;
+        tx.str = "PSD Round-Trip";
+        tx.x = doc.w * 0.10f; tx.y = doc.h * 0.72f;
+        tx.size = (std::max)(24.0f, doc.h * 0.08f);
+        tx.warpStyle = "warpArc"; tx.warpBend = 16.0f;
+        Fill tf; tf.kind = FILL_SOLID; tf.colour[0] = 1.0f; tf.colour[1] = 1.0f; tf.colour[2] = 1.0f;
+        addTextLayer(doc, tx, tf);
+        doc.cur().name = "Title";
+        doc.cur().groupId = 0;
+
+        // 5. Layer Comps
+        ensureLayerUids(doc);
+        newLayerComp(doc, "Full Design", true, true, false);
+        doc.layers[badgeIdx].visible = false;
+        doc.layers[badgeIdx].x += 40;
+        doc.layers[badgeIdx].y += 20;
+        newLayerComp(doc, "Badge Hidden", true, true, false);
+        applyCompById(doc, doc.comps[0].id);
+        doc.active = badgeIdx;
+
+        if (what == "psd-before") {
+            fprintf(stderr, "psd-before: built %zu layers, %zu groups, %zu comps\n",
+                    doc.layers.size(), doc.groups.size(), doc.comps.size());
+            changed(); fitNext = true;
+            return;
+        }
+
+        Image before;
+        composite(doc, before, {0, 0, doc.w, doc.h}, false);
+
+        std::string err;
+        const std::string psdPath = scriptPath("psd-roundtrip.psd").u8string();
+        Doc back;
+        const bool saved = saveImage(doc, psdPath, err);
+        const bool opened = saved && openDoc(psdPath, back, err);
+        Image after;
+        int maxDiff = 255;
+        bool compOk = false;
+        if (opened) {
+            composite(back, after, {0, 0, back.w, back.h}, false);
+            maxDiff = 0;
+            for (size_t i = 0; i < before.px.size() && i < after.px.size(); ++i) {
+                maxDiff = (std::max)(maxDiff, std::abs(int(before.px[i]) - int(after.px[i])));
+            }
+            if (back.comps.size() == 2) {
+                Doc compCopy = back;
+                const int origX = compCopy.layers[badgeIdx].x;
+                compOk = applyCompById(compCopy, compCopy.comps[1].id) &&
+                         !compCopy.layers[badgeIdx].visible &&
+                         compCopy.layers[badgeIdx].x == origX + 40;
+            }
+        }
+        const bool fieldsOk = opened &&
+            back.layers.size() == doc.layers.size() &&
+            back.groups.size() == doc.groups.size() &&
+            back.layers[badgeIdx].groupId != 0 &&
+            back.layers[adjIdx].groupId == back.layers[badgeIdx].groupId &&
+            back.layers[3].groupId == 0 && back.layers[3].isShape() &&
+            back.layers[4].groupId == 0 && back.layers[4].isText() &&
+            back.layers[4].text.str == "PSD Round-Trip" &&
+            back.layers[badgeIdx].hasMask &&
+            back.layers[badgeIdx].effects.size() == 3 &&
+            back.layers[badgeIdx].blendIf[0][1][0] == 20 &&
+            back.layers[badgeIdx].blendIf[0][1][1] == 80 &&
+            back.layers[adjIdx].isAdjust() &&
+            back.layers[adjIdx].adj.kind == ADJ_HUE_SATURATION &&
+            back.comps.size() == 2 && compOk;
+        fprintf(stderr, "psd: saved=%d opened=%d layers=%zu groups=%zu comps=%zu maxDiff=%d fieldsOk=%d err=%s\n",
+                saved ? 1 : 0, opened ? 1 : 0, back.layers.size(), back.groups.size(), back.comps.size(),
+                maxDiff, fieldsOk ? 1 : 0, err.c_str());
+        if (opened) {
+            doc = std::move(back);
+            fresh();
+        }
+        changed(); fitNext = true;
+    }
 }
 
 } // namespace App
