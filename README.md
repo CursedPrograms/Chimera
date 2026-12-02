@@ -204,6 +204,9 @@ Mimic is installed, or in a Mimic folder nearby; otherwise use **Filter > Mimic 
   File > Automate > **Photomerge** for panoramas and **Merge to HDR Pro** (ghost removal and tone mapping); and
   **Stack Mode** (Median, Mean, Maximum, Range... 12 modes), so a median of several shots removes people walking
   through the scene. File > Scripts > Statistics does it from files.
+- **Styles** (View > Styles): layer style presets as swatches in groups (Basics, Text Effects, Buttons); click to
+  apply to the selected layers, Shift-click to add, Clear Style; New Style saves a layer's effects and blending (also
+  from the Layer Style dialog); rename, move, delete, groups, restore or append the defaults.
 - **Layer comps** (View > Layer Comps): remember the layers' visibility, position and layer style as named comps,
   step through them with the arrows, update one property at a time, get back the Last Document State, and export
   every comp as a PNG (File > Export > Layer Comps to Files). A warning marks comps whose layers were deleted.
