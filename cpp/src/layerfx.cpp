@@ -9,12 +9,12 @@
 // as Group). Emboss and pillow emboss then shade the composited result. Layer opacity applies to the whole stack,
 // fill opacity only to the layer's own pixels.
 //
-// Not ported yet: the sub-pixel "sharp edge" refinement of chiselled bevel distances (they use exact Euclidean
-// distances here), vector shape outlines (shape layers stroke their pixels' alpha), text gamma.
+// Not ported yet: vector shape outlines (shape layers stroke their pixels' alpha), text gamma.
 #include "doc.h"
 #include "blend.h"
 #include "adjust.h"
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -357,6 +357,219 @@ std::vector<float> distInside(const Map& s, Metric m = EUCLIDEAN) {
     edtNearest(outside, s.w, s.h, d, near);
     for (size_t i = 0; i < n; ++i) d[i] = outside[i] ? -0.5f : d[i] - 0.5f;
     return d;
+}
+
+// ---- chiselled bevel distances, after PhotoCraft (crates/compose/src/effects/distance.rs sharp_edges, bevel_dist_inside,
+// bevel_dist_outside). A sharp anti-aliased edge pixel puts the edge where its coverage says, at any angle, and the
+// pixels near it measure to that edge, so the chisel's facets stay flat along an oblique edge instead of following the
+// pixel staircase (PhotoCraft issue #1926). Hard edges and soft ramps have no sharp pixels and keep the plain distances.
+
+// signed distance from the centre of a pixel of coverage a to the straight edge crossing it, positive inside; n is
+// the edge's unit normal (its signs don't matter)
+float edgeOffset(float nx, float ny, float a) {
+    if (!std::isfinite(a)) return 0.0f;
+    const float u = std::max(std::fabs(nx), std::fabs(ny)), v = std::min(std::fabs(nx), std::fabs(ny));
+    const bool inside = a > 0.5f;
+    const float c = std::clamp(inside ? 1.0f - a : a, 0.0f, 0.5f);
+    const float corner = u > 0.0f ? v / (2.0f * u) : 0.0f;   // below it the edge only cuts off a corner
+    const float r = c >= corner ? (0.5f - c) * u : 0.5f * (u + v) - std::sqrt(2.0f * u * v * c);
+    return inside ? r : -r;
+}
+constexpr float EDGE_REACH = 0.75f;          // half the spacing of edge pixels along an edge
+constexpr long NORMAL_RADIUS = 3;
+constexpr float EDGE_LINE_MIN_SPREAD = 0.7f, EDGE_LINE_MAX_OFF = 0.1f;
+constexpr long FOOT_RADIUS = 2;
+constexpr float EDGE_MARGIN = 2.0f;
+struct SharpEdge {
+    float offset = 0, nx = 0, ny = 0;        // the normal points into the shape; (0, 0): no direction
+    // distance to the edge from the pixel (dx, dy) away, on the shape's side (inside) or the empty side: to the
+    // edge's line where the perpendicular lands within EDGE_REACH of this pixel, to the end of that stretch beyond
+    bool distance(float dx, float dy, bool inside, float& out) const {
+        if (nx == 0.0f && ny == 0.0f) return false;
+        const float s = offset + dx * nx + dy * ny;
+        const float across = inside ? s : -s;
+        const float along = std::fabs(dx * -ny + dy * nx);
+        if (!(across > 0.0f)) return false;
+        out = std::hypot(across, std::max(along - EDGE_REACH, 0.0f));
+        return true;
+    }
+};
+struct EdgePixel { uint32_t at; float cov; SharpEdge edge; };
+struct SharpEdges {
+    long w = 0, h = 0;
+    std::vector<uint32_t> slot;              // per pixel: 0 = none, k = pixels[k - 1]
+    std::vector<EdgePixel> pixels;
+    const SharpEdge* get(size_t i) const { return i < slot.size() && slot[i] ? &pixels[slot[i] - 1].edge : nullptr; }
+    const SharpEdge* at(long x, long y) const { return x < 0 || y < 0 || x >= w || y >= h ? nullptr : get((size_t)y * w + x); }
+    bool empty() const { return pixels.empty(); }
+};
+// the line through the edge points of the pixels around one gives an edge's direction to a fraction of a degree (the
+// 3x3 gradient is 1-2 degrees off, systematically); where they are not on a line the gradient's normal stays
+void refineEdgeNormals(std::vector<EdgePixel>& pixels, const std::vector<uint32_t>& slot, long w, long h) {
+    std::vector<std::array<float, 2>> points(pixels.size());
+    for (size_t k = 0; k < pixels.size(); ++k) {
+        const EdgePixel& p = pixels[k];
+        points[k] = {(float)(p.at % w) - p.edge.offset * p.edge.nx, (float)(p.at / w) - p.edge.offset * p.edge.ny};
+    }
+    std::vector<SharpEdge> before(pixels.size());
+    for (size_t k = 0; k < pixels.size(); ++k) before[k] = pixels[k].edge;
+    std::vector<std::array<float, 2>> near;
+    for (size_t k = 0; k < pixels.size(); ++k) {
+        EdgePixel& pixel = pixels[k];
+        const SharpEdge& e = before[k];
+        const long x = pixel.at % w, y = pixel.at / w;
+        float n = 0, sum[2] = {0, 0};
+        near.clear();
+        for (long dy = -NORMAL_RADIUS; dy <= NORMAL_RADIUS; ++dy)
+            for (long dx = -NORMAL_RADIUS; dx <= NORMAL_RADIUS; ++dx) {
+                const long nx = x + dx, ny = y + dy;
+                if (dx * dx + dy * dy > NORMAL_RADIUS * NORMAL_RADIUS || nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+                const uint32_t s = slot[(size_t)ny * w + nx];
+                if (!s) continue;
+                const SharpEdge& o = before[s - 1];
+                if (o.nx * e.nx + o.ny * e.ny > 0.9f) { near.push_back(points[s - 1]); sum[0] += points[s - 1][0]; sum[1] += points[s - 1][1]; n += 1; }
+            }
+        if (near.size() < 3) continue;
+        const float mean[2] = {sum[0] / n, sum[1] / n};
+        float sxx = 0, sxy = 0, syy = 0;
+        for (const auto& p : near) { const float dx = p[0] - mean[0], dy = p[1] - mean[1]; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
+        const float half = 0.5f * (sxx + syy), root = std::sqrt(0.25f * (sxx - syy) * (sxx - syy) + sxy * sxy);
+        const float along = std::sqrt(std::max((half + root) / n, 0.0f)), across = std::sqrt(std::max((half - root) / n, 0.0f));
+        if (!(along > EDGE_LINE_MIN_SPREAD && across < EDGE_LINE_MAX_OFF)) continue;
+        const float angle = 0.5f * std::atan2(2.0f * sxy, sxx - syy);
+        float nnx = -std::sin(angle), nny = std::cos(angle);
+        if (nnx * e.nx + nny * e.ny < 0.0f) { nnx = -nnx; nny = -nny; }
+        pixel.edge.nx = nnx; pixel.edge.ny = nny;
+        pixel.edge.offset = edgeOffset(nnx, nny, pixel.cov);
+    }
+}
+// the sharp, anti-aliased edge pixels of s (partly covered, touching both an empty and a full pixel) and where they
+// put the edge, along the normal the coverage gradient gives
+SharpEdges sharpEdges(const Map& s) {
+    SharpEdges out; out.w = s.w; out.h = s.h;
+    const long w = s.w, h = s.h;
+    if (w <= 0 || h <= 0 || s.v.size() != (size_t)w * h || s.v.size() >= 0xFFFFFFFFu) return out;
+    auto covAt = [&](long x, long y) -> float {   // localCoverage of one pixel (NaN-ignoring max / min as in Rust)
+        const float a = s.v[(size_t)y * w + x];
+        if (a <= INSIDE_EPS) return a;
+        float mx = a;
+        for (long dy = -1; dy <= 1; ++dy) for (long dx = -1; dx <= 1; ++dx) mx = std::fmax(mx, s.get(x + dx, y + dy));
+        return std::fmin(a / mx, 1.0f);
+    };
+    auto covClamped = [&](long x, long y) { return covAt(std::clamp(x, 0L, w - 1), std::clamp(y, 0L, h - 1)); };
+    auto solid = [&](long x, long y) {   // off the map counts as covered
+        if (x < 0 || y < 0 || x >= w || y >= h) return true;
+        const float a = s.v[(size_t)y * w + x];
+        return std::isnan(a) || a > INSIDE_EPS;
+    };
+    for (long y = 0; y < h; ++y)
+        for (long x = 0; x < w; ++x) {
+            if (!solid(x, y)) continue;
+            bool allSolid = true;
+            for (long dy = -1; dy <= 1 && allSolid; ++dy) for (long dx = -1; dx <= 1; ++dx) if (!solid(x + dx, y + dy)) { allSolid = false; break; }
+            if (allSolid) continue;
+            const size_t i = (size_t)y * w + x;
+            const float c = covAt(x, y);
+            if (s.v[i] <= INSIDE_EPS || c >= 1.0f - INSIDE_EPS) continue;
+            bool empty = false, full = false;
+            for (long dy = -1; dy <= 1; ++dy)
+                for (long dx = -1; dx <= 1; ++dx) {
+                    const long nx = x + dx, ny = y + dy;
+                    if ((dx == 0 && dy == 0) || nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+                    empty |= s.get(nx, ny) <= INSIDE_EPS;
+                    full |= covAt(nx, ny) >= 1.0f - INSIDE_EPS;
+                }
+            if (!(empty && full)) continue;
+            const auto& at = covClamped;
+            const float gx = (at(x + 1, y - 1) + 2 * at(x + 1, y) + at(x + 1, y + 1)) - (at(x - 1, y - 1) + 2 * at(x - 1, y) + at(x - 1, y + 1));
+            const float gy = (at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1)) - (at(x - 1, y - 1) + 2 * at(x, y - 1) + at(x + 1, y - 1));
+            const float len = std::hypot(gx, gy);
+            SharpEdge e;
+            float ux = 1, uy = 0;
+            if (std::isfinite(len) && len > 1e-6f) { e.nx = ux = gx / len; e.ny = uy = gy / len; }
+            e.offset = edgeOffset(ux, uy, c);
+            out.pixels.push_back({(uint32_t)i, c, e});
+        }
+    out.slot.assign((size_t)w * h, 0);
+    for (size_t k = 0; k < out.pixels.size(); ++k) out.slot[out.pixels[k].at] = (uint32_t)k + 1;
+    refineEdgeNormals(out.pixels, out.slot, w, h);
+    return out;
+}
+// the distance from (px, py) to the sharp edge whose pixel q is nearest to it: the smallest distance of the edge
+// pixels around the foot of the perpendicular (exact for a straight edge, no ripple along it)
+bool edgeDistance(const SharpEdges& sharp, long px, long py, long qx, long qy, bool inside, float& out) {
+    const SharpEdge* e = sharp.at(qx, qy);
+    if (!e) return false;
+    float best;
+    if (!e->distance((float)(px - qx), (float)(py - qy), inside, best)) return false;
+    const float signedD = e->offset + (px - qx) * e->nx + (py - qy) * e->ny;
+    const long fx = (long)std::round(px - signedD * e->nx), fy = (long)std::round(py - signedD * e->ny);
+    for (long sy = std::max(fy - FOOT_RADIUS, 0L); sy <= std::min(fy + FOOT_RADIUS, sharp.h - 1); ++sy)
+        for (long sx = std::max(fx - FOOT_RADIUS, 0L); sx <= std::min(fx + FOOT_RADIUS, sharp.w - 1); ++sx)
+            if (const SharpEdge* n = sharp.at(sx, sy)) { float d; if (n->distance((float)(px - sx), (float)(py - sy), inside, d)) best = std::min(best, d); }
+    out = best;
+    return true;
+}
+// distInside for chiselled bevels; the plain distance caps it (an edge exactly on a pixel boundary has no sharp pixel);
+// values past reach are not refined
+std::vector<float> bevelDistInside(const Map& s, const SharpEdges& sharp, float reach) {
+    const size_t n = s.v.size();
+    std::vector<uint8_t> empty(n);
+    for (size_t i = 0; i < n; ++i) empty[i] = s.v[i] <= INSIDE_EPS;
+    std::vector<float> d; std::vector<int> near;
+    edtNearest(empty, s.w, s.h, d, near);
+    std::vector<float> out(n);
+    for (long y = 0; y < s.h; ++y)
+        for (long x = 0; x < s.w; ++x) {
+            const size_t i = (size_t)y * s.w + x;
+            if (empty[i]) { out[i] = -0.5f; continue; }
+            if (const SharpEdge* e = sharp.get(i)) { out[i] = e->offset; continue; }
+            const float plain = d[i] - 0.5f;
+            if (d[i] > reach + EDGE_MARGIN || sharp.empty()) { out[i] = plain; continue; }
+            // the sharp pixel next to the nearest empty one that is nearest to this pixel
+            const long ox = near[i] % s.w, oy = near[i] / s.w;
+            long bx = -1, by = -1, bd = 0;
+            for (long dy = -1; dy <= 1; ++dy)
+                for (long dx = -1; dx <= 1; ++dx) {
+                    const long qx = ox + dx, qy = oy + dy;
+                    if (qx < 0 || qy < 0 || !sharp.at(qx, qy)) continue;
+                    const long dd = (qx - x) * (qx - x) + (qy - y) * (qy - y);
+                    if (bx < 0 || dd < bd) { bx = qx; by = qy; bd = dd; }
+                }
+            float refined;
+            out[i] = bx >= 0 && edgeDistance(sharp, x, y, bx, by, true, refined) ? std::min(refined, plain) : plain;
+        }
+    return out;
+}
+// distOutside for chiselled bevels, with sharp edge pixels placed as in bevelDistInside
+std::vector<float> bevelDistOutside(const Map& s, const SharpEdges& sharp, float reach) {
+    const size_t n = s.v.size();
+    std::vector<uint8_t> inside(n);
+    for (size_t i = 0; i < n; ++i) inside[i] = s.v[i] > INSIDE_EPS;
+    std::vector<float> d; std::vector<int> near;
+    edtNearest(inside, s.w, s.h, d, near);
+    std::vector<float> out(n);
+    for (long y = 0; y < s.h; ++y)
+        for (long x = 0; x < s.w; ++x) {
+            const size_t i = (size_t)y * s.w + x;
+            if (const SharpEdge* e = sharp.get(i)) { out[i] = -e->offset; continue; }
+            if (inside[i]) { out[i] = -0.5f; continue; }
+            const size_t q = (size_t)near[i];
+            const SharpEdge* e = sharp.get(q);
+            if (!e) { out[i] = d[i] - 0.5f + (1.0f - std::min(s.v[q], 1.0f)); continue; }   // exactly distOutside
+            const long qx = (long)(q % s.w), qy = (long)(q / s.w);
+            float measured;
+            const bool ok = d[i] <= reach + EDGE_MARGIN ? edgeDistance(sharp, x, y, qx, qy, false, measured)
+                                                         : e->distance((float)(x - qx), (float)(y - qy), false, measured);
+            out[i] = ok ? measured : d[i] - e->offset;
+        }
+    return out;
+}
+// both chiselled bevel fields of a shape, from one set of sharp edges
+void bevelDists(const Map& s, float reach, std::vector<float>& din, std::vector<float>& dout) {
+    const SharpEdges sharp = sharpEdges(s);
+    din = bevelDistInside(s, sharp, reach);
+    dout = bevelDistOutside(s, sharp, reach);
 }
 
 // ---- blur.rs: the soft falloff of an effect of `size` pixels, two box passes of width `size` (a tent)
@@ -753,7 +966,8 @@ Map bevelHeight(const Map& shape, const LayerEffect& b, const BevelGeom& g, Rect
     Map h;
     if (b.bevelTechnique == BEVEL_SMOOTH) { h = shape; tent(h, g.width); }
     else {
-        const std::vector<float> din = distInside(shape), dout = distOutside(shape);
+        std::vector<float> din, dout;
+        bevelDists(shape, size, din, dout);   // sub-pixel sharp edges: flat facets on oblique edges
         const bool soft = g.chiselSoft > 0;
         h = Map(shape.w, shape.h, 0.0f);
         for (size_t i = 0; i < h.v.size(); ++i) h.v[i] = bevelChiselH(g.paint, size, din[i], dout[i], soft);
@@ -1534,6 +1748,167 @@ bool compositesOverBackdrop() {
     LayerEffect back;
     return back.load(e.save()) && back.save() == e.save() && back.pattern == e.pattern && back.gloss.name == "Gaussian" &&
            back.gloss.corners == e.gloss.corners && back.gradient.stops.size() == 12 && !back.load("fx1 kind=99");
+}
+
+// chiselled bevel distances (after PhotoCraft effects/tests.rs edge_offset_places_a_straight_edge_by_its_coverage,
+// bevel_distances_equal_the_plain_ones_without_anti_aliasing, chisel_distance_has_no_ripple_along_oblique_edges,
+// chisel_distance_is_close_on_round_shapes, chisel_facets_are_flat_along_oblique_edges,
+// bevel_distances_survive_degenerate_maps)
+namespace {
+const float PI_F = 3.14159265358979f;
+template <class F> Map supersampled(int w, int h, F inside) {
+    Map m(w, h, 0.0f);
+    const int N = 16;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            int hit = 0;
+            for (int sy = 0; sy < N; ++sy) for (int sx = 0; sx < N; ++sx) hit += inside(x + (sx + 0.5f) / N, y + (sy + 0.5f) / N) ? 1 : 0;
+            m.v[(size_t)y * w + x] = hit / (float)(N * N);
+        }
+    return m;
+}
+Map aaBar(int w, int h, float deg, float len, float wid) {
+    const float sn = std::sin(deg * PI_F / 180), cs = std::cos(deg * PI_F / 180), cx = w / 2.0f, cy = h / 2.0f;
+    return supersampled(w, h, [&](float px, float py) {
+        px -= cx; py -= cy;
+        const float u = px * cs + py * sn, v = -px * sn + py * cs;
+        return std::fabs(u) <= len / 2 && std::fabs(v) <= wid / 2;
+    });
+}
+// ripple and bias of a distance field on an aaBar: the worst standard deviation of the error among pixels at the same
+// true distance from a long edge (0.5 px bins, 0.6..8 px, away from the ends), and the worst mean error of a bin
+void barRipple(const std::vector<float>& f, int w, int h, float deg, float wid, bool inside, float& ripple, float& bias) {
+    const float sn = std::sin(deg * PI_F / 180), cs = std::cos(deg * PI_F / 180);
+    std::vector<std::vector<float>> bins(16);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const float px = x + 0.5f - w / 2.0f, py = y + 0.5f - h / 2.0f;
+            const float u = px * cs + py * sn, v = -px * sn + py * cs;
+            const float truth = inside ? wid / 2 - std::fabs(v) : std::fabs(v) - wid / 2;
+            if (std::fabs(u) < 40 && truth >= 0.6f && truth < 8.0f) bins[(size_t)(truth * 2)].push_back(f[(size_t)y * w + x] - truth);
+        }
+    ripple = bias = 0;
+    for (const auto& b : bins) {
+        if (b.size() <= 8) continue;
+        float mean = 0; for (float e : b) mean += e; mean /= b.size();
+        float var = 0; for (float e : b) var += (e - mean) * (e - mean);
+        ripple = std::max(ripple, std::sqrt(var / b.size())); bias = std::max(bias, std::fabs(mean));
+    }
+}
+float halfPlaneCoverage(float nx, float ny, float s) {
+    const int N = 64; int hit = 0;
+    for (int y = 0; y < N; ++y) for (int x = 0; x < N; ++x) { const float px = (x + 0.5f) / N - 0.5f, py = (y + 0.5f) / N - 0.5f; hit += nx * px + ny * py + s >= 0 ? 1 : 0; }
+    return hit / (float)(N * N);
+}
+}  // namespace
+
+bool chiselDistancesMatchPhotoCraft() {
+    // edge_offset_places_a_straight_edge_by_its_coverage
+    for (int step = 0; step <= 12; ++step) {
+        const float a = step * 7.5f * PI_F / 180, sn = std::sin(a), cs = std::cos(a);
+        for (int k = -12; k <= 12; ++k) {
+            const float s = k * 0.05f, c = halfPlaneCoverage(cs, sn, s);
+            if (c < 0.03f || c > 0.97f) continue;
+            if (std::fabs(edgeOffset(cs, sn, c) - s) >= 0.03f) return false;
+        }
+    }
+    if (std::fabs(edgeOffset(1, 0, 0.25f) + 0.25f) > 1e-6f || std::fabs(edgeOffset(0, 1, 0.9f) - 0.4f) > 1e-6f || edgeOffset(0.6f, 0.8f, NAN) != 0) return false;
+    // bevel_distances_equal_the_plain_ones_without_anti_aliasing: hard edges and soft ramps keep the plain fields
+    for (int kind = 0; kind < 4; ++kind) {
+        const int w = 96, h = 80;
+        Map m(w, h, 0.0f);
+        uint32_t seed = 12345u;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const float dx = x - 48.0f, dy = y - 40.0f;
+                float v;
+                if (kind == 0) { const float t = x * 0.6f + y; v = t >= 50 && t < 90 ? 1.0f : 0.0f; }
+                else if (kind == 1) v = dx * dx + dy * dy < 900 ? 1.0f : 0.0f;
+                else if (kind == 2) { seed = seed * 1664525u + 1013904223u; v = (seed >> 28) < 5 && x > 10 && x < 80 ? 1.0f : 0.0f; }
+                else v = std::clamp((20 - std::sqrt(dx * dx + dy * dy)) / 8, 0.0f, 1.0f);
+                m.v[(size_t)y * w + x] = v;
+            }
+        const SharpEdges sharp = sharpEdges(m);
+        if (!sharp.empty() || bevelDistInside(m, sharp, 1e9f) != distInside(m) || bevelDistOutside(m, sharp, 1e9f) != distOutside(m)) return false;
+    }
+    // chisel_distance_has_no_ripple_along_oblique_edges
+    for (float deg : {0.0f, 30.0f, 45.0f, 60.0f, 75.0f, 120.0f, 150.0f}) {
+        const Map bar = aaBar(160, 160, deg, 120, 40);
+        const SharpEdges sharp = sharpEdges(bar);
+        float r, b;
+        barRipple(bevelDistInside(bar, sharp, 40), 160, 160, deg, 40, true, r, b);
+        if (!(r < 0.008f && b < 0.01f)) return false;
+        barRipple(bevelDistOutside(bar, sharp, 40), 160, 160, deg, 40, false, r, b);
+        if (!(r < 0.008f && b < 0.01f)) return false;
+    }
+    {
+        float r, b;
+        barRipple(distInside(aaBar(160, 160, 60, 120, 40)), 160, 160, 60, 40, true, r, b);
+        if (!(r > 0.1f)) return false;   // the plain field still ripples, so the check above means something
+    }
+    // chisel_distance_is_close_on_round_shapes
+    auto worst = [](const std::vector<float>& f, int w, int h, const std::function<float(float, float)>& sdf, bool inside) {
+        float mx = 0;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const float t = sdf(x + 0.5f, y + 0.5f), truth = inside ? -t : t;
+                if (truth >= 0.6f && truth < 8.0f) mx = std::max(mx, std::fabs(f[(size_t)y * w + x] - truth));
+            }
+        return mx;
+    };
+    for (float r : {20.0f, 40.0f, 70.0f}) {
+        const Map m = supersampled(200, 200, [&](float px, float py) { px -= 100; py -= 100; return px * px + py * py <= r * r; });
+        const SharpEdges sharp = sharpEdges(m);
+        const auto sdf = [&](float x, float y) { return std::hypot(x - 100, y - 100) - r; };
+        if (!(worst(bevelDistInside(m, sharp, 12), 200, 200, sdf, true) < 0.05f && worst(bevelDistOutside(m, sharp, 12), 200, 200, sdf, false) < 0.07f)) return false;
+    }
+    for (float rad : {6.0f, 12.0f, 24.0f}) {
+        const auto sdf = [&](float x, float y) {
+            const float qx = std::fabs(x - 100) - (80 - rad), qy = std::fabs(y - 80) - (60 - rad);
+            return std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - rad;
+        };
+        const Map m = supersampled(200, 160, [&](float px, float py) { return sdf(px, py) <= 0; });
+        const SharpEdges sharp = sharpEdges(m);
+        if (!(worst(bevelDistInside(m, sharp, 12), 200, 160, sdf, true) < 0.08f && worst(bevelDistOutside(m, sharp, 12), 200, 160, sdf, false) < 0.2f)) return false;
+    }
+    // chisel_facets_are_flat_along_oblique_edges (issue #1926: striped facets at 30, 60, 120, 150 degrees)
+    for (float deg : {0.0f, 30.0f, 45.0f, 60.0f, 75.0f, 120.0f, 150.0f}) {
+        const int w = 220, h = 220;
+        const Map bar = aaBar(w, h, deg, 150, 16);
+        const float sn = std::sin(deg * PI_F / 180), cs = std::cos(deg * PI_F / 180);
+        for (float light : {-90.0f, 0.0f, 45.0f, 120.0f}) {
+            LayerEffect b = bevelOf(BEVEL_INNER, BEVEL_CHISEL_HARD);
+            b.size = 8; b.depth = 2.2f; b.angle = light; b.altitude = 32;
+            BevelPaint p;
+            const std::vector<Map> m = bevel(bar, b, p);
+            for (float o : {-6.0f, -5.0f, -4.0f, -3.0f, -2.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}) {
+                std::vector<float> line;
+                for (int k = -60; k <= 60; ++k) {
+                    const float t = k * 0.5f, x = w / 2.0f + t * cs - o * sn, y = h / 2.0f + t * sn + o * cs;
+                    const size_t i = (size_t)std::floor(y) * w + (size_t)std::floor(x);
+                    line.push_back(m[0].v[i] - m[1].v[i]);
+                }
+                float mean = 0; for (float v : line) mean += v; mean /= line.size();
+                float var = 0; for (float v : line) var += (v - mean) * (v - mean);
+                if (!(std::sqrt(var / line.size()) < 0.03f)) return false;
+            }
+        }
+    }
+    // bevel_distances_survive_degenerate_maps
+    const int cases[7][2] = {{0, 0}, {1, 1}, {1, 1}, {2, 2}, {3, 1}, {5, 5}, {4, 4}};
+    const float vals[7] = {0, 0.5f, 1, 0.5f, 0.3f, NAN, 1};
+    for (int c = 0; c < 7; ++c) {
+        const Map m(cases[c][0], cases[c][1], vals[c]);
+        const SharpEdges sharp = sharpEdges(m);
+        for (float reach : {0.0f, 8.0f, NAN, INFINITY, -3.0f})
+            if (bevelDistInside(m, sharp, reach).size() != m.v.size() || bevelDistOutside(m, sharp, reach).size() != m.v.size()) return false;
+    }
+    Map one(5, 5, 0.0f); one.v[12] = 0.4f;
+    (void)bevelDistInside(one, sharpEdges(one), 4); (void)bevelDistOutside(one, sharpEdges(one), 4);
+    Map border(8, 8, 0.0f);
+    for (int y = 0; y < 8; ++y) { border.v[(size_t)y * 8 + 7] = 1; border.v[(size_t)y * 8 + 6] = 0.5f; }
+    (void)bevelDistInside(border, sharpEdges(border), 4); (void)bevelDistOutside(border, sharpEdges(border), 4);
+    return true;
 }
 }  // namespace LayerFxTests
 

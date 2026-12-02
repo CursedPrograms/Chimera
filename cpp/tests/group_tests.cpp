@@ -23,7 +23,7 @@
 
 namespace LayerFxTests {
 bool distancesAndBlurs(); bool gradientsAndLight(); bool bevelsMatchPhotoCraft(); bool glowsShadowsAndSatin();
-bool strokeEmbossCountsInside(); bool compositesOverBackdrop();
+bool strokeEmbossCountsInside(); bool compositesOverBackdrop(); bool chiselDistancesMatchPhotoCraft();
 }
 namespace App {
 bool typeMoveDocumentEdge(ImGuiInputTextState* state, bool end, int cursor, int anchor, bool hadSelection, bool extend);
@@ -3864,6 +3864,7 @@ int runSelfTests() {
         {"layer style distances, chamfer, spread and tent blurs match PhotoCraft", LayerFxTests::distancesAndBlurs},
         {"layer style gradients snap and sample corners; light offsets", LayerFxTests::gradientsAndLight},
         {"layer style bevels: smooth, chisel facets, emboss and pillow", LayerFxTests::bevelsMatchPhotoCraft},
+        {"chisel bevels: sharp edges, no ripple on oblique edges, round shapes, degenerate maps", LayerFxTests::chiselDistancesMatchPhotoCraft},
         {"layer style glows, shadows, noise and satin match Photoshop's readings", LayerFxTests::glowsShadowsAndSatin},
         {"layer style inside Stroke Emboss blends with the layer", LayerFxTests::strokeEmbossCountsInside},
         {"layer style stack composites: shadow, Fill 0 % stroke, overlay, switch, round trip", LayerFxTests::compositesOverBackdrop},
