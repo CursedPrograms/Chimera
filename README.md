@@ -92,6 +92,16 @@ modes, selections with Select Subject, tonal adjustments and filters, in a dark 
 - **Also:** Invert, Desaturate and Threshold. Every adjustment previews live and works inside the selection.
 
 ### 5. Filters and processing effects
+- **The whole Filter menu**, every parameter a slider with live preview, and Last Filter (Ctrl+F):
+  - **Blur:** Blur, Blur More, Surface, Smart, Shape and Lens Blur; **Blur Gallery:** Field, Iris, Tilt-Shift, Path, Spin.
+  - **Distort:** Displace, Shear, ZigZag; **Noise:** Despeckle, Dust & Scratches, Reduce Noise; **Pixelate:** Color
+    Halftone, Facet, Fragment, Mezzotint.
+  - **Render:** Flame, Picture Frame, Tree, Fibers, Lens Flare, Lighting Effects; **Sharpen:** Sharpen, Sharpen More,
+    Sharpen Edges, Smart Sharpen; **Stylize:** Diffuse, Extrude, Oil Paint, Tiles, Trace Contour, Wind.
+  - **Video:** De-Interlace, NTSC Colors; **Other:** Custom, HSB/HSL, Maximum, Minimum, Offset.
+  - **Filter Gallery** (47 effects, stacked), **Liquify** (15 tools, Freeze Mask), **Lens Correction**, **Adaptive Wide
+    Angle**, **Vanishing Point** and the **RAW Develop Filter** (Shift+Ctrl+A).
+  - **Smart Filters:** Convert for Smart Filters keeps filters live on a layer, re-editable, reorderable, with a mask.
 - **Gaussian Blur:** a precise radius blur for smooth gradients and depth of field (computed in premultiplied
   alpha, so transparent edges don't pick up dark fringes).
 - **Average:** the whole selection becomes its average colour, as in Photoshop; plus **Box Blur** for quick
