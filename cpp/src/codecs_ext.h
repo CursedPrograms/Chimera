@@ -87,4 +87,13 @@ bool loadHdrFlatImage(const std::string& path, Image& out, std::string& err);
 bool exportHdrBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err);
 bool saveHdrDoc(const Doc& doc, const std::string& path, std::string& err);
 
+// ---- Netpbm PNM / PBM / PGM / PPM / PAM / PFM (after PhotoCraft crates/codecs/src/codecs/pnm.rs) ----
+
+bool isPnmPath(const std::string& path);
+bool importPnmBytes(const std::vector<uint8_t>& bytes, Doc& out, std::string& err);
+bool loadPnmDoc(const std::string& path, Doc& out, std::string& err);
+bool loadPnmFlatImage(const std::string& path, Image& out, std::string& err);
+bool exportPnmBytes(const Doc& doc, const std::string& extHint, std::vector<uint8_t>& out, std::string& err);
+bool savePnmDoc(const Doc& doc, const std::string& path, std::string& err);
+
 } // namespace Codecs

@@ -420,6 +420,59 @@ bool testRadianceHdrCodec() {
     return true;
 }
 
+// ---- 5. Netpbm P1-P6, P7 PAM (RGBA & CMYK), PFM (after PhotoCraft crates/codecs/src/codecs/pnm.rs) ----
+bool testNetpbmCodec() {
+    Doc src = newDoc(8, 6, false);
+    for (int y = 0; y < src.h; ++y)
+        for (int x = 0; x < src.w; ++x) {
+            uint8_t* p = src.layers[0].img.at(x, y);
+            p[0] = uint8_t(x * 30); p[1] = uint8_t(y * 40); p[2] = 120; p[3] = (x == 0 && y == 0) ? 100 : 255;
+        }
+
+    // P7 PAM RGB_ALPHA round-trip (exact)
+    {
+        std::vector<uint8_t> bytes; std::string err;
+        if (!exportPnmBytes(src, ".pam", bytes, err)) return false;
+        Doc back;
+        if (!importPnmBytes(bytes, back, err)) return false;
+        if (back.w != src.w || back.h != src.h || back.layers[0].img.px != src.layers[0].img.px) return false;
+    }
+    // P6 PPM round-trip (RGB exact)
+    {
+        std::vector<uint8_t> bytes; std::string err;
+        if (!exportPnmBytes(src, ".ppm", bytes, err)) return false;
+        Doc back;
+        if (!importPnmBytes(bytes, back, err)) return false;
+        if (back.layers[0].img.at(3, 2)[0] != 90 || back.layers[0].img.at(3, 2)[1] != 80 || back.layers[0].img.at(3, 2)[2] != 120) return false;
+    }
+    // PFM (PF float) round-trip
+    {
+        std::vector<uint8_t> bytes; std::string err;
+        if (!exportPnmBytes(src, ".pfm", bytes, err)) return false;
+        Doc back;
+        if (!importPnmBytes(bytes, back, err)) return false;
+        if (back.layers[0].img.at(4, 3)[0] != 120 || back.layers[0].img.at(4, 3)[1] != 120) return false;
+    }
+    // P1 ASCII PBM with comment + P3 ASCII PPM + P7 CMYK PAM
+    {
+        std::string p1 = "P1\n# comment\n2 1\n1 0\n";
+        Doc d; std::string err;
+        if (!importPnmBytes(std::vector<uint8_t>(p1.begin(), p1.end()), d, err)) return false;
+        if (d.layers[0].img.at(0, 0)[0] != 0 || d.layers[0].img.at(1, 0)[0] != 255) return false;
+
+        std::string p3 = "P3\n1 1\n15\n15 0 5\n";
+        if (!importPnmBytes(std::vector<uint8_t>(p3.begin(), p3.end()), d, err)) return false;
+        if (d.layers[0].img.at(0, 0)[0] != 255 || d.layers[0].img.at(0, 0)[1] != 0 || d.layers[0].img.at(0, 0)[2] != 85) return false;
+
+        std::string pamCmyk = "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE CMYK\nENDHDR\n";
+        std::vector<uint8_t> b(pamCmyk.begin(), pamCmyk.end());
+        b.insert(b.end(), {0, 255, 255, 0}); // pure red in CMYK
+        if (!importPnmBytes(b, d, err)) return false;
+        if (d.layers[0].img.at(0, 0)[0] != 255 || d.layers[0].img.at(0, 0)[1] != 0 || d.layers[0].img.at(0, 0)[2] != 0) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runCodecSelfTests(int& totalOut) {
@@ -429,6 +482,7 @@ int runCodecSelfTests(int& totalOut) {
         {"TIFF layered (Tag 37724/34377) round-trip in both Big-Endian MM and Little-Endian II + flat fallback", testLayeredTiffRoundTripBothByteOrders},
         {"OpenEXR scanline (NONE/RLE/ZIPS/ZIP, HALF/FLOAT, linear<->sRGB, preview guard, AOV layers)", testOpenExrCodecsAndSecurityGuards},
         {"Radiance HDR (.hdr/.rgbe) adaptive RLE, narrow uncompressed, old RLE and EXPOSURE", testRadianceHdrCodec},
+        {"Netpbm (P1-P6, P7 PAM RGBA/CMYK, PFM float) read/write", testNetpbmCodec},
     };
     int failed = 0;
     for (const Test& test : tests) {
