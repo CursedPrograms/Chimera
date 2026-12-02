@@ -540,6 +540,64 @@ static bool testNoiseDespeckleDustReduceNoise() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/pixelate.rs & pixelate/tests.rs)
+static bool testPixelateHalftoneFacetFragmentMezzotint() {
+    // 1. Color Halftone: mid-grey creates a dot pattern whose average matches ~0.5; pure white stays white, pure black stays black
+    const float angles[4] = {108.0f, 162.0f, 90.0f, 45.0f};
+    Work htMid = makeWork(32, 32, 0.5f, 0.5f, 0.5f, 1.0f);
+    fxColorHalftone(htMid, {0, 0, 32, 32}, 6.0f, angles);
+    double sumR = 0.0;
+    float minR = 1.0f, maxR = 0.0f;
+    for (int i = 0; i < 32 * 32; ++i) {
+        sumR += htMid.px[i * 4];
+        minR = std::min(minR, htMid.px[i * 4]);
+        maxR = std::max(maxR, htMid.px[i * 4]);
+    }
+    const double avgR = sumR / (32.0 * 32.0);
+    if (!(minR < 0.05f && maxR > 0.95f && avgR > 0.35 && avgR < 0.65)) return false;
+
+    Work htWhite = makeWork(16, 16, 1.0f, 1.0f, 1.0f, 1.0f);
+    fxColorHalftone(htWhite, {0, 0, 16, 16}, 6.0f, angles);
+    for (int i = 0; i < 16 * 16; ++i) if (htWhite.px[i * 4] < 0.99f) return false;
+
+    // 2. Facet: Kuwahara preserves sharp step edge while smoothing small noise within each side
+    Work fc = makeWork(20, 16, 0, 0, 0, 1);
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 20; ++x) {
+            const float b = x < 10 ? 0.1f : 0.9f;
+            const float j = ((x + y) % 2) ? 0.02f : -0.02f;
+            fc.at(x, y)[0] = fc.at(x, y)[1] = fc.at(x, y)[2] = b + j;
+        }
+    fxFacet(fc);
+    if (std::fabs(fc.at(9, 8)[0] - 0.1f) > 0.02f) return false;
+    if (std::fabs(fc.at(10, 8)[0] - 0.9f) > 0.02f) return false;
+
+    // 3. Fragment: single white pixel at (10,10) echoes to (6,10), (14,10), (10,6), (10,14) at 0.25 each
+    Work fr = makeWork(21, 21, 0, 0, 0, 1);
+    fr.at(10, 10)[0] = fr.at(10, 10)[1] = fr.at(10, 10)[2] = 1.0f;
+    fxFragment(fr);
+    if (std::fabs(fr.at(6, 10)[0] - 0.25f) > 1e-5f || std::fabs(fr.at(14, 10)[0] - 0.25f) > 1e-5f ||
+        std::fabs(fr.at(10, 6)[0] - 0.25f) > 1e-5f || std::fabs(fr.at(10, 14)[0] - 0.25f) > 1e-5f ||
+        std::fabs(fr.at(10, 10)[0]) > 1e-5f) return false;
+
+    // 4. Mezzotint: all 10 types produce pure 0/1 channel outputs with mean near input 0.5
+    for (int kind = 0; kind <= FX_MEZZO_LONG_STROKES; ++kind) {
+        Work mz = makeWork(32, 32, 0.5f, 0.5f, 0.5f, 1.0f);
+        fxMezzotint(mz, kind, 42u);
+        double ones = 0.0;
+        for (int i = 0; i < 32 * 32; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const float v = mz.px[i * 4 + c];
+                if (v != 0.0f && v != 1.0f) return false;
+                ones += v;
+            }
+        }
+        const double frac = ones / (32.0 * 32.0 * 3.0);
+        if (!(frac > 0.2 && frac < 0.8)) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -556,6 +614,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Blur Gallery: Spin Blur feathered ellipse and Path Blur tangent + taper", testBlurGallerySpinAndPath},
         {"Distort: Displace map shift/neutral, Shear Catmull-Rom curve and ZigZag styles", testDistortDisplaceShearZigZag},
         {"Noise: Despeckle, Dust & Scratches thresholded median and Reduce Noise guided filter", testNoiseDespeckleDustReduceNoise},
+        {"Pixelate: Color Halftone, Facet (Kuwahara), Fragment (+/-4px) and Mezzotint (10 types)", testPixelateHalftoneFacetFragmentMezzotint},
     };
     int failed = 0;
     for (const Test& t : tests) {

@@ -141,6 +141,27 @@ void fxDespeckle(Work& w);
 void fxDustAndScratches(Work& w, float radius, float threshold);
 void fxReduceNoise(Work& w, float strength, float preserveDetails, float reduceColorNoise, float sharpenDetails, bool removeJpegArtifact);
 
+// ---------- Group 5: Pixelate (filter_pixelate.cpp) ----------
+// after PhotoCraft (crates/algo/src/pixelate.rs)
+
+enum FxMezzotintType {
+    FX_MEZZO_FINE_DOTS = 0,
+    FX_MEZZO_MEDIUM_DOTS = 1,
+    FX_MEZZO_GRAINY_DOTS = 2,
+    FX_MEZZO_COARSE_DOTS = 3,
+    FX_MEZZO_SHORT_LINES = 4,
+    FX_MEZZO_MEDIUM_LINES = 5,
+    FX_MEZZO_LONG_LINES = 6,
+    FX_MEZZO_SHORT_STROKES = 7,
+    FX_MEZZO_MEDIUM_STROKES = 8,
+    FX_MEZZO_LONG_STROKES = 9
+};
+
+void fxColorHalftone(Work& w, FxBox b, float maxRadius, const float angles[4]);
+void fxFacet(Work& w);
+void fxFragment(Work& w);
+void fxMezzotint(Work& w, int type, uint32_t seed);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);

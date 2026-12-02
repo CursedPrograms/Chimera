@@ -148,6 +148,22 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pf[3] = 25.0f;  // sharpenDetails (0..100)
         r.pb[0] = false;  // removeJpegArtifact
     }
+    // ---- Pixelate ----
+    else if (id == "filter.pixelate.colorHalftone") {
+        r.label = "Color Halftone";
+        r.pf[0] = 8.0f;    // maxRadius (4..127)
+        r.pf[1] = 108.0f;  // channel 1 angle
+        r.pf[2] = 162.0f;  // channel 2 angle
+        r.pf[3] = 90.0f;   // channel 3 angle
+        r.pf[4] = 45.0f;   // channel 4 angle
+    }
+    else if (id == "filter.pixelate.facet") { r.label = "Facet"; }
+    else if (id == "filter.pixelate.fragment") { r.label = "Fragment"; }
+    else if (id == "filter.pixelate.mezzotint") {
+        r.label = "Mezzotint";
+        r.pi[0] = FX_MEZZO_FINE_DOTS;
+        r.pi[1] = 1; // seed
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -317,6 +333,16 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
         fxReduceNoise(w, r.pf[0], r.pf[1], r.pf[2], r.pf[3], r.pb[0]);
         return true;
     }
+
+    // ---- Pixelate ----
+    if (id == "filter.pixelate.colorHalftone") {
+        const float angles[4] = {r.pf[1], r.pf[2], r.pf[3], r.pf[4]};
+        fxColorHalftone(w, b, r.pf[0], angles);
+        return true;
+    }
+    if (id == "filter.pixelate.facet") { fxFacet(w); return true; }
+    if (id == "filter.pixelate.fragment") { fxFragment(w); return true; }
+    if (id == "filter.pixelate.mezzotint") { fxMezzotint(w, r.pi[0], (uint32_t)r.pi[1]); return true; }
 
     // ---- Existing filters ----
     if (id == "filter.distort.twirl") { fxTwirl(w, b, r.pf[0]); return true; }
@@ -569,6 +595,31 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
         ImGui::SliderFloat("Sharpen Details", &r.pf[3], 0.0f, 100.0f, "%.0f%%");
         ch |= ImGui::IsItemDeactivatedAfterEdit();
         ch |= ImGui::Checkbox("Remove JPEG Artifact", &r.pb[0]);
+    }
+    // ---- Pixelate ----
+    else if (id == "filter.pixelate.colorHalftone") {
+        ImGui::SliderFloat("Max Radius (px)", &r.pf[0], 4.0f, 127.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Channel 1 (Red)", &r.pf[1], -360.0f, 360.0f, "%.0f deg");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Channel 2 (Green)", &r.pf[2], -360.0f, 360.0f, "%.0f deg");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Channel 3 (Blue)", &r.pf[3], -360.0f, 360.0f, "%.0f deg");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Channel 4", &r.pf[4], -360.0f, 360.0f, "%.0f deg");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.pixelate.mezzotint") {
+        const char* types[] = {
+            "Fine Dots", "Medium Dots", "Grainy Dots", "Coarse Dots",
+            "Short Lines", "Medium Lines", "Long Lines",
+            "Short Strokes", "Medium Strokes", "Long Strokes"
+        };
+        ch |= ImGui::Combo("Type", &r.pi[0], types, 10);
+        if (ImGui::Button("Randomize")) {
+            r.pi[1] = (int)(SDL_GetTicks() * 2654435761u >> 8);
+            ch = true;
+        }
     }
 
     return ch;

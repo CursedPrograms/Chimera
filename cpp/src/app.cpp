@@ -12333,7 +12333,11 @@ static void menus() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Pixelate")) {
+            if (item("Color Halftone...")) openFilterDlg("filter.pixelate.colorHalftone");
             if (item("Crystallize...")) openDlg(D_CRYSTAL);
+            if (item("Facet")) runOneShotFilter("filter.pixelate.facet");
+            if (item("Fragment")) runOneShotFilter("filter.pixelate.fragment");
+            if (item("Mezzotint...")) openFilterDlg("filter.pixelate.mezzotint");
             if (item("Mosaic...")) openDlg(D_MOSAIC);
             if (item("Pointillize...")) openDlg(D_POINTIL);
             ImGui::EndMenu();
