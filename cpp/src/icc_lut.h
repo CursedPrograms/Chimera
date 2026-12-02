@@ -131,5 +131,57 @@ std::string buildAbstractLabIcc(const std::string& desc, int grid, bool use16Bit
 std::string buildDeviceLinkRgbIcc(const std::string& desc, int grid, bool use16Bit,
                                   bool swapRB, double gammaR = 1.0, double gammaG = 1.0, double gammaB = 1.0);
 std::string buildMabAbstractLabIcc(const std::string& desc, int grid, double lGain, double aShift, double bShift);
+std::string buildRgbMatrixIcc(const std::string& desc, const std::array<std::array<double, 2>, 3>& prim,
+                              const std::array<double, 3>& whiteXyz, double gamma);
+
+// ---- Built-in RGB profiles & Profile-to-Profile conversion (after PhotoCraft crates/cms/src/builtin.rs, transform.rs) ----
+enum BuiltinProfile {
+    BUILTIN_SRGB = 0,
+    BUILTIN_DISPLAY_P3,
+    BUILTIN_ADOBE_RGB,
+    BUILTIN_PROPHOTO,
+    BUILTIN_LINEAR_SRGB,
+    BUILTIN_ACES_CG,
+    BUILTIN_REC2020,
+    BUILTIN_COUNT
+};
+
+enum Intent {
+    INTENT_PERCEPTUAL = 0,
+    INTENT_RELATIVE   = 1,
+    INTENT_SATURATION = 2,
+    INTENT_ABSOLUTE   = 3
+};
+
+const char* builtinProfileId(int builtin);
+const char* builtinProfileName(int builtin);
+int builtinProfileFromId(const std::string& spec);   // returns -1 if not a built-in RGB profile
+Profile makeBuiltinProfile(int builtin);
+
+struct ColorTransform {
+    bool fastMatrixTrc = false;
+    bool identity = false;
+    int intent = INTENT_RELATIVE;
+    bool bpc = true;
+    // Fast matrix/TRC path (after PhotoCraft Core::Shaper + Post):
+    // 256-entry 8-bit input TRC LUTs + fused 3x3 matrix+offset + 4096-entry x^(1/4) output inverse-TRC LUTs
+    std::array<std::array<float, 256>, 3> inLut8{};
+    std::array<double, 9> mat{};
+    std::array<double, 3> off{};
+    std::array<std::vector<float>, 3> outInvLut;
+    // General fallback stages (LUT-based ICC profiles)
+    std::vector<Stage> stages;
+
+    void evalRgb(const float inRgb[3], float outRgb[3]) const;
+};
+
+// Build an RGB->RGB colour transform between src and dst profiles (supporting matrix/TRC & LUT profiles, BPC, intents).
+bool buildTransform(const Profile& src, const Profile& dst, int intent, bool bpc, ColorTransform& out, std::string& err);
+
+// Convert an RGBA8 buffer in place using a built ColorTransform (preserves alpha; optional ordered Bayer dither).
+void convertRgba8(const ColorTransform& xform, uint8_t* rgba, int w, int h, bool dither = false);
+
+// Resolve a document's active profile (built-in id, embedded ICC bytes, or fallback sRGB).
+bool resolveProfile(const std::string& id, const std::vector<uint8_t>& bytes, Profile& out, std::string& err);
 
 } // namespace IccLut

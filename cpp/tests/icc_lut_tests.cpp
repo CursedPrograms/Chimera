@@ -4,9 +4,11 @@
 #include "adjust.h"
 #include "doc.h"
 #include "lutfile.h"
+#include "menu_edit.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 namespace {
 
@@ -180,6 +182,136 @@ static bool testIccHostileInputsAndBounds() {
     return true;
 }
 
+// 6. Built-in RGB profiles, D50 white neutralization, and sRGB<->P3/Adobe/ProPhoto/Linear transforms
+// after PhotoCraft (crates/cms/src/builtin.rs & transform.rs)
+static bool testBuiltinRgbProfilesAndTransforms() {
+    const double d50[3] = {0.9642, 1.0, 0.8249};
+    for (int b = 0; b < IccLut::BUILTIN_COUNT; ++b) {
+        if (IccLut::builtinProfileFromId(IccLut::builtinProfileId(b)) != b) return false;
+        const IccLut::Profile p = IccLut::makeBuiltinProfile(b);
+        if (!p.hasMatrix || !p.hasTrc || p.colorSpace != IccLut::CS_RGB) return false;
+        for (int r = 0; r < 3; ++r) {
+            const double sum = p.matrix[r][0] + p.matrix[r][1] + p.matrix[r][2];
+            if (std::fabs(sum - d50[r]) > 1e-4) return false;
+        }
+    }
+
+    const IccLut::Profile srgb = IccLut::makeBuiltinProfile(IccLut::BUILTIN_SRGB);
+    const IccLut::Profile p3 = IccLut::makeBuiltinProfile(IccLut::BUILTIN_DISPLAY_P3);
+    const IccLut::Profile adobe = IccLut::makeBuiltinProfile(IccLut::BUILTIN_ADOBE_RGB);
+    const IccLut::Profile prophoto = IccLut::makeBuiltinProfile(IccLut::BUILTIN_PROPHOTO);
+    const IccLut::Profile lin = IccLut::makeBuiltinProfile(IccLut::BUILTIN_LINEAR_SRGB);
+
+    std::string err;
+    IccLut::ColorTransform s2p3, p32s, s2ad, ad2s, s2pp, pp2s, s2lin;
+    if (!IccLut::buildTransform(srgb, p3, IccLut::INTENT_RELATIVE, true, s2p3, err)) return false;
+    if (!IccLut::buildTransform(p3, srgb, IccLut::INTENT_RELATIVE, true, p32s, err)) return false;
+    if (!IccLut::buildTransform(srgb, adobe, IccLut::INTENT_RELATIVE, true, s2ad, err)) return false;
+    if (!IccLut::buildTransform(adobe, srgb, IccLut::INTENT_RELATIVE, true, ad2s, err)) return false;
+    if (!IccLut::buildTransform(srgb, prophoto, IccLut::INTENT_RELATIVE, true, s2pp, err)) return false;
+    if (!IccLut::buildTransform(prophoto, srgb, IccLut::INTENT_RELATIVE, true, pp2s, err)) return false;
+    if (!IccLut::buildTransform(srgb, lin, IccLut::INTENT_RELATIVE, true, s2lin, err)) return false;
+
+    // Pure sRGB red (1,0,0) in wider Display P3 has lower R and non-zero G (~0.917, 0.200, 0.139)
+    const float red[3] = {1.0f, 0.0f, 0.0f};
+    float redP3[3], redBack[3];
+    s2p3.evalRgb(red, redP3);
+    if (!(redP3[0] > 0.88f && redP3[0] < 0.95f && redP3[1] > 0.15f && redP3[1] < 0.25f)) return false;
+    p32s.evalRgb(redP3, redBack);
+    if (std::fabs(redBack[0] - 1.0f) > 0.01f || redBack[1] > 0.01f || redBack[2] > 0.01f) return false;
+
+    // Neutral gray stays neutral across sRGB -> Adobe RGB -> sRGB & sRGB -> ProPhoto -> sRGB
+    const float mid[3] = {0.5f, 0.5f, 0.5f};
+    float tmp[3], back[3];
+    s2ad.evalRgb(mid, tmp);
+    if (std::fabs(tmp[0] - tmp[1]) > 0.005f || std::fabs(tmp[1] - tmp[2]) > 0.005f) return false;
+    ad2s.evalRgb(tmp, back);
+    if (std::fabs(back[0] - 0.5f) > 0.01f) return false;
+
+    s2pp.evalRgb(mid, tmp);
+    if (std::fabs(tmp[0] - tmp[1]) > 0.005f || std::fabs(tmp[1] - tmp[2]) > 0.005f) return false;
+    pp2s.evalRgb(tmp, back);
+    if (std::fabs(back[0] - 0.5f) > 0.01f) return false;
+
+    // Linear sRGB: 0.5 sRGB encodes ~0.214 linear light
+    s2lin.evalRgb(mid, tmp);
+    if (std::fabs(tmp[0] - 0.214f) > 0.01f) return false;
+
+    // RGBA8 fast shaper path round-trip preserves white, black, alpha, and midtones
+    uint8_t px[16] = {
+        255, 255, 255, 255,
+          0,   0,   0, 255,
+        220,  60,  40, 180,
+         80, 180, 120, 255
+    };
+    uint8_t orig[16];
+    memcpy(orig, px, sizeof px);
+    IccLut::convertRgba8(s2p3, px, 4, 1, false);
+    if (px[0] != 255 || px[1] != 255 || px[2] != 255 || px[3] != 255) return false;
+    if (px[4] != 0 || px[5] != 0 || px[6] != 0 || px[7] != 255) return false;
+    if (px[11] != 180) return false;
+    IccLut::convertRgba8(p32s, px, 4, 1, false);
+    for (int i = 0; i < 16; ++i) {
+        if (std::abs((int)px[i] - (int)orig[i]) > 2) return false;
+    }
+    return true;
+}
+
+// 7. Assign Profile, Convert to Profile (built-in + external ICC), and .chimera ICC1 persistence
+// after PhotoCraft (crates/engine/src/cmd/color_cmds.rs)
+static bool testAssignConvertDocProfileAndIcc1Persistence() {
+    Doc d = newDoc(16, 16, false);
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x) {
+            uint8_t* p = d.layers[0].img.at(x, y);
+            p[0] = 240; p[1] = 20; p[2] = 20; p[3] = 255;
+        }
+    Fill sf; sf.kind = FILL_SOLID; sf.colour[0] = 0.9f; sf.colour[1] = 0.1f; sf.colour[2] = 0.1f;
+    addFillLayer(d, sf);
+
+    std::string err;
+    // Assign Profile changes metadata without altering pixel values
+    if (!MenuEdit::assignDocProfile(d, "display-p3", {}, err)) return false;
+    if (d.iccProfileId != "display-p3" || d.layers[0].img.at(4, 4)[0] != 240) return false;
+    if (!MenuEdit::assignDocProfile(d, "none", {}, err) || d.iccProfileId != "none") return false;
+    if (!MenuEdit::assignDocProfile(d, "srgb", {}, err) || d.iccProfileId != "srgb") return false;
+
+    // Convert sRGB -> Display P3 shifts saturated red pixel & fill layer color
+    if (!MenuEdit::convertDocProfile(d, "display-p3", {}, IccLut::INTENT_RELATIVE, true, false, false, err)) return false;
+    if (d.iccProfileId != "display-p3") return false;
+    const uint8_t* convPx = d.layers[0].img.at(4, 4);
+    if (!(convPx[0] < 235 && convPx[1] > 40)) return false;
+    if (!(d.layers[1].fill.colour[0] < 0.88f && d.layers[1].fill.colour[1] > 0.15f)) return false;
+
+    // External RGB matrix/TRC ICC profile (gamma 2.2 Adobe-like primaries) parses & converts cleanly
+    const std::string extIccStr = IccLut::buildRgbMatrixIcc(
+        "Custom Wide Gamma 2.2",
+        {{{0.680, 0.320}, {0.210, 0.710}, {0.150, 0.060}}},
+        {0.95047, 1.0, 1.08883}, 2.2);
+    const std::vector<uint8_t> extBytes(extIccStr.begin(), extIccStr.end());
+    if (!MenuEdit::convertDocProfile(d, "custom", extBytes, IccLut::INTENT_RELATIVE, true, false, false, err)) return false;
+    if (d.iccProfileId != "custom" || d.iccProfileName != "Custom Wide Gamma 2.2" || d.iccProfileBytes.size() != extBytes.size()) return false;
+
+    // Reject non-RGB (Lab Abstract) profile for document assignment
+    const std::string labIccStr = IccLut::buildAbstractLabIcc("Lab Only", 3, false, 1.0, 0.0, 0.0, 0.0);
+    const std::vector<uint8_t> labBytes(labIccStr.begin(), labIccStr.end());
+    if (MenuEdit::assignDocProfile(d, "custom", labBytes, err)) return false;
+
+    // .chimera ICC1 round-trip preserves custom ICC profile name, id, and raw bytes
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "chimera_icc1_test";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const std::string proj = (dir / "profiled.chimera").string();
+    if (!saveProject(d, proj, err)) return false;
+    Doc loaded;
+    if (!openDoc(proj, loaded, err)) return false;
+    if (loaded.iccProfileId != "custom" || loaded.iccProfileName != "Custom Wide Gamma 2.2" || loaded.iccProfileBytes != extBytes) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runIccLutSelfTests(int& totalOut) {
@@ -190,6 +322,8 @@ int runIccLutSelfTests(int& totalOut) {
         {"ICC DeviceLink RGB->RGB profile bakes and renders Color Lookup layer", testDeviceLinkRgbAndColorLookupLayer},
         {"ICC lookup mode enforcement and parseLut auto-detection alongside .cube/.3dl", testIccModeEnforcementAndParseLut},
         {"ICC hostile offsets, mAB bounds, and mluc huge record size (#4976)", testIccHostileInputsAndBounds},
+        {"ICC built-in RGB profiles (sRGB/P3/Adobe/ProPhoto/Linear/ACEScg/Rec2020) & transforms", testBuiltinRgbProfilesAndTransforms},
+        {"Edit: Assign Profile, Convert to Profile (built-in + external ICC) & .chimera ICC1 round-trip", testAssignConvertDocProfileAndIcc1Persistence},
     };
     int failed = 0;
     for (const Test& t : tests) {

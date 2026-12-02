@@ -264,6 +264,10 @@ struct Doc {
     float dpi = 72.0f;                           // physical resolution for print-sized crop output
     int colorMode = MODE_RGB;                    // Image > Mode
     int bitDepth = 8;                            // 8, 16, or 32 bits/channel
+    // Document ICC colour profile (after PhotoCraft crates/doc/src/lib.rs icc_profile, persisted in ICC1)
+    std::string iccProfileId = "srgb";           // "srgb", "display-p3", "adobe-rgb-compat", ..., "none", or "custom"
+    std::string iccProfileName = "sRGB IEC61966-2.1";
+    std::vector<uint8_t> iccProfileBytes;        // raw ICC profile bytes when external .icc/.icm is assigned
     FileInfo fileInfo;                           // File > File Info metadata (persisted in FIN1)
     std::vector<AlphaChannel> channels;          // saved alpha & spot channels
     std::vector<DocGuide> guides;                // View > Guides

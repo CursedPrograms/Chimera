@@ -2,6 +2,7 @@
 // after PhotoCraft (crates/algo/src/seam.rs, puppet.rs, perspective.rs, warp.rs,
 //                   crates/engine/src/cmd/edit_cmds.rs, edit_menu_cmds.rs, extra_cmds.rs)
 #include "menu_edit.h"
+#include "icc_lut.h"
 #include "ops.h"
 #include "blend.h"
 #include "inpaint.h"
@@ -1507,6 +1508,109 @@ bool defineBrushPresetFromDoc(const Doc& d, const std::string& name, CustomBrush
         }
     }
     return any;
+}
+
+// =================================================================================================
+// 10. Assign Profile & Convert to Profile (after PhotoCraft crates/engine/src/cmd/color_cmds.rs)
+// =================================================================================================
+
+bool assignDocProfile(Doc& d, const std::string& profileId, const std::vector<uint8_t>& iccBytes, std::string& err) {
+    if (profileId == "none") {
+        d.iccProfileId = "none";
+        d.iccProfileName = "Untagged RGB";
+        d.iccProfileBytes.clear();
+        d.dirty = true;
+        return true;
+    }
+    if (!iccBytes.empty()) {
+        IccLut::Profile prof;
+        if (!IccLut::parseProfile(iccBytes.data(), iccBytes.size(), prof, err)) return false;
+        if (prof.colorSpace != IccLut::CS_RGB) {
+            err = "profile '" + prof.description + "' is not an RGB profile";
+            return false;
+        }
+        d.iccProfileId = "custom";
+        d.iccProfileName = prof.description.empty() ? "Custom ICC Profile" : prof.description;
+        d.iccProfileBytes = iccBytes;
+        d.dirty = true;
+        return true;
+    }
+    const int bi = IccLut::builtinProfileFromId(profileId);
+    if (bi < 0) {
+        err = "unknown built-in profile: " + profileId;
+        return false;
+    }
+    d.iccProfileId = IccLut::builtinProfileId(bi);
+    d.iccProfileName = IccLut::builtinProfileName(bi);
+    d.iccProfileBytes.clear();
+    d.dirty = true;
+    return true;
+}
+
+bool convertDocProfile(Doc& d, const std::string& dstProfileId, const std::vector<uint8_t>& dstIccBytes,
+                       int intent, bool bpc, bool flattenFirst, bool dither, std::string& err) {
+    IccLut::Profile srcProf, dstProf;
+    if (!IccLut::resolveProfile(d.iccProfileId, d.iccProfileBytes, srcProf, err)) return false;
+    std::string finalId = dstProfileId;
+    std::string finalName;
+    if (!dstIccBytes.empty()) {
+        if (!IccLut::parseProfile(dstIccBytes.data(), dstIccBytes.size(), dstProf, err)) return false;
+        if (dstProf.colorSpace != IccLut::CS_RGB) {
+            err = "destination profile '" + dstProf.description + "' is not an RGB profile";
+            return false;
+        }
+        finalId = "custom";
+        finalName = dstProf.description.empty() ? "Custom ICC Profile" : dstProf.description;
+    } else {
+        const int bi = IccLut::builtinProfileFromId(dstProfileId);
+        if (bi < 0) {
+            err = "unknown destination profile: " + dstProfileId;
+            return false;
+        }
+        dstProf = IccLut::makeBuiltinProfile(bi);
+        finalId = IccLut::builtinProfileId(bi);
+        finalName = IccLut::builtinProfileName(bi);
+    }
+
+    IccLut::ColorTransform xf;
+    if (!IccLut::buildTransform(srcProf, dstProf, intent, bpc, xf, err)) return false;
+
+    if (flattenFirst && d.layers.size() > 1) {
+        flatten(d);
+    }
+
+    auto convertColor3 = [&](float c[3]) {
+        float out[3];
+        xf.evalRgb(c, out);
+        c[0] = out[0]; c[1] = out[1]; c[2] = out[2];
+    };
+
+    for (Layer& l : d.layers) {
+        if (l.isAdjust()) continue;
+        if (l.isFill()) {
+            if (l.fill.kind == FILL_SOLID) {
+                convertColor3(l.fill.colour);
+            } else if (l.fill.kind == FILL_GRADIENT) {
+                convertColor3(l.fill.colour);
+                convertColor3(l.fill.colour2);
+            }
+            if (l.isShape() && l.shape.strokeOn) convertColor3(l.shape.stroke);
+            renderFill(d, l);
+        } else {
+            if (l.img.w > 0 && l.img.h > 0 && !l.img.px.empty()) {
+                IccLut::convertRgba8(xf, l.img.px.data(), l.img.w, l.img.h, dither);
+            }
+            if (l.isSmart && l.smartSrc.w > 0 && l.smartSrc.h > 0 && !l.smartSrc.px.empty()) {
+                IccLut::convertRgba8(xf, l.smartSrc.px.data(), l.smartSrc.w, l.smartSrc.h, dither);
+            }
+        }
+    }
+
+    d.iccProfileId = finalId;
+    d.iccProfileName = finalName;
+    d.iccProfileBytes = dstIccBytes;
+    d.dirty = true;
+    return true;
 }
 
 } // namespace MenuEdit

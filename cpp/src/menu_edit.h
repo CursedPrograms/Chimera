@@ -148,4 +148,9 @@ struct CustomBrushTip {
 };
 bool defineBrushPresetFromDoc(const Doc& d, const std::string& name, CustomBrushTip& out);
 
+// ---------- Color Profile Assignment & Conversion (after PhotoCraft crates/engine/src/cmd/color_cmds.rs) ----------
+bool assignDocProfile(Doc& d, const std::string& profileId, const std::vector<uint8_t>& iccBytes, std::string& err);
+bool convertDocProfile(Doc& d, const std::string& dstProfileId, const std::vector<uint8_t>& dstIccBytes,
+                       int intent, bool bpc, bool flattenFirst, bool dither, std::string& err);
+
 } // namespace MenuEdit

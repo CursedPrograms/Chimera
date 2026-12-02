@@ -1379,4 +1379,507 @@ std::string buildMabAbstractLabIcc(const std::string& desc, int grid, double lGa
     return assembleIcc(4, "abst", "Lab ", "Lab ", {{"desc", makeDescTag(desc)}, {"A2B0", lut}});
 }
 
+// ---- Built-in RGB profiles & Profile-to-Profile transforms (after PhotoCraft crates/cms/src/builtin.rs, math.rs, transform.rs) ----
+
+static std::array<double, 3> xyToXyz(const std::array<double, 2>& xy) {
+    return {xy[0] / xy[1], 1.0, (1.0 - xy[0] - xy[1]) / xy[1]};
+}
+
+// Colorant matrix adapted to D50 and quantized to s15Fixed16 so RGB(1,1,1) maps exactly to D50 white.
+// after PhotoCraft (crates/cms/src/builtin.rs colorants)
+static Mat3 buildColorantsD50(const std::array<std::array<double, 2>, 3>& prim, const std::array<double, 3>& white) {
+    const auto xr = xyToXyz(prim[0]);
+    const auto xg = xyToXyz(prim[1]);
+    const auto xb = xyToXyz(prim[2]);
+    const Mat3 pm = {{
+        {xr[0], xg[0], xb[0]},
+        {xr[1], xg[1], xb[1]},
+        {xr[2], xg[2], xb[2]}
+    }};
+    Mat3 pmInv{};
+    if (!matInvert(pm, pmInv)) return {{{1,0,0},{0,1,0},{0,0,1}}};
+    const auto s = matApply(pmInv, white);
+    Mat3 m{};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            m[i][j] = pm[i][j] * s[j];
+
+    Mat3 m50{};
+    if (std::fabs(white[0] - D50[0]) < 1e-3 && std::fabs(white[2] - D50[2]) < 1e-3) {
+        const auto sw = matApply(m, {1.0, 1.0, 1.0});
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                m50[i][j] = m[i][j] * (D50[i] / sw[i]);
+    } else {
+        // Bradford cone response matrix (Lam 1985)
+        const Mat3 brad = {{
+            { 0.8951,  0.2664, -0.1614},
+            {-0.7502,  1.7135,  0.0367},
+            { 0.0389, -0.0685,  1.0296}
+        }};
+        Mat3 bradInv{};
+        matInvert(brad, bradInv);
+        const auto cs = matApply(brad, white);
+        const auto cd = matApply(brad, {D50[0], D50[1], D50[2]});
+        const Mat3 sc = {{
+            {cd[0] / cs[0], 0.0, 0.0},
+            {0.0, cd[1] / cs[1], 0.0},
+            {0.0, 0.0, cd[2] / cs[2]}
+        }};
+        const Mat3 adapt = matMul(bradInv, matMul(sc, brad));
+        m50 = matMul(adapt, m);
+    }
+
+    const std::array<double, 3> d50q = {s15f16Round(D50[0]), s15f16Round(D50[1]), s15f16Round(D50[2])};
+    Mat3 q{};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) q[i][j] = s15f16Round(m50[i][j]);
+        const double err = d50q[i] - (q[i][0] + q[i][1] + q[i][2]);
+        int k = 0;
+        for (int j = 1; j < 3; ++j) if (std::fabs(q[i][j]) > std::fabs(q[i][k])) k = j;
+        q[i][k] = s15f16Round(q[i][k] + err);
+    }
+    return q;
+}
+
+static Curve makeRec709Trc() {
+    // after PhotoCraft (crates/cms/src/builtin.rs rec709_trc)
+    const double a = 1.099;
+    Curve c;
+    c.kind = Curve::PARAMETRIC;
+    c.paraType = 3;
+    c.params = {1.0 / 0.45, 1.0 / a, (a - 1.0) / a, 1.0 / 4.5, 0.081, 0.0, 0.0};
+    return c;
+}
+
+static Curve makeGammaCurve(double g) {
+    Curve c;
+    if (std::fabs(g - 1.0) < 1e-9) { c.kind = Curve::IDENTITY; c.gamma = 1.0; }
+    else { c.kind = Curve::GAMMA; c.gamma = g; }
+    return c;
+}
+
+std::string buildRgbMatrixIcc(const std::string& desc, const std::array<std::array<double, 2>, 3>& prim,
+                              const std::array<double, 3>& whiteXyz, double gamma) {
+    const Mat3 m = buildColorantsD50(prim, whiteXyz);
+    auto makeXyzTag = [](double x, double y, double z) {
+        std::string t;
+        putFour(t, "XYZ ");
+        putU32(t, 0);
+        putU32(t, (uint32_t)(int32_t)std::llround(x * 65536.0));
+        putU32(t, (uint32_t)(int32_t)std::llround(y * 65536.0));
+        putU32(t, (uint32_t)(int32_t)std::llround(z * 65536.0));
+        return t;
+    };
+    auto makeCurvTag = [](double g) {
+        std::string t;
+        putFour(t, "curv");
+        putU32(t, 0);
+        if (std::fabs(g - 1.0) < 1e-6) {
+            putU32(t, 0);
+        } else {
+            putU32(t, 1);
+            const uint16_t u88 = (uint16_t)std::clamp<long long>(std::llround(g * 256.0), 1, 65535);
+            putU16(t, u88);
+            putU16(t, 0);
+        }
+        return t;
+    };
+    const std::string trcTag = makeCurvTag(gamma);
+    return assembleIcc(2, "mntr", "RGB ", "XYZ ", {
+        {"desc", makeDescTag(desc)},
+        {"wtpt", makeXyzTag(whiteXyz[0], whiteXyz[1], whiteXyz[2])},
+        {"rXYZ", makeXyzTag(m[0][0], m[1][0], m[2][0])},
+        {"gXYZ", makeXyzTag(m[0][1], m[1][1], m[2][1])},
+        {"bXYZ", makeXyzTag(m[0][2], m[1][2], m[2][2])},
+        {"rTRC", trcTag},
+        {"gTRC", trcTag},
+        {"bTRC", trcTag}
+    });
+}
+
+const char* builtinProfileId(int builtin) {
+    switch (builtin) {
+    case BUILTIN_SRGB:        return "srgb";
+    case BUILTIN_DISPLAY_P3:  return "display-p3";
+    case BUILTIN_ADOBE_RGB:   return "adobe-rgb-compat";
+    case BUILTIN_PROPHOTO:    return "prophoto-compat";
+    case BUILTIN_LINEAR_SRGB: return "linear-srgb";
+    case BUILTIN_ACES_CG:     return "aces-cg";
+    case BUILTIN_REC2020:     return "rec2020";
+    default:                  return "srgb";
+    }
+}
+
+const char* builtinProfileName(int builtin) {
+    switch (builtin) {
+    case BUILTIN_SRGB:        return "sRGB IEC61966-2.1";
+    case BUILTIN_DISPLAY_P3:  return "Display P3";
+    case BUILTIN_ADOBE_RGB:   return "Adobe RGB (1998)";
+    case BUILTIN_PROPHOTO:    return "ProPhoto RGB";
+    case BUILTIN_LINEAR_SRGB: return "Linear sRGB";
+    case BUILTIN_ACES_CG:     return "ACEScg (AP1, linear)";
+    case BUILTIN_REC2020:     return "Rec. ITU-R BT.2020";
+    default:                  return "sRGB IEC61966-2.1";
+    }
+}
+
+// after PhotoCraft (crates/cms/src/builtin.rs Builtin::from_id)
+int builtinProfileFromId(const std::string& spec) {
+    std::string n;
+    n.reserve(spec.size());
+    for (unsigned char c : spec) if (std::isalnum(c)) n.push_back((char)std::tolower(c));
+    if (n == "srgb" || n == "srgbiec6196621" || n == "srgbiec61966") return BUILTIN_SRGB;
+    if (n == "p3" || n == "displayp3") return BUILTIN_DISPLAY_P3;
+    if (n == "adobergb" || n == "adobergb1998" || n == "adobergbcompat" || n == "clayrgb") return BUILTIN_ADOBE_RGB;
+    if (n == "prophoto" || n == "prophotorgb" || n == "prophotocompat" || n == "romm" || n == "rommrgb") return BUILTIN_PROPHOTO;
+    if (n == "linearsrgb" || n == "srgblinear" || n == "linear") return BUILTIN_LINEAR_SRGB;
+    if (n == "acescg" || n == "ap1") return BUILTIN_ACES_CG;
+    if (n == "rec2020" || n == "bt2020" || n == "recitubt2020" || n == "reciturbt2020") return BUILTIN_REC2020;
+    return -1;
+}
+
+// after PhotoCraft (crates/cms/src/builtin.rs build)
+Profile makeBuiltinProfile(int builtin) {
+    static const std::array<std::array<double, 2>, 3> kBt709  = {{{0.640, 0.330}, {0.300, 0.600}, {0.150, 0.060}}};
+    static const std::array<std::array<double, 2>, 3> kP3     = {{{0.680, 0.320}, {0.265, 0.690}, {0.150, 0.060}}};
+    static const std::array<std::array<double, 2>, 3> kAdobe  = {{{0.640, 0.330}, {0.210, 0.710}, {0.150, 0.060}}};
+    static const std::array<std::array<double, 2>, 3> kRomm   = {{{0.7347, 0.2653}, {0.1596, 0.8404}, {0.0366, 0.0001}}};
+    static const std::array<std::array<double, 2>, 3> kBt2020 = {{{0.708, 0.292}, {0.170, 0.797}, {0.131, 0.046}}};
+    static const std::array<std::array<double, 2>, 3> kAp1    = {{{0.713, 0.293}, {0.165, 0.830}, {0.128, 0.044}}};
+    const std::array<double, 3> d65 = xyToXyz({0.3127, 0.3290});
+    const std::array<double, 3> d50 = {D50[0], D50[1], D50[2]};
+    const std::array<double, 3> acesW = xyToXyz({0.32168, 0.33767});
+
+    std::array<std::array<double, 2>, 3> prim = kBt709;
+    std::array<double, 3> white = d65;
+    Curve trc = makeSrgbTrc();
+    switch (builtin) {
+    case BUILTIN_SRGB:        prim = kBt709;  white = d65;   trc = makeSrgbTrc(); break;
+    case BUILTIN_DISPLAY_P3:  prim = kP3;     white = d65;   trc = makeSrgbTrc(); break;
+    case BUILTIN_ADOBE_RGB:   prim = kAdobe;  white = d65;   trc = makeGammaCurve(563.0 / 256.0); break;
+    case BUILTIN_PROPHOTO:    prim = kRomm;   white = d50;   trc = makeGammaCurve(1.8); break;
+    case BUILTIN_LINEAR_SRGB: prim = kBt709;  white = d65;   trc = makeGammaCurve(1.0); break;
+    case BUILTIN_ACES_CG:     prim = kAp1;    white = acesW; trc = makeGammaCurve(1.0); break;
+    case BUILTIN_REC2020:     prim = kBt2020; white = d65;   trc = makeRec709Trc(); break;
+    default:                  prim = kBt709;  white = d65;   trc = makeSrgbTrc(); builtin = BUILTIN_SRGB; break;
+    }
+
+    Profile p;
+    p.versionMajor = 4;
+    p.versionMinor = 0x30;
+    p.cls = CLASS_DISPLAY;
+    p.colorSpace = CS_RGB;
+    p.pcsSpace = CS_XYZ;
+    p.renderingIntent = INTENT_PERCEPTUAL;
+    p.description = builtinProfileName(builtin);
+    p.whitePoint = {s15f16Round(D50[0]), s15f16Round(D50[1]), s15f16Round(D50[2])};
+    p.hasMatrix = true;
+    p.matrix = buildColorantsD50(prim, white);
+    p.hasTrc = true;
+    p.trc = {trc, trc, trc};
+    return p;
+}
+
+static int lutSlotForIntent(int intent) {
+    if (intent == INTENT_PERCEPTUAL) return 0;
+    if (intent == INTENT_SATURATION) return 2;
+    return 1; // Relative & Absolute Colorimetric
+}
+
+static bool profileDeviceToPcs(const Profile& p, int intent, std::vector<Stage>& stages, ColorSpace& pcsOut, std::string& err) {
+    if (p.colorSpace != CS_RGB) {
+        err = "only RGB profiles are supported for profile conversion";
+        return false;
+    }
+    const int slot = lutSlotForIntent(intent);
+    const ProfileLut* lut = p.hasA2B[slot] ? &p.a2b[slot] : (p.hasA2B[0] ? &p.a2b[0] : (p.hasA2B[1] ? &p.a2b[1] : nullptr));
+    if (lut && lut->inputs == 3 && lut->outputs == 3) {
+        stages.insert(stages.end(), lut->stages.begin(), lut->stages.end());
+        stages.push_back(decodePcsStage(p.pcsSpace, lut->encoding));
+        pcsOut = p.pcsSpace;
+        return true;
+    }
+    if (p.hasMatrix && p.hasTrc) {
+        Stage c; c.kind = Stage::CURVES; c.curves = {p.trc[0], p.trc[1], p.trc[2]};
+        stages.push_back(std::move(c));
+        Stage m; m.kind = Stage::MATRIX; m.rows = 3; m.cols = 3;
+        m.m = {p.matrix[0][0], p.matrix[0][1], p.matrix[0][2],
+               p.matrix[1][0], p.matrix[1][1], p.matrix[1][2],
+               p.matrix[2][0], p.matrix[2][1], p.matrix[2][2]};
+        m.offset = {0.0, 0.0, 0.0};
+        stages.push_back(std::move(m));
+        pcsOut = CS_XYZ;
+        return true;
+    }
+    err = "source RGB profile has neither A2B LUT nor matrix/TRC tags";
+    return false;
+}
+
+static bool profilePcsToDevice(const Profile& p, int intent, std::vector<Stage>& stages, ColorSpace& pcsIn, std::string& err) {
+    if (p.colorSpace != CS_RGB) {
+        err = "only RGB profiles are supported for profile conversion";
+        return false;
+    }
+    const int slot = lutSlotForIntent(intent);
+    const ProfileLut* lut = p.hasB2A[slot] ? &p.b2a[slot] : (p.hasB2A[0] ? &p.b2a[0] : (p.hasB2A[1] ? &p.b2a[1] : nullptr));
+    if (lut && lut->inputs == 3 && lut->outputs == 3) {
+        stages.push_back(encodePcsStage(p.pcsSpace, lut->encoding));
+        stages.insert(stages.end(), lut->stages.begin(), lut->stages.end());
+        pcsIn = p.pcsSpace;
+        return true;
+    }
+    if (p.hasMatrix && p.hasTrc) {
+        Mat3 inv{};
+        if (!matInvert(p.matrix, inv)) { err = "singular destination ICC colorant matrix"; return false; }
+        Stage m; m.kind = Stage::MATRIX; m.rows = 3; m.cols = 3;
+        m.m = {inv[0][0], inv[0][1], inv[0][2],
+               inv[1][0], inv[1][1], inv[1][2],
+               inv[2][0], inv[2][1], inv[2][2]};
+        m.offset = {0.0, 0.0, 0.0};
+        stages.push_back(std::move(m));
+        Stage cl; cl.kind = Stage::CLAMP01; stages.push_back(std::move(cl));
+        Stage ic; ic.kind = Stage::INV_CURVES; ic.curves = {p.trc[0], p.trc[1], p.trc[2]};
+        stages.push_back(std::move(ic));
+        pcsIn = CS_XYZ;
+        return true;
+    }
+    err = "destination RGB profile has neither B2A LUT nor matrix/TRC tags";
+    return false;
+}
+
+// Luminance (Y, D50-relative) of profile's black point (after PhotoCraft crates/cms/src/transform.rs black_point).
+static double profileBlackPointY(const Profile& p, int intent) {
+    const bool lutBased = p.hasA2B[0] || p.hasA2B[1] || p.hasA2B[2];
+    if (lutBased && p.versionMajor >= 4 && (intent == INTENT_PERCEPTUAL || intent == INTENT_SATURATION)) {
+        return 0.0034731; // ICC.1:2010 §6.3.4.4 perceptual reference medium black Y
+    }
+    std::vector<Stage> st;
+    ColorSpace pcs = CS_XYZ;
+    std::string dummy;
+    if (!profileDeviceToPcs(p, intent, st, pcs, dummy)) return 0.0;
+    const float zero[3] = {0.0f, 0.0f, 0.0f};
+    float out[3] = {};
+    runStages(st, zero, out);
+    double y = (pcs == CS_LAB) ? labToXyzD50({(double)out[0], 0.0, 0.0})[1] : (double)out[1];
+    return std::clamp(y, 0.0, 0.5);
+}
+
+// Per-component XYZ scale & offset in PCS (after PhotoCraft crates/cms/src/transform.rs connection).
+static bool pcsConnection(const Profile& src, const Profile& dst, int intent, bool bpc,
+                          bool& hasAdjust, std::array<double, 3>& scale, std::array<double, 3>& offset, std::string& err) {
+    hasAdjust = false;
+    scale = {1.0, 1.0, 1.0};
+    offset = {0.0, 0.0, 0.0};
+    if (intent == INTENT_ABSOLUTE) {
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(src.whitePoint[i]) || src.whitePoint[i] <= 0.0 ||
+                !std::isfinite(dst.whitePoint[i]) || dst.whitePoint[i] <= 0.0) {
+                err = "absolute colorimetric needs a positive media white point";
+                return false;
+            }
+            scale[i] = src.whitePoint[i] / dst.whitePoint[i];
+        }
+        hasAdjust = (std::fabs(scale[0] - 1.0) >= 1e-6 || std::fabs(scale[1] - 1.0) >= 1e-6 || std::fabs(scale[2] - 1.0) >= 1e-6);
+        return true;
+    }
+    if (!bpc) return true;
+    const double bs = profileBlackPointY(src, intent);
+    const double bd = profileBlackPointY(dst, intent);
+    if (std::fabs(bs - bd) < 1e-6) return true;
+    for (int i = 0; i < 3; ++i) {
+        const double s = bs * D50[i];
+        const double d = bd * D50[i];
+        const double a = (D50[i] - d) / (D50[i] - s);
+        scale[i] = a;
+        offset[i] = D50[i] * (1.0 - a);
+    }
+    hasAdjust = true;
+    return true;
+}
+
+// after PhotoCraft (crates/cms/src/transform.rs Transform::with_options / link_stages)
+bool buildTransform(const Profile& src, const Profile& dst, int intent, bool bpc, ColorTransform& out, std::string& err) {
+    if (src.cls == CLASS_DEVICE_LINK || src.cls == CLASS_ABSTRACT || src.cls == CLASS_NAMED_COLOR ||
+        dst.cls == CLASS_DEVICE_LINK || dst.cls == CLASS_ABSTRACT || dst.cls == CLASS_NAMED_COLOR) {
+        err = "Abstract/DeviceLink/NamedColor profiles cannot be used as source or destination";
+        return false;
+    }
+    std::vector<Stage> sStages, dStages;
+    ColorSpace sPcs = CS_XYZ, dPcs = CS_XYZ;
+    if (!profileDeviceToPcs(src, intent, sStages, sPcs, err)) return false;
+    if (!profilePcsToDevice(dst, intent, dStages, dPcs, err)) return false;
+
+    bool hasAdj = false;
+    std::array<double, 3> adjScale{1.0, 1.0, 1.0}, adjOff{0.0, 0.0, 0.0};
+    if (!pcsConnection(src, dst, intent, bpc, hasAdj, adjScale, adjOff, err)) return false;
+
+    ColorTransform xf;
+    xf.intent = intent;
+    xf.bpc = bpc;
+
+    // Fast shaper+matrix+post path when both profiles are pure matrix/TRC (exact PhotoCraft Core::Shaper + Post)
+    const bool srcMatTrc = !src.hasA2B[0] && !src.hasA2B[1] && !src.hasA2B[2] && src.hasMatrix && src.hasTrc;
+    const bool dstMatTrc = !dst.hasB2A[0] && !dst.hasB2A[1] && !dst.hasB2A[2] && dst.hasMatrix && dst.hasTrc;
+    if (srcMatTrc && dstMatTrc) {
+        Mat3 dstInv{};
+        if (!matInvert(dst.matrix, dstInv)) { err = "singular destination colorant matrix"; return false; }
+        Mat3 mid = src.matrix;
+        std::array<double, 3> offLin = {0.0, 0.0, 0.0};
+        if (hasAdj) {
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) mid[r][c] *= adjScale[r];
+                offLin[r] = adjOff[r];
+            }
+        }
+        const Mat3 fused = matMul(dstInv, mid);
+        const std::array<double, 3> fusedOff = matApply(dstInv, offLin);
+        xf.fastMatrixTrc = true;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) xf.mat[r * 3 + c] = fused[r][c];
+            xf.off[r] = fusedOff[r];
+        }
+        for (int c = 0; c < 3; ++c) {
+            for (int i = 0; i < 256; ++i) xf.inLut8[c][i] = (float)src.trc[c].eval64((double)i / 255.0);
+        }
+        // Output inverse-curve tables indexed by x^(1/4) (4096 entries, accurate near black)
+        constexpr size_t OUT_N = 4096;
+        for (int c = 0; c < 3; ++c) {
+            xf.outInvLut[c].resize(OUT_N);
+            for (size_t i = 0; i < OUT_N; ++i) {
+                const double u = (double)i / (double)(OUT_N - 1);
+                const double y = u * u * u * u;
+                xf.outInvLut[c][i] = (float)std::clamp(dst.trc[c].evalInverse64(y), 0.0, 1.0);
+            }
+        }
+        // Check if mathematically identity (same matrix & same TRC)
+        bool sameMat = true;
+        for (int r = 0; r < 3; ++r) {
+            if (std::fabs(xf.off[r]) > 1e-6) sameMat = false;
+            for (int c = 0; c < 3; ++c) {
+                if (std::fabs(xf.mat[r * 3 + c] - (r == c ? 1.0 : 0.0)) > 1e-5) sameMat = false;
+            }
+        }
+        if (sameMat) {
+            bool sameCurve = true;
+            for (int c = 0; c < 3 && sameCurve; ++c) {
+                for (int i = 0; i <= 16; ++i) {
+                    const double x = (double)i / 16.0;
+                    if (std::fabs(src.trc[c].eval64(x) - dst.trc[c].eval64(x)) > 1e-5) { sameCurve = false; break; }
+                }
+            }
+            xf.identity = sameCurve;
+        }
+    }
+
+    // Also assemble the exact stage pipeline for float evaluation and LUT-based profiles
+    xf.stages = std::move(sStages);
+    if (hasAdj) {
+        if (sPcs == CS_LAB) { Stage s; s.kind = Stage::LAB_TO_XYZ; xf.stages.push_back(std::move(s)); }
+        Stage m; m.kind = Stage::MATRIX; m.rows = 3; m.cols = 3;
+        m.m = {adjScale[0], 0.0, 0.0, 0.0, adjScale[1], 0.0, 0.0, 0.0, adjScale[2]};
+        m.offset = {adjOff[0], adjOff[1], adjOff[2]};
+        xf.stages.push_back(std::move(m));
+        if (dPcs == CS_LAB) { Stage s; s.kind = Stage::XYZ_TO_LAB; xf.stages.push_back(std::move(s)); }
+    } else if (sPcs != dPcs) {
+        Stage s;
+        s.kind = (sPcs == CS_LAB) ? Stage::LAB_TO_XYZ : Stage::XYZ_TO_LAB;
+        xf.stages.push_back(std::move(s));
+    }
+    xf.stages.insert(xf.stages.end(), dStages.begin(), dStages.end());
+    Stage finClamp; finClamp.kind = Stage::CLAMP01;
+    xf.stages.push_back(std::move(finClamp));
+
+    out = std::move(xf);
+    return true;
+}
+
+void ColorTransform::evalRgb(const float inRgb[3], float outRgb[3]) const {
+    if (identity) {
+        outRgb[0] = std::clamp(inRgb[0], 0.0f, 1.0f);
+        outRgb[1] = std::clamp(inRgb[1], 0.0f, 1.0f);
+        outRgb[2] = std::clamp(inRgb[2], 0.0f, 1.0f);
+        return;
+    }
+    runStages(stages, inRgb, outRgb);
+    for (int c = 0; c < 3; ++c) outRgb[c] = std::clamp(outRgb[c], 0.0f, 1.0f);
+}
+
+void convertRgba8(const ColorTransform& xf, uint8_t* rgba, int w, int h, bool dither) {
+    if (!rgba || w <= 0 || h <= 0 || xf.identity) return;
+    // 4x4 Bayer ordered dither matrix centered around 0 in [-0.5, +0.5)
+    static const float kBayer4[16] = {
+         0.0f/16.0f - 0.5f,  8.0f/16.0f - 0.5f,  2.0f/16.0f - 0.5f, 10.0f/16.0f - 0.5f,
+        12.0f/16.0f - 0.5f,  4.0f/16.0f - 0.5f, 14.0f/16.0f - 0.5f,  6.0f/16.0f - 0.5f,
+         3.0f/16.0f - 0.5f, 11.0f/16.0f - 0.5f,  1.0f/16.0f - 0.5f,  9.0f/16.0f - 0.5f,
+        15.0f/16.0f - 0.5f,  7.0f/16.0f - 0.5f, 13.0f/16.0f - 0.5f,  5.0f/16.0f - 0.5f
+    };
+
+    if (xf.fastMatrixTrc) {
+        const size_t outN = xf.outInvLut[0].size();
+        const float outScale = (float)(outN - 1);
+        auto evalPost = [&](int ch, float x) -> float {
+            const float u = std::sqrt(std::sqrt(std::clamp(x, 0.0f, 1.0f))) * outScale;
+            const size_t idx = std::min<size_t>((size_t)u, outN - 2);
+            const float frac = u - (float)idx;
+            const auto& t = xf.outInvLut[ch];
+            return t[idx] + (t[idx + 1] - t[idx]) * frac;
+        };
+        for (int y = 0; y < h; ++y) {
+            uint8_t* row = rgba + (size_t)y * (size_t)w * 4;
+            for (int x = 0; x < w; ++x) {
+                uint8_t* p = row + (size_t)x * 4;
+                if (p[3] == 0) continue;
+                // White preservation for non-absolute intents (after PhotoCraft fix_white)
+                if (xf.intent != INTENT_ABSOLUTE && p[0] == 255 && p[1] == 255 && p[2] == 255) continue;
+                const double r0 = xf.inLut8[0][p[0]];
+                const double g0 = xf.inLut8[1][p[1]];
+                const double b0 = xf.inLut8[2][p[2]];
+                const float dBias = dither ? kBayer4[((y & 3) << 2) | (x & 3)] : 0.0f;
+                for (int ch = 0; ch < 3; ++ch) {
+                    const float lin = (float)(xf.mat[ch * 3 + 0] * r0 + xf.mat[ch * 3 + 1] * g0 + xf.mat[ch * 3 + 2] * b0 + xf.off[ch]);
+                    const float enc = evalPost(ch, lin);
+                    const int v = (int)std::lround(enc * 255.0f + dBias);
+                    p[ch] = (uint8_t)std::clamp(v, 0, 255);
+                }
+            }
+        }
+        return;
+    }
+
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = rgba + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; ++x) {
+            uint8_t* p = row + (size_t)x * 4;
+            if (p[3] == 0) continue;
+            if (xf.intent != INTENT_ABSOLUTE && p[0] == 255 && p[1] == 255 && p[2] == 255) continue;
+            const float inRgb[3] = {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f};
+            float outRgb[3];
+            xf.evalRgb(inRgb, outRgb);
+            const float dBias = dither ? kBayer4[((y & 3) << 2) | (x & 3)] : 0.0f;
+            for (int ch = 0; ch < 3; ++ch) {
+                const int v = (int)std::lround(outRgb[ch] * 255.0f + dBias);
+                p[ch] = (uint8_t)std::clamp(v, 0, 255);
+            }
+        }
+    }
+}
+
+bool resolveProfile(const std::string& id, const std::vector<uint8_t>& bytes, Profile& out, std::string& err) {
+    if (!bytes.empty()) {
+        return parseProfile(bytes.data(), bytes.size(), out, err);
+    }
+    if (id.empty() || id == "none") {
+        out = makeBuiltinProfile(BUILTIN_SRGB);
+        return true;
+    }
+    const int bi = builtinProfileFromId(id);
+    if (bi >= 0) {
+        out = makeBuiltinProfile(bi);
+        return true;
+    }
+    err = "unknown ICC profile: " + id;
+    return false;
+}
+
 } // namespace IccLut

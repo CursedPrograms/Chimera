@@ -2806,6 +2806,20 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                 if (gCount != n.groups.size()) r.ok = false;
                 for (uint32_t i = 0; i < gCount && r.ok; ++i) n.groups[i].preventAutoNest = r.u32() != 0;
             }
+            // Document ICC profile metadata & optional embedded bytes follow ABX1.
+            if (r.ok && r.i + 4 <= b.size() && memcmp(b.data() + r.i, "ICC1", 4) == 0) {
+                r.i += 4;
+                const auto pid = r.bytes();
+                const auto pnm = r.bytes();
+                const auto pby = r.bytes();
+                if (pid.size() > 256 || pnm.size() > 512 || pby.size() > 16u * 1024u * 1024u) {
+                    r.ok = false;
+                } else if (r.ok) {
+                    n.iccProfileId.assign(pid.begin(), pid.end());
+                    n.iccProfileName.assign(pnm.begin(), pnm.end());
+                    n.iccProfileBytes = std::move(pby);
+                }
+            }
             if (r.ok && r.i < b.size()) { err = "The project has an unknown extension"; return false; }
             for (const LayerGroup& g : n.groups) {
                 if (g.stackIndex < 0 || g.stackIndex > (int)n.layers.size()) { r.ok = false; break; }
@@ -3149,6 +3163,12 @@ bool saveProject(const Doc& d, const std::string& path, std::string& err) {
         for (const Layer& l : d.layers) putU32(o, l.preventAutoNest ? 1u : 0u);
         putU32(o, (uint32_t)d.groups.size());
         for (const LayerGroup& g : d.groups) putU32(o, g.preventAutoNest ? 1u : 0u);
+    }
+    if (d.iccProfileId != "srgb" || !d.iccProfileBytes.empty()) {
+        o.insert(o.end(), {'I', 'C', 'C', '1'});
+        putBytes(o, (const uint8_t*)d.iccProfileId.data(), d.iccProfileId.size());
+        putBytes(o, (const uint8_t*)d.iccProfileName.data(), d.iccProfileName.size());
+        putBytes(o, d.iccProfileBytes.data(), d.iccProfileBytes.size());
     }
     if (!writeFile(path, o)) { err = "Can't write " + path; return false; }
     return true;

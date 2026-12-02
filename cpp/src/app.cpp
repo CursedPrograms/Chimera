@@ -3590,7 +3590,21 @@ static bool colorBpc = true;
 static bool fadeAsk = false, fillDlgAsk = false, strokeDlgAsk = false, cafDlgAsk = false;
 static bool casDlgAsk = false, puppetDlgAsk = false, perspDlgAsk = false, xfDlgAsk = false;
 static bool findTextAsk = false, defBrushAsk = false, defPatAsk = false, defShapeAsk = false;
-static bool colorSetAsk = false, cmdSearchAsk = false;
+static bool colorSetAsk = false, assignProfAsk = false, convertProfAsk = false, cmdSearchAsk = false;
+
+// Assign Profile / Convert to Profile modal state (after PhotoCraft crates/engine/src/cmd/color_cmds.rs)
+static int assignMode = 2;                       // 0 Don't Color Manage, 1 Working RGB, 2 Profile
+static int assignBuiltinIdx = 0;
+static std::vector<uint8_t> assignCustomBytes;
+static std::string assignCustomName;
+
+static int convBuiltinIdx = 1;                   // default Display P3 when doc is sRGB
+static int convIntent = IccLut::INTENT_RELATIVE; // 0 Perceptual, 1 Relative, 2 Saturation, 3 Absolute
+static bool convBpc = true, convDither = true, convFlatten = false, convPreview = true;
+static std::vector<uint8_t> convCustomBytes;
+static std::string convCustomName;
+static Doc convOrigDoc;
+static bool convPreviewActive = false, convDirty = false;
 
 static float fadeOp = 100.0f;
 static int fadeBlend = 0;
@@ -4101,6 +4115,171 @@ static void drawEditDialogs() {
         ImGui::EndPopup();
     }
 
+    // 11b. Edit > Assign Profile... (after PhotoCraft crates/engine/src/cmd/color_cmds.rs assign_profile)
+    if (assignProfAsk) {
+        if (doc.iccProfileId == "none") assignMode = 0;
+        else {
+            const int bi = IccLut::builtinProfileFromId(doc.iccProfileId);
+            if (bi >= 0) { assignMode = 2; assignBuiltinIdx = bi; assignCustomBytes.clear(); assignCustomName.clear(); }
+            else if (!doc.iccProfileBytes.empty()) { assignMode = 2; assignCustomBytes = doc.iccProfileBytes; assignCustomName = doc.iccProfileName; }
+            else { assignMode = 1; assignBuiltinIdx = colorWorkSpace; }
+        }
+        ImGui::OpenPopup("Assign Profile");
+        assignProfAsk = false;
+    }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Assign Profile", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextDisabled("Current Profile: %s", doc.iccProfileName.empty() ? "Untagged RGB" : doc.iccProfileName.c_str());
+        ImGui::Separator();
+        ImGui::RadioButton("Don't Color Manage This Document (Untagged)", &assignMode, 0);
+        const std::string workLbl = std::string("Working RGB: ") + IccLut::builtinProfileName(colorWorkSpace);
+        ImGui::RadioButton(workLbl.c_str(), &assignMode, 1);
+        ImGui::RadioButton("Profile:", &assignMode, 2);
+        ImGui::BeginDisabled(assignMode != 2);
+        ImGui::SetNextItemWidth(260);
+        const char* curLbl = !assignCustomBytes.empty() ? assignCustomName.c_str() : IccLut::builtinProfileName(assignBuiltinIdx);
+        if (ImGui::BeginCombo("##assignprof", curLbl)) {
+            for (int k = 0; k < IccLut::BUILTIN_COUNT; ++k) {
+                const bool sel = assignCustomBytes.empty() && assignBuiltinIdx == k;
+                if (ImGui::Selectable(IccLut::builtinProfileName(k), sel)) {
+                    assignBuiltinIdx = k;
+                    assignCustomBytes.clear();
+                    assignCustomName.clear();
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Load ICC...##ap")) {
+            const std::string p = fileDialog(false, "ICC Profile (*.icc;*.icm)|*.icc;*.icm|", "icc", "");
+            if (!p.empty()) {
+                std::ifstream rf(u8path(p), std::ios::binary);
+                std::vector<uint8_t> raw((std::istreambuf_iterator<char>(rf)), {});
+                IccLut::Profile parsed; std::string perr;
+                if (IccLut::parseProfile(raw.data(), raw.size(), parsed, perr) && parsed.colorSpace == IccLut::CS_RGB) {
+                    assignCustomBytes = std::move(raw);
+                    assignCustomName = parsed.description.empty() ? u8path(p).filename().u8string() : parsed.description;
+                } else {
+                    say(perr.empty() ? "Selected ICC profile is not an RGB profile" : perr);
+                }
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Assign Profile");
+            std::string err;
+            bool ok = false;
+            if (assignMode == 0) ok = MenuEdit::assignDocProfile(doc, "none", {}, err);
+            else if (assignMode == 1) ok = MenuEdit::assignDocProfile(doc, IccLut::builtinProfileId(colorWorkSpace), {}, err);
+            else if (!assignCustomBytes.empty()) ok = MenuEdit::assignDocProfile(doc, "custom", assignCustomBytes, err);
+            else ok = MenuEdit::assignDocProfile(doc, IccLut::builtinProfileId(assignBuiltinIdx), {}, err);
+            if (ok) { changed(); say("Assigned profile: " + doc.iccProfileName); }
+            else say(err);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 11c. Edit > Convert to Profile... (after PhotoCraft crates/engine/src/cmd/color_cmds.rs convert_to_profile)
+    if (convertProfAsk) {
+        convOrigDoc = doc;
+        convPreviewActive = false;
+        convDirty = true;
+        convCustomBytes.clear();
+        convCustomName.clear();
+        const int curBi = IccLut::builtinProfileFromId(doc.iccProfileId);
+        convBuiltinIdx = (curBi == IccLut::BUILTIN_SRGB) ? IccLut::BUILTIN_DISPLAY_P3 : IccLut::BUILTIN_SRGB;
+        convIntent = (colorIntent == 0) ? IccLut::INTENT_RELATIVE : (colorIntent == 1 ? IccLut::INTENT_PERCEPTUAL : colorIntent);
+        convBpc = colorBpc;
+        ImGui::OpenPopup("Convert to Profile");
+        convertProfAsk = false;
+    }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Convert to Profile", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static const char* kIccIntents[] = {"Perceptual", "Relative Colorimetric", "Saturation", "Absolute Colorimetric"};
+        ImGui::TextDisabled("Source Space: %s", convOrigDoc.iccProfileName.empty() ? "Untagged RGB (sRGB)" : convOrigDoc.iccProfileName.c_str());
+        ImGui::Separator();
+        ImGui::TextUnformatted("Destination Space");
+        ImGui::SetNextItemWidth(260);
+        const char* dstLbl = !convCustomBytes.empty() ? convCustomName.c_str() : IccLut::builtinProfileName(convBuiltinIdx);
+        if (ImGui::BeginCombo("Profile##cp", dstLbl)) {
+            for (int k = 0; k < IccLut::BUILTIN_COUNT; ++k) {
+                const bool sel = convCustomBytes.empty() && convBuiltinIdx == k;
+                if (ImGui::Selectable(IccLut::builtinProfileName(k), sel)) {
+                    convBuiltinIdx = k;
+                    convCustomBytes.clear();
+                    convCustomName.clear();
+                    convDirty = true;
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Load ICC...##cp")) {
+            const std::string p = fileDialog(false, "ICC Profile (*.icc;*.icm)|*.icc;*.icm|", "icc", "");
+            if (!p.empty()) {
+                std::ifstream rf(u8path(p), std::ios::binary);
+                std::vector<uint8_t> raw((std::istreambuf_iterator<char>(rf)), {});
+                IccLut::Profile parsed; std::string perr;
+                if (IccLut::parseProfile(raw.data(), raw.size(), parsed, perr) && parsed.colorSpace == IccLut::CS_RGB) {
+                    convCustomBytes = std::move(raw);
+                    convCustomName = parsed.description.empty() ? u8path(p).filename().u8string() : parsed.description;
+                    convDirty = true;
+                } else {
+                    say(perr.empty() ? "Selected ICC profile is not an RGB profile" : perr);
+                }
+            }
+        }
+        ImGui::Separator();
+        ImGui::TextUnformatted("Conversion Options");
+        ImGui::SetNextItemWidth(260);
+        if (ImGui::Combo("Intent##cp", &convIntent, kIccIntents, 4)) convDirty = true;
+        if (ImGui::Checkbox("Use Black Point Compensation##cp", &convBpc)) convDirty = true;
+        if (ImGui::Checkbox("Use Dither (8-bit)##cp", &convDither)) convDirty = true;
+        if (ImGui::Checkbox("Flatten Image to Preserve Appearance##cp", &convFlatten)) convDirty = true;
+        if (ImGui::Checkbox("Preview##cp", &convPreview)) convDirty = true;
+
+        if (convDirty) {
+            doc = convOrigDoc;
+            if (convPreview) {
+                std::string perr;
+                const std::string pid = !convCustomBytes.empty() ? "custom" : IccLut::builtinProfileId(convBuiltinIdx);
+                MenuEdit::convertDocProfile(doc, pid, convCustomBytes, convIntent, convBpc, convFlatten, convDither, perr);
+                convPreviewActive = true;
+            } else {
+                convPreviewActive = false;
+            }
+            changed();
+            convDirty = false;
+        }
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            doc = convOrigDoc;
+            remember("Convert to Profile");
+            std::string err;
+            const std::string pid = !convCustomBytes.empty() ? "custom" : IccLut::builtinProfileId(convBuiltinIdx);
+            if (MenuEdit::convertDocProfile(doc, pid, convCustomBytes, convIntent, convBpc, convFlatten, convDither, err)) {
+                changed();
+                say("Converted to profile: " + doc.iccProfileName);
+            } else {
+                say(err);
+            }
+            convPreviewActive = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) {
+            if (convPreviewActive) { doc = convOrigDoc; changed(); convPreviewActive = false; }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
     // 12. Search... (Command Palette)
     if (cmdSearchAsk) { ImGui::OpenPopup("Search Commands"); cmdSearchAsk = false; cmdSearchBuf[0] = '\0'; }
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
@@ -4125,6 +4304,8 @@ static void drawEditDialogs() {
             {"Edit > Transform > Warp...", []{ if (!noDoc) openTransformModeDialog(2); }},
             {"Edit > Find and Replace Text...", []{ if (!noDoc) findTextAsk = true; }},
             {"Edit > Color Settings...", []{ colorSetAsk = true; }},
+            {"Edit > Assign Profile...", []{ if (!noDoc) assignProfAsk = true; }},
+            {"Edit > Convert to Profile...", []{ if (!noDoc) convertProfAsk = true; }},
             {"Image > Adjustments > Levels...", []{ if (!noDoc) openDlg(D_LEVELS); }},
             {"Image > Adjustments > Curves...", []{ if (!noDoc) openDlg(D_CURVES); }},
             {"Filter > RAW Develop Filter...", []{ if (!noDoc) openFilterDlg("filter.cameraRaw"); }},
@@ -17531,6 +17712,8 @@ static void menus() {
         }
         ImGui::Separator();
         if (item("Color Settings...", "Shift+Ctrl+K")) colorSetAsk = true;
+        if (item("Assign Profile...")) assignProfAsk = true;
+        if (item("Convert to Profile...")) convertProfAsk = true;
         ImGui::Separator();
         if (ImGui::BeginMenu("Preferences")) {
             if (item("Type...")) ImGui::OpenPopup("Type Preferences");
@@ -21843,6 +22026,22 @@ void script(const std::string& what) {
         changed(); fitNext = true;
         fprintf(stderr, "pattern-fill: layers=%zu pat=%s scale=%.2f angle=%.1f\n",
                 doc.layers.size(), pl.fill.pattern.c_str(), pl.fill.scale, pl.fill.angle);
+    }
+    if (what == "color-profiles") {
+        // Edit > Assign Profile... & Edit > Convert to Profile... showcase:
+        // Convert right half of the image from sRGB -> ProPhoto RGB (wider gamut -> visibly compressed numeric RGB),
+        // then open the Convert to Profile modal with live preview so both UI and conversion are visible.
+        std::string err;
+        Doc copy = doc;
+        const bool okP3 = MenuEdit::convertDocProfile(copy, "display-p3", {}, IccLut::INTENT_RELATIVE, true, false, false, err);
+        const bool okAdobe = MenuEdit::convertDocProfile(copy, "adobe-rgb-compat", {}, IccLut::INTENT_RELATIVE, true, false, true, err);
+        // Open Convert to Profile modal targeting Display P3 with live preview
+        convertProfAsk = true;
+        convBuiltinIdx = IccLut::BUILTIN_DISPLAY_P3;
+        convPreview = true;
+        Toolbar::select(Toolbar::MOVE); syncTool();
+        changed(); fitNext = true;
+        fprintf(stderr, "color-profiles: okP3=%d okAdobe=%d dst=%s\n", okP3 ? 1 : 0, okAdobe ? 1 : 0, copy.iccProfileName.c_str());
     }
 }
 
