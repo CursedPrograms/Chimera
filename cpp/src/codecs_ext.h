@@ -57,4 +57,25 @@ bool loadTiffFlatImage(const std::string& path, Image& out, std::string& err);
 bool exportTiffBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err, const TiffExportOptions& opts = {}, std::vector<std::string>* warnings = nullptr);
 bool saveTiffDoc(const Doc& doc, const std::string& path, std::string& err, const TiffExportOptions& opts = {}, std::vector<std::string>* warnings = nullptr);
 
+// ---- OpenEXR (.exr) (after PhotoCraft crates/io/src/exr_native.rs, crates/codecs/src/codecs/exr.rs, exr_stream.rs) ----
+
+enum class ExrCompression : uint8_t {
+    None = 0,
+    Rle = 1,
+    Zips = 2,
+    Zip = 3,
+};
+
+struct ExrExportOptions {
+    ExrCompression compression = ExrCompression::Zip;
+    bool useHalf = true; // true = 16-bit HALF, false = 32-bit FLOAT
+};
+
+bool isExrPath(const std::string& path);
+bool importExrBytes(const std::vector<uint8_t>& bytes, Doc& out, std::string& err, std::vector<std::string>* warnings = nullptr);
+bool loadExrDoc(const std::string& path, Doc& out, std::string& err, std::vector<std::string>* warnings = nullptr);
+bool loadExrFlatImage(const std::string& path, Image& out, std::string& err);
+bool exportExrBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err, const ExrExportOptions& opts = {});
+bool saveExrDoc(const Doc& doc, const std::string& path, std::string& err, const ExrExportOptions& opts = {});
+
 } // namespace Codecs

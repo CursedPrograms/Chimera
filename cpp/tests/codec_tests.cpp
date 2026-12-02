@@ -263,6 +263,105 @@ bool testLayeredTiffRoundTripBothByteOrders() {
     return true;
 }
 
+// ---- 3. OpenEXR scanline (NONE/RLE/ZIPS/ZIP, HALF/FLOAT, linear<->sRGB, preview guard, AOV layers) ----
+bool testOpenExrCodecsAndSecurityGuards() {
+    Doc src = newDoc(28, 20, false);
+    for (int y = 0; y < src.h; ++y) {
+        for (int x = 0; x < src.w; ++x) {
+            uint8_t* p = src.layers[0].img.at(x, y);
+            p[0] = uint8_t(x * 9);
+            p[1] = uint8_t(y * 12);
+            p[2] = uint8_t(255 - x * 6);
+            p[3] = (x < 5 && y < 5) ? 160 : 255;
+        }
+    }
+
+    // Round-trip across all 4 compressions and both HALF (16f) and FLOAT (32f)
+    const ExrCompression comps[] = {ExrCompression::None, ExrCompression::Rle, ExrCompression::Zips, ExrCompression::Zip};
+    for (bool useHalf : {true, false}) {
+        for (ExrCompression comp : comps) {
+            ExrExportOptions opts;
+            opts.compression = comp;
+            opts.useHalf = useHalf;
+            std::vector<uint8_t> bytes;
+            std::string err;
+            if (!exportExrBytes(src, bytes, err, opts)) return false;
+            if (bytes.size() < 8 || bytes[0] != 0x76 || bytes[1] != 0x2F || bytes[2] != 0x31 || bytes[3] != 0x01) return false;
+
+            Doc back;
+            if (!importExrBytes(bytes, back, err)) return false;
+            if (back.w != src.w || back.h != src.h || back.layers.size() != 1) return false;
+            int maxDiff = 0;
+            for (size_t i = 0; i < src.layers[0].img.px.size(); ++i) {
+                maxDiff = (std::max)(maxDiff, std::abs(int(src.layers[0].img.px[i]) - int(back.layers[0].img.px[i])));
+            }
+            if (maxDiff > (useHalf ? 2 : 1)) return false;
+        }
+    }
+
+    // Reject oversized preview attribute (PhotoCraft check_previews guard)
+    {
+        std::vector<uint8_t> bad = {0x76, 0x2F, 0x31, 0x01, 2, 0, 0, 0};
+        const char* aname = "preview";
+        const char* atype = "preview";
+        bad.insert(bad.end(), aname, aname + 8);
+        bad.insert(bad.end(), atype, atype + 8);
+        // size = 12 bytes, declares 100x100 preview (40000 bytes > 4)
+        bad.insert(bad.end(), {12, 0, 0, 0,  100, 0, 0, 0,  100, 0, 0, 0,  0, 0, 0, 0,  0});
+        Doc d; std::string err;
+        if (importExrBytes(bad, d, err)) return false;
+    }
+
+    // Named AOV multi-layer OpenEXR (unprefixed R/G/B + "diffuse.R/G/B") opens as 2 layers
+    {
+        std::vector<uint8_t> exr = {0x76, 0x2F, 0x31, 0x01, 2, 0, 0, 0};
+        auto wrI32 = [&](std::vector<uint8_t>& v, int32_t x) {
+            uint32_t u = uint32_t(x);
+            v.push_back(uint8_t(u)); v.push_back(uint8_t(u >> 8)); v.push_back(uint8_t(u >> 16)); v.push_back(uint8_t(u >> 24));
+        };
+        auto wrF32 = [&](std::vector<uint8_t>& v, float f) {
+            uint32_t u = 0; std::memcpy(&u, &f, 4); wrI32(v, int32_t(u));
+        };
+        auto addAttr = [&](const char* nm, const char* ty, const std::vector<uint8_t>& val) {
+            exr.insert(exr.end(), nm, nm + std::strlen(nm) + 1);
+            exr.insert(exr.end(), ty, ty + std::strlen(ty) + 1);
+            wrI32(exr, int32_t(val.size()));
+            exr.insert(exr.end(), val.begin(), val.end());
+        };
+        // Alphabetical channel list: B, G, R, diffuse.B, diffuse.G, diffuse.R (all FLOAT)
+        std::vector<uint8_t> chlist;
+        for (const char* cn : {"B", "G", "R", "diffuse.B", "diffuse.G", "diffuse.R"}) {
+            chlist.insert(chlist.end(), cn, cn + std::strlen(cn) + 1);
+            wrI32(chlist, 2); // FLOAT
+            chlist.insert(chlist.end(), {0, 0, 0, 0});
+            wrI32(chlist, 1); wrI32(chlist, 1);
+        }
+        chlist.push_back(0);
+        addAttr("channels", "chlist", chlist);
+        addAttr("compression", "compression", {0});
+        std::vector<uint8_t> box; wrI32(box, 0); wrI32(box, 0); wrI32(box, 1); wrI32(box, 0); // 2x1
+        addAttr("dataWindow", "box2i", box);
+        addAttr("displayWindow", "box2i", box);
+        addAttr("lineOrder", "lineOrder", {0});
+        exr.push_back(0); // end of header
+
+        // 1 chunk offset (u64 LE)
+        const uint64_t off = exr.size() + 8;
+        for (int b = 0; b < 8; ++b) exr.push_back(uint8_t(off >> (b * 8)));
+        wrI32(exr, 0); // y=0
+        wrI32(exr, 6 * 2 * 4); // 6 channels * 2 pixels * 4 bytes
+        // B=0, G=0, R=1 (red background), diffuse.B=1, diffuse.G=0, diffuse.R=0 (blue diffuse layer)
+        for (float v : {0.0f, 0.0f,  0.0f, 0.0f,  1.0f, 1.0f,  1.0f, 1.0f,  0.0f, 0.0f,  0.0f, 0.0f}) wrF32(exr, v);
+
+        Doc d; std::string err;
+        if (!importExrBytes(exr, d, err)) return false;
+        if (d.layers.size() != 2 || d.layers[0].name != "Background" || d.layers[1].name != "diffuse") return false;
+        if (d.layers[0].img.at(0, 0)[0] != 255 || d.layers[0].img.at(0, 0)[2] != 0) return false;
+        if (d.layers[1].img.at(0, 0)[2] != 255 || d.layers[1].img.at(0, 0)[0] != 0) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runCodecSelfTests(int& totalOut) {
@@ -270,6 +369,7 @@ int runCodecSelfTests(int& totalOut) {
     static const Test tests[] = {
         {"TIFF flat codecs (MM/II, None/PackBits/Deflate+Pred2/LZW, 32f+Pred3, DPI)", testTiffFlatFormatsAndCompressions},
         {"TIFF layered (Tag 37724/34377) round-trip in both Big-Endian MM and Little-Endian II + flat fallback", testLayeredTiffRoundTripBothByteOrders},
+        {"OpenEXR scanline (NONE/RLE/ZIPS/ZIP, HALF/FLOAT, linear<->sRGB, preview guard, AOV layers)", testOpenExrCodecsAndSecurityGuards},
     };
     int failed = 0;
     for (const Test& test : tests) {
