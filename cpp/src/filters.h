@@ -304,6 +304,19 @@ void fxWindDirect(Work& w, int method, bool fromRight, uint32_t seed);
 void fxDeInterlace(Work& w, FxBox b, bool eliminateEven, bool interpolate);
 void fxNtscColors(Work& w);
 
+// ---------- Group 10: Other (filter_other.cpp) ----------
+// after PhotoCraft (crates/algo/src/other.rs, other2.rs)
+enum FxHsbModel { FX_HSB_RGB = 0, FX_HSB_HSB = 1, FX_HSB_HSL = 2 };
+
+void fxCustom(Work& w, const float* kernel, int kernelLen, float scale, float offset);
+void fxRgbToHsb(const float c[3], float out[3]);
+void fxRgbToHsl(const float c[3], float out[3]);
+void fxHsbToRgb(const float c[3], float out[3]);
+void fxHslToRgb(const float c[3], float out[3]);
+void fxHsbHsl(Work& w, int inputModel, int outputModel);
+void fxMinMax(Work& w, float radius, bool isMax, bool preserveRoundness);
+void fxOffset(Work& w, FxBox b, int dx, int dy, int undefinedMode);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);

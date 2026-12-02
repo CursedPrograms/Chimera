@@ -302,6 +302,35 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pi[1] = 0; // 0=Interpolation, 1=Duplication
     }
     else if (id == "filter.video.ntscColors") { r.label = "NTSC Colors"; }
+    // ---- Other ----
+    else if (id == "filter.other.custom") {
+        r.label = "Custom";
+        r.extraF.assign(25, 0.0f);
+        r.extraF[12] = 1.0f; // identity 5x5
+        r.pf[0] = 1.0f;      // scale (1..9999)
+        r.pf[1] = 0.0f;      // offset (-9999..9999)
+    }
+    else if (id == "filter.other.hsbHsl") {
+        r.label = "HSB/HSL";
+        r.pi[0] = FX_HSB_RGB; // inputMode
+        r.pi[1] = FX_HSB_HSB; // outputMode (rowOrder)
+    }
+    else if (id == "filter.other.maximum") {
+        r.label = "Maximum";
+        r.pf[0] = 1.0f; // radius (0.2..500)
+        r.pi[0] = 0;    // 0=Roundness, 1=Squareness
+    }
+    else if (id == "filter.other.minimum") {
+        r.label = "Minimum";
+        r.pf[0] = 1.0f; // radius (0.2..500)
+        r.pi[0] = 0;    // 0=Roundness, 1=Squareness
+    }
+    else if (id == "filter.other.offset") {
+        r.label = "Offset";
+        r.pi[0] = 0;               // horizontal
+        r.pi[1] = 0;               // vertical
+        r.pi[2] = FX_UNDEF_WRAP;   // undefinedAreas: 0=Wrap, 1=Repeat, 2=Transparent
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -597,6 +626,16 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
     // ---- Video ----
     if (id == "filter.video.deInterlace") { fxDeInterlace(w, b, r.pi[0] == 1, r.pi[1] == 0); return true; }
     if (id == "filter.video.ntscColors") { fxNtscColors(w); return true; }
+
+    // ---- Other ----
+    if (id == "filter.other.custom") {
+        if (r.extraF.size() >= 25) fxCustom(w, r.extraF.data(), (int)r.extraF.size(), r.pf[0], r.pf[1]);
+        return true;
+    }
+    if (id == "filter.other.hsbHsl") { fxHsbHsl(w, r.pi[0], r.pi[1]); return true; }
+    if (id == "filter.other.maximum") { fxMinMax(w, r.pf[0], true, r.pi[0] == 0); return true; }
+    if (id == "filter.other.minimum") { fxMinMax(w, r.pf[0], false, r.pi[0] == 0); return true; }
+    if (id == "filter.other.offset") { fxOffset(w, b, r.pi[0], r.pi[1], r.pi[2]); return true; }
 
     // ---- Existing filters ----
     if (id == "filter.distort.twirl") { fxTwirl(w, b, r.pf[0]); return true; }
@@ -1062,6 +1101,48 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
         ch |= ImGui::Combo("Eliminate", &r.pi[0], elim, 2);
         const char* create[] = {"Interpolation", "Duplication"};
         ch |= ImGui::Combo("Create New Fields by", &r.pi[1], create, 2);
+    }
+    else if (id == "filter.other.custom") {
+        if (r.extraF.size() < 25) { r.extraF.assign(25, 0.0f); r.extraF[12] = 1.0f; }
+        ImGui::TextUnformatted("5x5 Kernel:");
+        for (int row = 0; row < 5; ++row) {
+            for (int col = 0; col < 5; ++col) {
+                if (col > 0) ImGui::SameLine();
+                ImGui::PushID(row * 5 + col);
+                ImGui::SetNextItemWidth(48.0f);
+                ImGui::DragFloat("##k", &r.extraF[(size_t)(row * 5 + col)], 0.2f, -999.0f, 999.0f, "%.0f");
+                ch |= ImGui::IsItemDeactivatedAfterEdit();
+                ImGui::PopID();
+            }
+        }
+        ImGui::SliderFloat("Scale", &r.pf[0], 1.0f, 999.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Offset", &r.pf[1], -255.0f, 255.0f, "%.0f");
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        if (ImGui::Button("Reset Identity")) {
+            r.extraF.assign(25, 0.0f); r.extraF[12] = 1.0f; r.pf[0] = 1.0f; r.pf[1] = 0.0f; ch = true;
+        }
+    }
+    else if (id == "filter.other.hsbHsl") {
+        const char* models[] = {"RGB", "HSB", "HSL"};
+        ch |= ImGui::Combo("Input Mode", &r.pi[0], models, 3);
+        ch |= ImGui::Combo("Row Order (Output)", &r.pi[1], models, 3);
+    }
+    else if (id == "filter.other.maximum" || id == "filter.other.minimum") {
+        ImGui::SliderFloat("Radius (px)", &r.pf[0], 0.2f, 100.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* pres[] = {"Roundness", "Squareness"};
+        ch |= ImGui::Combo("Preserve", &r.pi[0], pres, 2);
+    }
+    else if (id == "filter.other.offset") {
+        const int maxX = std::max(100, doc.w);
+        const int maxY = std::max(100, doc.h);
+        ImGui::SliderInt("Horizontal (px)", &r.pi[0], -maxX, maxX);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderInt("Vertical (px)", &r.pi[1], -maxY, maxY);
+        ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* undefs[] = {"Wrap Around", "Repeat Edge Pixels", "Set to Transparent"};
+        ch |= ImGui::Combo("Undefined Areas", &r.pi[2], undefs, 3);
     }
 
     return ch;

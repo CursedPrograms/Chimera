@@ -12379,7 +12379,15 @@ static void menus() {
             if (item("NTSC Colors")) runOneShotFilter("filter.video.ntscColors");
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Other")) { if (item("High Pass...")) openDlg(D_HIGHPASS); ImGui::EndMenu(); }
+        if (ImGui::BeginMenu("Other")) {
+            if (item("Custom...")) openFilterDlg("filter.other.custom");
+            if (item("HSB/HSL...")) openFilterDlg("filter.other.hsbHsl");
+            if (item("High Pass...")) openDlg(D_HIGHPASS);
+            if (item("Maximum...")) openFilterDlg("filter.other.maximum");
+            if (item("Minimum...")) openFilterDlg("filter.other.minimum");
+            if (item("Offset...")) openFilterDlg("filter.other.offset");
+            ImGui::EndMenu();
+        }
         ImGui::Separator();
         if (ImGui::BeginMenu("Changeling")) { changelingMenu(); ImGui::EndMenu(); }
         if (ImGui::BeginMenu("Bathos")) { bathosMenu(); ImGui::EndMenu(); }

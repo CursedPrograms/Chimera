@@ -952,6 +952,95 @@ static bool testVideoDeInterlaceAndNtscColors() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/other.rs & other2.rs tests)
+static bool testOtherCustomHsbMinMaxOffset() {
+    // 1. Custom 5x5: all 25 taps match shifted clamped sample and preserve alpha; scale=0 acts as 1
+    Work base = makeWork(5, 5, 0, 0, 0, 1);
+    for (int y = 0; y < 5; ++y)
+        for (int x = 0; x < 5; ++x)
+            for (int c = 0; c < 4; ++c)
+                base.at(x, y)[c] = (float)(x + 5 * y + 3 * c) / 40.0f;
+    for (int tap = 0; tap < 25; ++tap) {
+        float k[25] = {};
+        k[tap] = 1.0f;
+        Work out = base;
+        fxCustom(out, k, 25, 1.0f, 0.0f);
+        const int dx = (tap % 5) - 2, dy = (tap / 5) - 2;
+        for (int y = 0; y < 5; ++y)
+            for (int x = 0; x < 5; ++x) {
+                const float* exp = base.at(std::clamp(x + dx, 0, 4), std::clamp(y + dy, 0, 4));
+                const float* got = out.at(x, y);
+                for (int c = 0; c < 3; ++c) if (std::fabs(got[c] - exp[c]) > 1e-5f) return false;
+                if (got[3] != base.at(x, y)[3]) return false;
+            }
+    }
+    float k2[25] = {}; k2[12] = 2.0f;
+    Work sc0 = base, sc1 = base;
+    fxCustom(sc0, k2, 25, 0.0f, -51.0f);
+    fxCustom(sc1, k2, 25, 1.0f, -51.0f);
+    if (sc0.px != sc1.px) return false;
+    if (std::fabs(sc0.at(2, 2)[0] - (2.0f * base.at(2, 2)[0] - 0.2f)) > 1e-5f) return false;
+
+    // 2. HSB/HSL round trips (other2.rs hsb_hsl_round_trip)
+    const float cols[5][3] = {{0.2f,0.7f,0.4f}, {1,0,0}, {0.5f,0.5f,0.5f}, {0.1f,0.2f,0.9f}, {0.9f,0.8f,0.05f}};
+    for (const auto& c : cols) {
+        float hsb[3], back1[3], hsl[3], back2[3];
+        fxRgbToHsb(c, hsb); fxHsbToRgb(hsb, back1);
+        fxRgbToHsl(c, hsl); fxHslToRgb(hsl, back2);
+        for (int k = 0; k < 3; ++k)
+            if (std::fabs(back1[k] - c[k]) > 1e-5f || std::fabs(back2[k] - c[k]) > 1e-5f) return false;
+    }
+    Work hsbW = makeWork(4, 1, 0.2f, 0.7f, 0.4f, 0.8f);
+    const Work hsbOrig = hsbW;
+    fxHsbHsl(hsbW, FX_HSB_RGB, FX_HSB_HSB);
+    fxHsbHsl(hsbW, FX_HSB_HSB, FX_HSB_HSL);
+    fxHsbHsl(hsbW, FX_HSB_HSL, FX_HSB_RGB);
+    for (size_t i = 0; i < hsbW.px.size(); ++i)
+        if (std::fabs(hsbW.px[i] - hsbOrig.px[i]) > 1e-4f) return false;
+
+    // 3. Minimum/Maximum: van Herk square matches direct O(r^2) scan; Roundness disc differs at corners
+    Work mmBase = makeNoisyWork(25, 21, 0x2545f491u, false, false);
+    for (int r : {1, 3, 7}) {
+        for (bool isMax : {false, true}) {
+            Work fast = mmBase;
+            fxMinMax(fast, (float)r, isMax, false);
+            for (int y = 0; y < 21; ++y) {
+                for (int x = 0; x < 25; ++x) {
+                    for (int c = 0; c < 4; ++c) {
+                        float m = isMax ? -1e9f : 1e9f;
+                        for (int yy = y - r; yy <= y + r; ++yy)
+                            for (int xx = x - r; xx <= x + r; ++xx) {
+                                const float v = mmBase.at(std::clamp(xx, 0, 24), std::clamp(yy, 0, 20))[c];
+                                m = isMax ? std::max(m, v) : std::min(m, v);
+                            }
+                        if (std::fabs(fast.at(x, y)[c] - m) > 1e-6f) return false;
+                    }
+                }
+            }
+        }
+    }
+    // Single white dot at (10,10): Squareness r=4 reaches (14,14), Roundness r=4 does not (4^2+4^2=32 > 16)
+    Work dot = makeWork(21, 21, 0, 0, 0, 1);
+    dot.at(10, 10)[0] = 1.0f;
+    Work dotSq = dot, dotRd = dot;
+    fxMinMax(dotSq, 4.0f, true, false);
+    fxMinMax(dotRd, 4.0f, true, true);
+    if (dotSq.at(14, 14)[0] < 0.99f || dotRd.at(14, 14)[0] > 0.01f || dotRd.at(14, 10)[0] < 0.99f) return false;
+
+    // 4. Offset: wrap with INT_MIN/INT_MAX matches modular small offset; repeat & transparent policies
+    Work off = makeWork(3, 1, 0, 0, 0, 1);
+    off.at(0, 0)[0] = 0.1f; off.at(1, 0)[0] = 0.5f; off.at(2, 0)[0] = 0.9f;
+    Work offMin = off;
+    fxOffset(offMin, {0, 0, 3, 1}, std::numeric_limits<int>::min(), 0, FX_UNDEF_WRAP);
+    // -2147483648 mod 3 = 1 -> x=0 samples (0 - (-2147483648)) mod 3 = 2147483648 mod 3 = 2 -> 0.9
+    if (std::fabs(offMin.at(0, 0)[0] - 0.9f) > 1e-5f || std::fabs(offMin.at(1, 0)[0] - 0.1f) > 1e-5f ||
+        std::fabs(offMin.at(2, 0)[0] - 0.5f) > 1e-5f) return false;
+    Work offTrans = off;
+    fxOffset(offTrans, {0, 0, 3, 1}, 1, 0, FX_UNDEF_TRANSPARENT);
+    if (offTrans.at(0, 0)[3] != 0.0f || std::fabs(offTrans.at(1, 0)[0] - 0.1f) > 1e-5f) return false;
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -974,6 +1063,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Sharpen: Sharpen/More/Edges, exact Unsharp Mask threshold & Smart Sharpen NR", testSharpenPresetsExactAndSmart},
         {"Stylize: Diffuse, Extrude (swept==direct), Wind (scatter==direct), Tiles, Trace, Oil Paint", testStylizeDiffuseExtrudeTilesTraceWindOil},
         {"Video: De-Interlace (bounds-relative parity, alpha weight) and NTSC Colors (-20..120 IRE)", testVideoDeInterlaceAndNtscColors},
+        {"Other: Custom 5x5 (25 taps), HSB/HSL round-trip, Min/Max van Herk & disc, Offset INT_MIN", testOtherCustomHsbMinMaxOffset},
     };
     int failed = 0;
     for (const Test& t : tests) {
