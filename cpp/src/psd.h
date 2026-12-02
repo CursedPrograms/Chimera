@@ -889,4 +889,155 @@ bool loadPsdFlatImage(const std::string& path, Image& out, std::string& err);
 int psdLabelToChimera(uint16_t lclr);
 uint16_t chimeraLabelToPsd(int label);
 
+// ---- Step B: tagged blocks, resources, paths, metadata, effects, adjustments, comps, text, slices ----
+
+// Color & gradient descriptor helpers (after PhotoCraft crates/io/src/blocks.rs, channel_map.rs)
+std::array<float, 3> hsbToRgb(float hDeg, float s, float v);
+std::optional<std::array<float, 3>> decodeKnownColor(uint16_t space, const std::array<uint16_t, 4>& comps);
+std::optional<std::array<float, 3>> colorFromDesc(const Descriptor& d);
+Descriptor colorToDesc(const float rgb[3]);
+
+// Blend If (after PhotoCraft crates/io/src/blocks.rs blend_if_from_ranges / ranges_from_blend_if)
+void applyBlendIfFromRanges(const BlendingRanges& br, Layer& l);
+BlendingRanges rangesFromLayerBlendIf(const Layer& l, size_t channels = 3);
+
+// Layer effects (after PhotoCraft crates/io/src/effects_map.rs)
+std::optional<std::pair<bool, std::vector<LayerEffect>>> parseLfx2(const uint8_t* data, size_t len);
+std::optional<std::pair<bool, std::vector<LayerEffect>>> parseLrfx(const uint8_t* data, size_t len);
+std::vector<uint8_t> writeLfx2(bool masterSwitch, const std::vector<LayerEffect>& effects);
+
+// Adjustment layers (after PhotoCraft crates/io/src/adjust_map.rs & encode.rs)
+bool isAdjustmentKey(const std::array<uint8_t, 4>& key);
+bool isExtendedBrit(const uint8_t* cged, size_t cgedLen);
+std::optional<Adjustment> parseAdjustment(const std::array<uint8_t, 4>& key, const uint8_t* data, size_t len,
+                                          const uint8_t* cged, size_t cgedLen, ColorModeValue docMode);
+std::vector<std::pair<std::array<uint8_t, 4>, std::vector<uint8_t>>> writeAdjustment(const Adjustment& adj);
+
+// Fill layers (after PhotoCraft crates/io/src/blocks.rs parse_fill / write_fill)
+std::optional<Fill> parseFillBlock(const std::array<uint8_t, 4>& key, const uint8_t* data, size_t len);
+std::pair<std::array<uint8_t, 4>, std::vector<uint8_t>> writeFillBlock(const Fill& fill);
+
+// Paths & vector masks (after PhotoCraft crates/psd/src/path.rs, crates/io/src/vector_map.rs)
+struct PathRecord {
+    uint16_t selector = 0;
+    std::array<uint8_t, 24> data = {};
+    bool isLength() const { return selector == 0 || selector == 3; }
+    bool isKnot() const { return selector == 1 || selector == 2 || selector == 4 || selector == 5; }
+    bool operator==(const PathRecord& o) const { return selector == o.selector && data == o.data; }
+};
+
+struct PsdKnot {
+    bool linked = false;
+    std::pair<double, double> pre = {0, 0};
+    std::pair<double, double> anchor = {0, 0};
+    std::pair<double, double> post = {0, 0};
+    bool operator==(const PsdKnot& o) const {
+        return linked == o.linked && pre == o.pre && anchor == o.anchor && post == o.post;
+    }
+};
+
+struct PsdSubpath {
+    bool closed = true;
+    int16_t operation = 1;
+    std::vector<PsdKnot> knots;
+    bool operator==(const PsdSubpath& o) const {
+        return closed == o.closed && operation == o.operation && knots == o.knots;
+    }
+};
+
+struct PathData {
+    std::vector<PathRecord> records;
+    static Error fromBytes(const uint8_t* data, size_t len, PathData& out);
+    std::vector<uint8_t> toBytes() const;
+    bool initialFill() const;
+    std::vector<PsdSubpath> subpaths() const;
+    static PathData fromSubpaths(const std::vector<PsdSubpath>& subs, bool initialFill);
+    bool operator==(const PathData& o) const { return records == o.records; }
+};
+
+struct VectorMaskBlock {
+    static constexpr uint32_t FLAG_INVERT = 1;
+    static constexpr uint32_t FLAG_NOT_LINKED = 2;
+    static constexpr uint32_t FLAG_DISABLED = 4;
+    uint32_t version = 3;
+    uint32_t flags = 0;
+    PathData path;
+    static Error fromBytes(const uint8_t* data, size_t len, VectorMaskBlock& out);
+    std::vector<uint8_t> toBytes() const;
+    bool operator==(const VectorMaskBlock& o) const { return version == o.version && flags == o.flags && path == o.path; }
+};
+
+double pathFixedToF64(int32_t v);
+int32_t pathF64ToFixed(double v);
+BezierPath pathFromRecords(const PathData& p, uint32_t w, uint32_t h, bool* outInitialFill = nullptr);
+PathData pathToRecords(const BezierPath& p, uint32_t w, uint32_t h, bool initialFill = false);
+std::optional<BezierPath> pathFromResource(const uint8_t* data, size_t len, uint32_t w, uint32_t h);
+std::optional<BezierPath> pathFromVmsk(const uint8_t* data, size_t len, uint32_t w, uint32_t h, bool& outInverted, uint32_t& outFlags);
+std::vector<uint8_t> vmskBytes(const BezierPath& path, bool inverted, uint32_t flags, uint32_t w, uint32_t h);
+
+struct ShapeStrokeInfo {
+    bool fillEnabled = true;
+    bool strokeEnabled = false;
+    float width = 3.0f;
+    float color[3] = {0, 0, 0};
+};
+std::optional<ShapeStrokeInfo> parseVstk(const uint8_t* data, size_t len, float dpi);
+std::vector<uint8_t> writeVstk(bool fillEnabled, bool strokeEnabled, const float color[3], float width);
+
+// Metadata shmd (after PhotoCraft crates/psd/src/metadata.rs)
+struct MetadataItem {
+    std::array<uint8_t, 4> signature = {'8', 'B', 'I', 'M'};
+    std::array<uint8_t, 4> key = {0, 0, 0, 0};
+    bool copy = false;
+    std::array<uint8_t, 3> reserved = {0, 0, 0};
+    std::vector<uint8_t> data;
+    static MetadataItem make(const char k[4], std::vector<uint8_t> d);
+    bool operator==(const MetadataItem& o) const {
+        return signature == o.signature && key == o.key && copy == o.copy && reserved == o.reserved && data == o.data;
+    }
+};
+Error parseShmd(const uint8_t* data, size_t len, std::vector<MetadataItem>& out);
+std::vector<uint8_t> writeShmd(const std::vector<MetadataItem>& items);
+
+// Artboards & Layer Comps (after PhotoCraft crates/io/src/comps_map.rs)
+struct PsdArtboard {
+    Rect rect;
+    int background = ARTBOARD_WHITE;
+    std::string preset;
+    bool operator==(const PsdArtboard& o) const {
+        return rect.x0 == o.rect.x0 && rect.y0 == o.rect.y0 && rect.x1 == o.rect.x1 && rect.y1 == o.rect.y1 &&
+               background == o.background && preset == o.preset;
+    }
+};
+std::optional<PsdArtboard> parseArtboardBlock(const uint8_t* data, size_t len);
+std::vector<uint8_t> writeArtboardBlock(const Artboard& a);
+
+struct CmlsSetting {
+    std::vector<uint32_t> comps;
+    std::optional<bool> visible;
+    std::optional<std::pair<int64_t, int64_t>> offset;
+};
+std::optional<std::vector<CmlsSetting>> parseCmls(const uint8_t* data, size_t len);
+void importCompsFromPsd(const PsdFile& file, const std::vector<std::pair<uint32_t, std::pair<bool, const LayerRecord*>>>& recordsByKey,
+                        Doc& doc, std::vector<std::string>* warnings);
+std::optional<std::vector<uint8_t>> writeCompsResource(const Doc& doc);
+std::optional<std::vector<uint8_t>> writeCmlsBlock(const Doc& doc, uint32_t key, bool isGroup, int curX, int curY, uint32_t psdLayerId);
+
+// Text TySh (after PhotoCraft crates/io/src/blocks.rs parse_tysh, crates/text/src/psd.rs & engine_data.rs)
+bool parseTyshText(const uint8_t* data, size_t len, float dpi, Text& outText, Fill& outFill);
+std::vector<uint8_t> writeTyshBlock(const Text& text, const Fill& fill, float dpi);
+
+// Slices resource 1050 (after PhotoCraft crates/psd/src/slices.rs, crates/io/src/slices_map.rs)
+struct SliceRecord {
+    uint32_t id = 0;
+    uint32_t groupId = 0;
+    uint32_t origin = 2; // 0 auto, 1 layer, 2 user
+    std::optional<uint32_t> layerId;
+    std::string name;
+    uint32_t kind = 1;
+    Rect rect;
+};
+bool parseSlicesResource(const uint8_t* data, size_t len, std::vector<SliceRecord>& out);
+std::vector<uint8_t> writeSlicesResource(const Doc& doc);
+
 } // namespace Psd
