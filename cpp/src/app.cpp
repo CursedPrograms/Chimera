@@ -14999,6 +14999,126 @@ void script(const std::string& what) {
         }
         changed(); fitNext = true;
     }
+    if (what == "filters") {
+        // Exercise one representative filter from every PhotoCraft Filter menu group on the opened image,
+        // verify non-zero finite pixel changes, and display a 4x4 contact sheet with Smart Filters active.
+        Image baseImg;
+        composite(doc, baseImg, {0, 0, doc.w, doc.h}, false);
+        const int tile = 160;
+        const int cols = 4, rows = 4;
+        const int side = (std::min)(baseImg.w, baseImg.h);
+        const int sx0 = (baseImg.w - side) / 2, sy0 = (baseImg.h - side) / 2;
+        Work srcTile;
+        srcTile.w = tile; srcTile.h = tile; srcTile.ox = 0; srcTile.oy = 0;
+        srcTile.px.resize((size_t)tile * tile * 4);
+        for (int y = 0; y < tile; ++y) {
+            const int sy = std::clamp(sy0 + (int)((y + 0.5) * side / tile), 0, baseImg.h - 1);
+            for (int x = 0; x < tile; ++x) {
+                const int sx = std::clamp(sx0 + (int)((x + 0.5) * side / tile), 0, baseImg.w - 1);
+                const uint8_t* p = baseImg.at(sx, sy);
+                float* q = srcTile.at(x, y);
+                for (int c = 0; c < 4; ++c) q[c] = p[c] / 255.0f;
+            }
+        }
+
+        const uint8_t fg0[3] = {20, 30, 50}, bg0[3] = {245, 240, 230};
+        std::vector<FilterRecord> recs;
+        recs.push_back(FilterRecord{}); // 0: Original
+        { auto r = filterDefaultRecord("filter.blur.lensBlur", fg0, bg0); r.pf[0] = 9.0f; r.pf[4] = 40.0f; r.pf[5] = 200.0f; recs.push_back(r); }
+        { auto r = filterDefaultRecord("filter.blurGallery.tiltShift", fg0, bg0); r.pf[0] = 14.0f; r.pf[3] = -15.0f; r.pf[4] = 0.12f; r.pf[5] = 0.15f; recs.push_back(r); }
+        { auto r = filterDefaultRecord("filter.distort.zigZag", fg0, bg0); r.pf[0] = 35.0f; r.pf[1] = 6.0f; recs.push_back(r); }
+        { auto r = filterDefaultRecord("filter.noise.reduceNoise", fg0, bg0); r.pf[0] = 9.0f; r.pf[1] = 20.0f; r.pf[2] = 70.0f; r.pf[3] = 40.0f; recs.push_back(r); }
+        { auto r = filterDefaultRecord("filter.pixelate.colorHalftone", fg0, bg0); r.pf[0] = 5.0f; recs.push_back(r); }
+        { auto r = filterDefaultRecord("filter.render.lensFlare", fg0, bg0); r.pf[0] = 130.0f; r.pf[1] = 0.30f; r.pf[2] = 0.25f; r.pi[0] = FX_LENS_PRIME105; recs.push_back(r); }
+        { auto r = filterDefaultRecord("filter.sharpen.smartSharpen", fg0, bg0); r.pf[0] = 350.0f; r.pf[1] = 2.0f; r.pf[2] = 10.0f; recs.push_back(r); }
+        { auto r = filterDefaultRecord("filter.stylize.oilPaint", fg0, bg0); r.pf[0] = 6.0f; r.pf[1] = 6.0f; r.pf[5] = 2.5f; recs.push_back(r); }
+        { auto r = filterDefaultRecord("filter.video.deInterlace", fg0, bg0); r.pi[0] = 0; r.pi[1] = 0; recs.push_back(r); }
+        { auto r = filterDefaultRecord("filter.other.maximum", fg0, bg0); r.pf[0] = 3.0f; r.pi[0] = 0; recs.push_back(r); }
+        {
+            auto r = filterDefaultRecord("filter.filterGallery", fg0, bg0);
+            auto ef = fxGalleryDefaultEffect(1, fg0, bg0); // Cutout
+            ef.v[0] = 5.0f; ef.v[1] = 4.0f; ef.v[2] = 2.0f;
+            packGalleryStack(r, {ef});
+            recs.push_back(r);
+        }
+        {
+            auto r = filterDefaultRecord("filter.liquify", fg0, bg0);
+            FxLiquifyStroke s1; s1.tool = FX_LIQ_TWIRL_CW; s1.size = 90.0; s1.pressure = 100.0; s1.rate = 90.0;
+            for (int k = 0; k < 12; ++k) s1.points.push_back({tile * 0.5, tile * 0.5, 1.0});
+            packLiquifyStrokes(r, {s1});
+            recs.push_back(r);
+        }
+        {
+            auto r = filterDefaultRecord("filter.lensCorrection", fg0, bg0);
+            r.pf[0] = 60.0f; r.pf[3] = -60.0f; r.pf[8] = 112.0f; r.pi[0] = FX_LENS_EDGE_EXTENSION;
+            recs.push_back(r);
+        }
+        {
+            auto r = filterDefaultRecord("filter.adaptiveWideAngle", fg0, bg0);
+            r.pi[0] = FX_WIDE_FISHEYE; r.pf[0] = 14.0f; r.pf[2] = 115.0f;
+            r.extraF = {0.10f, 0.22f, 0.90f, 0.22f, (float)FX_WIDE_HORIZ};
+            recs.push_back(r);
+        }
+        {
+            auto r = filterDefaultRecord("filter.cameraRaw", fg0, bg0);
+            FxCameraRaw cr; cr.temperature = 50.0f; cr.exposure = 0.35f; cr.clarity = 60.0f; cr.dehaze = 35.0f; cr.vignetteAmount = -55.0f;
+            packCameraRaw(r, cr);
+            recs.push_back(r);
+        }
+
+        const int outW = cols * tile, outH = rows * tile;
+        Doc sheet = newDoc(outW, outH, false);
+        sheet.layers[0].name = "Filter Contact Sheet";
+        const FxBox tb{0, 0, tile, tile};
+        int changedCount = 0;
+        bool allFinite = true;
+        for (int idx = 0; idx < 16; ++idx) {
+            Work w = srcTile;
+            if (idx > 0) applyFilterRecord(w, sheet, tb, recs[idx]);
+            double diffSum = 0.0;
+            for (size_t i = 0; i < w.px.size(); ++i) {
+                if (!std::isfinite(w.px[i])) allFinite = false;
+                diffSum += std::fabs((double)w.px[i] - (double)srcTile.px[i]);
+            }
+            const double meanDiff = diffSum / (double)w.px.size();
+            if (idx > 0 && meanDiff > 1e-4) ++changedCount;
+            if (idx > 0) fprintf(stderr, "filters[%2d] %-26s meanDiff=%.4f\n", idx, recs[idx].id.c_str(), meanDiff);
+            const int gx = (idx % cols) * tile, gy = (idx / cols) * tile;
+            for (int y = 0; y < tile; ++y) {
+                for (int x = 0; x < tile; ++x) {
+                    const float* s = w.at(x, y);
+                    uint8_t* dst = sheet.layers[0].img.at(gx + x, gy + y);
+                    for (int c = 0; c < 4; ++c) dst[c] = to8(s[c]);
+                    if (x == 0 || y == 0) { dst[0] = 32; dst[1] = 32; dst[2] = 36; dst[3] = 255; }
+                }
+            }
+        }
+        // Also verify Vanishing Point perspective clone on a tile copy
+        Work vpW = srcTile;
+        auto vpRec = filterDefaultRecord("filter.vanishingPoint", fg0, bg0);
+        vpRec.pf[0] = 0.35f; vpRec.pf[1] = 0.45f; vpRec.pf[4] = 34.0f;
+        vpRec.extraF = {0.15f, 0.20f, 0.85f, 0.20f, 0.92f, 0.88f, 0.08f, 0.88f, 0.65f, 0.55f};
+        applyFilterRecord(vpW, sheet, tb, vpRec);
+        double vpDiff = 0.0;
+        for (size_t i = 0; i < vpW.px.size(); ++i) vpDiff += std::fabs((double)vpW.px[i] - (double)srcTile.px[i]);
+        vpDiff /= (double)vpW.px.size();
+        fprintf(stderr, "filters[16] %-26s meanDiff=%.4f\n", vpRec.id.c_str(), vpDiff);
+
+        // Convert the contact sheet to a Smart Object and attach two non-destructive Smart Filters
+        const bool smConv = convertLayerForSmartFilters(sheet, 0);
+        auto sf1 = filterDefaultRecord("filter.sharpen.unsharpMask", fg0, bg0); sf1.pf[0] = 60.0f; sf1.pf[1] = 1.2f;
+        auto sf2 = filterDefaultRecord("filter.blur.surfaceBlur", fg0, bg0); sf2.pf[0] = 5.0f; sf2.pf[1] = 20.0f;
+        addSmartFilter(sheet, 0, sf1, BM_Normal, 0.4f);
+        addSmartFilter(sheet, 0, sf2, BM_Normal, 1.0f);
+        sheet.layers[0].smartFilters[1].visible = false; // keep crisp sheet visible while showing stacked filters in Layers panel
+        rebuildSmartLayer(sheet, sheet.layers[0]);
+
+        fprintf(stderr, "filters: changed=%d/15 vpDiff=%.4f smart=%d(%zu) finite=%d\n",
+                changedCount, vpDiff, smConv ? 1 : 0, sheet.layers[0].smartFilters.size(), allFinite ? 1 : 0);
+        doc = std::move(sheet);
+        fresh();
+        changed(); fitNext = true;
+    }
 }
 
 } // namespace App

@@ -481,14 +481,14 @@ std::array<double, 2> FxWideMesh::map(FxBox frame, double x, double y) const {
 FxWideMesh fxWideAngleSolve(const FxWideAngle& p, FxBox frame) {
     static const double LINE_WEIGHT = 10.0;
     static const double ANCHOR_WEIGHT = 0.02;
-    static const double GRID_CELLS = 32.0;
+    static const double GRID_CELLS = 48.0;
 
     const FxWideCamera cam(p, frame);
     const double fw = std::max(1.0, (double)(frame.x1 - frame.x0));
     const double fh = std::max(1.0, (double)(frame.y1 - frame.y0));
     const double cell = std::max(fw, fh) / GRID_CELLS;
-    const int nx = std::clamp((int)std::lround(fw / cell), 2, 64);
-    const int ny = std::clamp((int)std::lround(fh / cell), 2, 64);
+    const int nx = std::clamp((int)std::lround(fw / cell), 2, 96);
+    const int ny = std::clamp((int)std::lround(fh / cell), 2, 96);
     const double cw = fw / nx, ch = fh / ny;
     const int w1 = nx + 1, nv = w1 * (ny + 1);
 

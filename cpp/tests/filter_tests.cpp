@@ -1221,12 +1221,20 @@ static bool testLensCorrectionWideAngleAndVanishingPoint() {
     const auto arc = cam.arc(20, 20, 180, 20, 8);
     if (arc.size() != 9 || !(arc[4][1] < 20.0)) return fail("arc bow");
 
-    // Straightening a horizontal and vertical constraint achieves residual < 2.0 px
-    wa.constraints.push_back({20.0, 25.0, 180.0, 25.0, FX_WIDE_HORIZ});
-    wa.constraints.push_back({25.0, 20.0, 25.0, 130.0, FX_WIDE_VERT});
-    const FxWideMesh mesh = fxWideAngleSolve(wa, frame);
+    // PhotoCraft exact test: constraints_become_straight_and_level on 480x320 fisheye 8mm
+    FxWideAngle waPc;
+    waPc.model = FX_WIDE_FISHEYE; waPc.focalLength = 8.0;
+    waPc.constraints.push_back({60.0, 70.0, 420.0, 70.0, FX_WIDE_HORIZ});
+    waPc.constraints.push_back({80.0, 60.0, 80.0, 260.0, FX_WIDE_FREE});
+    const FxBox pcFrame{0, 0, 480, 320};
+    const FxWideMesh mesh = fxWideAngleSolve(waPc, pcFrame);
     if (!std::isfinite(mesh.residual) || !(mesh.residual < 2.0)) {
         fprintf(stderr, "  Lens/Geo fail: wideangle residual=%g\n", mesh.residual);
+        return false;
+    }
+    const auto farPt = mesh.map(pcFrame, 300.0, 250.0);
+    if (std::fabs(farPt[0] - 300.0) >= 80.0 || std::fabs(farPt[1] - 250.0) >= 40.0) {
+        fprintf(stderr, "  Lens/Geo fail: wideangle farPt=(%.1f,%.1f)\n", farPt[0], farPt[1]);
         return false;
     }
 
