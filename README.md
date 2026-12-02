@@ -216,6 +216,8 @@ Mimic is installed, or in a Mimic folder nearby; otherwise use **Filter > Mimic 
   through the scene. File > Scripts > Statistics does it from files.
 - **Groups take styles too:** effects, Fill and Blend If on a group apply to the merged group (double-click it, or
   Layer > Layer Style with the group picked); saved in projects and PSDs.
+- **Gradient editor:** gradients in layer styles get Photoshop's stop bar: click to add colour or opacity stops, drag to
+  move, drag away or Delete to remove; each stop's colour, opacity and location as sliders.
 - **Contour Editor:** click a contour thumbnail in Layer Style to shape the curve (add, drag, delete points, Input /
   Output, Corner); New saves it to your contours, Load / Save / Replace use Photoshop .shc files. **Scale Effects**
   (Layer > Layer Style) resizes every effect, and Image Size scales styles with the pixels.

@@ -3674,6 +3674,27 @@ static bool groupStyleSurvivesProjectAndPsd() {
     const LayerGroup& pg = back.groups[0];
     return pg.effects.size() == 1 && pg.effects[0].kind == FX_OUTER_GLOW && std::fabs(pg.fillOpacity - 0.5f) < 0.01f && pg.blendIf[1][1][3] == 200;
 }
+// ---------- the gradient editor's stops: a new stop takes the colour the gradient has there (adding changes nothing),
+// opacity stops start opaque, and a gradient keeps two stops
+static bool gradientEditorStopsAddMoveRemove() {
+    FxGradient g;   // black to white
+    std::array<float, 4> before[11];
+    for (int i = 0; i <= 10; ++i) before[i] = fxGradientSample(g, i / 10.0f);
+    const int c = fxGradientAddColourStop(g, 0.3f);
+    if (c != 2 || g.stops.size() != 12 || std::fabs(g.stops[9] - 0.3f) > 1e-5f) return false;
+    for (int i = 0; i <= 10; ++i) for (int k = 0; k < 4; ++k) if (std::fabs(fxGradientSample(g, i / 10.0f)[k] - before[i][k]) > 1e-4f) return false;
+    g.stops[9] = 1; g.stops[10] = g.stops[11] = 0;   // the middle stop red
+    if (fxGradientSample(g, 0.3f)[0] != 1 || fxGradientSample(g, 0.3f)[1] != 0) return false;
+    g.stops[8] = 0.6f;                              // moved: stops stay unsorted in storage, sampled in order
+    if (fxGradientSample(g, 0.6f)[0] != 1 || fxGradientSample(g, 0.3f)[0] != 0.5f) return false;
+    const int o = fxGradientAddOpacityStop(g, 0.5f);
+    if (o != 2 || g.opacity.size() != 6 || fxGradientSample(g, 0.5f)[3] != 1) return false;
+    g.opacity[5] = 0;
+    if (fxGradientSample(g, 0.5f)[3] != 0 || std::fabs(fxGradientSample(g, 0.25f)[3] - 0.5f) > 1e-5f) return false;
+    if (!fxGradientRemoveStop(g, false, 2) || !fxGradientRemoveStop(g, true, 2)) return false;
+    if (fxGradientRemoveStop(g, false, 0) || fxGradientRemoveStop(g, true, 1) || fxGradientRemoveStop(g, false, 5)) return false;   // two stay
+    return g.stops.size() == 8 && fxGradientSample(g, 0.5f)[3] == 1;
+}
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -3863,6 +3884,7 @@ int runSelfTests() {
         {"a group's drop shadow, even in a tile away from its pixels; Show Effects off", groupDropShadowRendersEvenInAFarTile},
         {"a group's Blend If and Fill apply to the merged group", groupBlendIfAndFillApplyToTheMergedGroup},
         {"a group's style survives a project and a PSD round trip", groupStyleSurvivesProjectAndPsd},
+        {"gradient editor: stops added where they change nothing, moved, opacity stops, two kept", gradientEditorStopsAddMoveRemove},
     };
     int total = (int)(sizeof(tests) / sizeof(tests[0]));
     int failed = 0;

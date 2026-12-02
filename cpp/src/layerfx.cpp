@@ -1540,3 +1540,26 @@ bool compositesOverBackdrop() {
 // for the Contour Editor: the curve table and its lookup, outside the renderer
 std::vector<float> fxContourTable(const FxContour& c) { return contourLut(c); }
 float fxTableAt(const std::vector<float>& l, float v) { return lutAt(l, v); }
+
+// ---- the gradient editor's stops
+std::array<float, 4> fxGradientSample(const FxGradient& g, float t) { return PreparedGradient(g).sample(std::clamp(t, 0.0f, 1.0f)); }
+int fxGradientAddColourStop(FxGradient& g, float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const std::array<float, 4> c = fxGradientSample(g, t);
+    g.stops.insert(g.stops.end(), {t, c[0], c[1], c[2]});
+    return (int)g.stops.size() / 4 - 1;
+}
+int fxGradientAddOpacityStop(FxGradient& g, float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float a = fxGradientSample(g, t)[3];
+    if (g.opacity.size() < 2) g.opacity = {0, 1, 1, 1};
+    g.opacity.insert(g.opacity.end(), {t, a});
+    return (int)g.opacity.size() / 2 - 1;
+}
+bool fxGradientRemoveStop(FxGradient& g, bool opacity, int i) {
+    std::vector<float>& v = opacity ? g.opacity : g.stops;
+    const int n = opacity ? 2 : 4;
+    if (i < 0 || (size_t)(i + 1) * n > v.size() || v.size() / n <= 2) return false;
+    v.erase(v.begin() + (size_t)i * n, v.begin() + (size_t)(i + 1) * n);
+    return true;
+}

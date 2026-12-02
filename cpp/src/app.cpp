@@ -12653,14 +12653,95 @@ static bool lsPattern(LayerEffect& e) {
     if (ImGui::Button("Snap to Origin")) { e.phase[0] = e.phase[1] = 0; ed = true; }
     return ed;
 }
-// the gradient: its end colours (the stops between keep their places), style, angle, scale, Reverse, Align with Layer
+// the gradient editor, after PhotoCraft's (and Photoshop's): the bar with opacity stops above it and colour stops
+// below. Click above or below the bar to add a stop (it takes the gradient's colour there), drag one to move it,
+// drag it well away (or Delete) to remove it; the picked stop's colour or opacity and location are set underneath.
+static const FxGradient* geLast = nullptr;
+static int geSel = 0;              // the picked stop: its index
+static bool geOpacity = false;     // in the opacity stops, not the colour stops
+static bool geDrag = false;
+static bool gradientEditor(FxGradient& g) {
+    bool ed = false;
+    if (geLast != &g) { geLast = &g; geSel = 0; geOpacity = false; geDrag = false; }
+    const int nc = (int)g.stops.size() / 4, no = (int)g.opacity.size() / 2;
+    if (geOpacity ? geSel >= no : geSel >= nc) { geSel = 0; geOpacity = false; }
+    const float W = 320, top = 12, bar = 22, bottom = 14;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##gradbar", ImVec2(W + 12, top + bar + bottom));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float x0 = p.x + 6, by = p.y + top;
+    // the bar over a checkerboard, so opacity shows
+    for (int cx = 0; cx < (int)W; cx += 6)
+        for (int cy = 0; cy < (int)bar; cy += 6)
+            dl->AddRectFilled(ImVec2(x0 + cx, by + cy), ImVec2(x0 + std::min<float>(W, cx + 6.0f), by + std::min<float>(bar, cy + 6.0f)), ((cx + cy) / 6) & 1 ? IM_COL32(200, 200, 200, 255) : IM_COL32(255, 255, 255, 255));
+    for (int x = 0; x < (int)W; ++x) {
+        const std::array<float, 4> c = fxGradientSample(g, x / (W - 1));
+        dl->AddRectFilled(ImVec2(x0 + x, by), ImVec2(x0 + x + 1, by + bar), ImGui::ColorConvertFloat4ToU32(ImVec4(c[0], c[1], c[2], c[3])));
+    }
+    dl->AddRect(ImVec2(x0 - 1, by - 1), ImVec2(x0 + W + 1, by + bar + 1), C_LINE);
+    const ImU32 blue = IM_COL32(0x00, 0x7b, 0xb7, 255);
+    for (int i = 0; i < no; ++i) {   // opacity stops: a grey square (its opacity) on a point down
+        const float x = x0 + std::clamp(g.opacity[i * 2], 0.0f, 1.0f) * (W - 1), a = std::clamp(g.opacity[i * 2 + 1], 0.0f, 1.0f);
+        const bool sel = geOpacity && geSel == i;
+        dl->AddTriangleFilled(ImVec2(x - 4, by - 4), ImVec2(x + 4, by - 4), ImVec2(x, by), sel ? blue : C_TEXT);
+        const int v = (int)(255 * (1 - a));
+        dl->AddRectFilled(ImVec2(x - 4, p.y), ImVec2(x + 4, by - 4), IM_COL32(v, v, v, 255));
+        dl->AddRect(ImVec2(x - 4, p.y), ImVec2(x + 4, by - 4), sel ? blue : C_TEXT, 0, 0, sel ? 2.0f : 1.0f);
+    }
+    for (int i = 0; i < nc; ++i) {   // colour stops: a point up on a square of its colour
+        const float x = x0 + std::clamp(g.stops[i * 4], 0.0f, 1.0f) * (W - 1), y = by + bar;
+        const bool sel = !geOpacity && geSel == i;
+        dl->AddTriangleFilled(ImVec2(x, y), ImVec2(x - 4, y + 4), ImVec2(x + 4, y + 4), sel ? blue : C_TEXT);
+        dl->AddRectFilled(ImVec2(x - 4, y + 4), ImVec2(x + 4, y + bottom), ImGui::ColorConvertFloat4ToU32(ImVec4(g.stops[i * 4 + 1], g.stops[i * 4 + 2], g.stops[i * 4 + 3], 1)));
+        dl->AddRect(ImVec2(x - 4, y + 4), ImVec2(x + 4, y + bottom), sel ? blue : C_TEXT, 0, 0, sel ? 2.0f : 1.0f);
+    }
+    const ImVec2 m = ImGui::GetIO().MousePos;
+    const float t = std::clamp((m.x - x0) / (W - 1), 0.0f, 1.0f);
+    if (ImGui::IsItemActivated()) {
+        const bool above = m.y < by, below = m.y > by + bar;
+        if (above || below) {
+            int hit = -1; float best = 6;
+            const int n = above ? no : nc;
+            for (int i = 0; i < n; ++i) {
+                const float sx = x0 + std::clamp(above ? g.opacity[i * 2] : g.stops[i * 4], 0.0f, 1.0f) * (W - 1);
+                if (std::fabs(sx - m.x) < best) { best = std::fabs(sx - m.x); hit = i; }
+            }
+            if (hit < 0) { hit = above ? fxGradientAddOpacityStop(g, t) : fxGradientAddColourStop(g, t); ed = true; }
+            geSel = hit; geOpacity = above; geDrag = true;
+        }
+    }
+    if (geDrag && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 1)) {
+        float& pos = geOpacity ? g.opacity[geSel * 2] : g.stops[geSel * 4];
+        if (std::fabs(m.y - (by + bar * 0.5f)) > 46) {   // dragged well off the bar: removed
+            if (fxGradientRemoveStop(g, geOpacity, geSel)) { geSel = 0; ed = true; }
+            geDrag = false;
+        } else if (pos != t) { pos = t; ed = true; }
+    }
+    if (!ImGui::IsItemActive()) geDrag = false;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click above or below the bar to add a stop; drag a stop away to remove it");
+    // the picked stop
+    const int count = geOpacity ? (int)g.opacity.size() / 2 : (int)g.stops.size() / 4;
+    if (geSel < count) {
+        float* loc = geOpacity ? &g.opacity[geSel * 2] : &g.stops[geSel * 4];
+        if (geOpacity) { ed |= lsPercent("Opacity##stop", &g.opacity[geSel * 2 + 1]); }
+        else { ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Colour"); ImGui::SameLine(0, 5); ed |= lsColour("##stopc", &g.stops[geSel * 4 + 1]); }
+        float lp = *loc * 100;
+        ImGui::SetNextItemWidth(220);
+        if (sliderF("Location", &lp, 0, 100, "%.0f %%")) { *loc = lp / 100; ed = true; }
+        ImGui::SameLine(0, 10);
+        if ((ImGui::Button("Delete##stop") || (ImGui::IsWindowFocused() && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Delete))) && count > 2)
+            if (fxGradientRemoveStop(g, geOpacity, geSel)) { geSel = 0; ed = true; }
+    }
+    return ed;
+}
+// the gradient: its stops (the gradient editor), style, angle, scale, Reverse, Align with Layer
 static bool lsGradient(FxGradient& g, bool geometry) {
     bool ed = false;
     if (g.stops.size() < 8) g.stops = {0, 0, 0, 0, 1, 1, 1, 1};
-    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Gradient"); ImGui::SameLine(0, 5);
-    ed |= lsColour("##g0", &g.stops[1]); ImGui::SameLine(0, 4);
-    ed |= lsColour("##g1", &g.stops[g.stops.size() - 3]);
-    ImGui::SameLine(0, 10); ed |= ImGui::Checkbox("Reverse", &g.reverse);
+    ImGui::TextUnformatted("Gradient"); ImGui::SameLine(0, 10); ed |= ImGui::Checkbox("Reverse", &g.reverse);
+    ImGui::PushID(&g);
+    ed |= gradientEditor(g);
+    ImGui::PopID();
     if (!geometry) return ed;
     static const char* styles[] = {"Linear", "Radial", "Angle", "Reflected", "Diamond"};
     ImGui::SetNextItemWidth(150); ed |= ImGui::Combo("Style", &g.style, styles, IM_ARRAYSIZE(styles));
@@ -18782,7 +18863,7 @@ void script(const std::string& what) {
         changed();
         return;
     }
-    if (what == "layer-style" || what == "layer-style-dialog" || what == "contour-editor" || what == "layer-style-blending" || what == "layer-comps" || what == "group-style") {
+    if (what == "layer-style" || what == "layer-style-dialog" || what == "contour-editor" || what == "layer-style-blending" || what == "layer-comps" || what == "group-style" || what == "gradient-editor") {
         // after PhotoCraft's layer style dialog: four shapes over a mid grey, each with a different stack (drop shadow +
         // inner bevel, outer glow + stroke, gradient overlay + satin + inner shadow, emboss + pattern overlay), saved and
         // read back; -dialog opens Layer Style on the first with Bevel & Emboss picked
@@ -18843,6 +18924,17 @@ void script(const std::string& what) {
             applyCompById(doc, doc.comps[0].id);
             showLayerComps = true;
             fprintf(stderr, "layer-comps: %s; %d comps, star shown=%d\n", doc.layers[2].visible && doc.lastAppliedComp == doc.comps[0].id ? "passed" : "failed", (int)doc.comps.size(), (int)doc.layers[2].visible);
+        }
+        if (what == "gradient-editor") {   // the ellipse's Gradient Overlay: a pink middle stop, an opacity dip; picked
+            FxGradient& gr = doc.layers[3].effects[0].gradient;
+            const int c = fxGradientAddColourStop(gr, 0.5f);
+            gr.stops[c * 4 + 1] = 0.93f; gr.stops[c * 4 + 2] = 0.25f; gr.stops[c * 4 + 3] = 0.55f;
+            const int o = fxGradientAddOpacityStop(gr, 0.75f);
+            gr.opacity[o * 2 + 1] = 0.3f;
+            doc.active = 3; changed();
+            openLayerStyle(FX_GRADIENT_OVERLAY);
+            geLast = &gr; geSel = c; geOpacity = false;
+            fprintf(stderr, "gradient-editor: %d colour stops, %d opacity stops\n", (int)gr.stops.size() / 4, (int)gr.opacity.size() / 2);
         }
         if (what == "group-style") {   // the ellipse and the box grouped; the group gets a drop shadow and a stroke
             doc.layers[3].effects.clear(); doc.layers[4].effects.clear();

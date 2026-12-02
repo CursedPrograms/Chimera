@@ -4,6 +4,7 @@
 // Angles are in degrees, counter-clockwise from 3 o'clock, and give the direction the light comes from. Sizes and
 // distances are in pixels, opacities and percentages 0..1. Colours are RGB 0..1.
 #pragma once
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -30,6 +31,13 @@ int fxContourPresetCount();
 FxContour fxContourPreset(int i);
 std::vector<float> fxContourTable(const FxContour& c);   // the curve as a table (empty: Linear)
 float fxTableAt(const std::vector<float>& l, float v);
+// the gradient editor's stops (after PhotoCraft's gradient editor): the colour at t (0..1) as rendered, and adding /
+// removing stops. A new stop takes the colour (or opacity) the gradient has there, so adding one changes nothing.
+struct FxGradient;
+std::array<float, 4> fxGradientSample(const FxGradient& g, float t);
+int fxGradientAddColourStop(FxGradient& g, float t);     // its index (in stops, 4 floats each)
+int fxGradientAddOpacityStop(FxGradient& g, float t);    // its index (in opacity, 2 floats each); empty = opaque first
+bool fxGradientRemoveStop(FxGradient& g, bool opacity, int i);   // never below two stops; the last opacity stop pair clears
 
 // A gradient: colour stops (position, r, g, b) and opacity stops (position, alpha; empty = opaque)
 enum { FXG_LINEAR, FXG_RADIAL, FXG_ANGLE, FXG_REFLECTED, FXG_DIAMOND };
