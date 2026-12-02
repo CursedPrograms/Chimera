@@ -538,6 +538,57 @@ bool testTgaWriterAndPcxReader() {
     return true;
 }
 
+// ---- 7. DDS 2D textures (uncompressed BGRA/BGRX, BC1/BC2/BC3, mipmaps, non-4x4, cubemap reject) ----
+bool testDdsCodec() {
+    Doc src = newDoc(13, 9, false); // non-multiple-of-4 dimensions!
+    for (int y = 0; y < src.h; ++y)
+        for (int x = 0; x < src.w; ++x) {
+            uint8_t* p = src.layers[0].img.at(x, y);
+            p[0] = uint8_t(x * 18); p[1] = uint8_t(y * 24); p[2] = 160;
+            p[3] = (x < 4 && y < 4) ? 0 : ((x < 8 && y < 4) ? 170 : 255);
+        }
+
+    // Uncompressed BGRA with mipmaps -> exact round-trip against composite
+    {
+        Image expected;
+        composite(src, expected, {0, 0, src.w, src.h}, false);
+        DdsExportOptions opts{DdsCompression::None, true};
+        std::vector<uint8_t> bytes; std::string err;
+        if (!exportDdsBytes(src, bytes, err, opts)) return false;
+        Doc back;
+        if (!importDdsBytes(bytes, back, err)) return false;
+        if (back.w != src.w || back.h != src.h || back.layers[0].img.px != expected.px) return false;
+    }
+
+    // BC1 (DXT1 1-bit alpha), BC2 (DXT3 explicit alpha), BC3 (DXT5 interpolated alpha)
+    for (DdsCompression comp : {DdsCompression::Bc1, DdsCompression::Bc2, DdsCompression::Bc3}) {
+        DdsExportOptions opts{comp, false};
+        std::vector<uint8_t> bytes; std::string err;
+        if (!exportDdsBytes(src, bytes, err, opts)) return false;
+        Doc back;
+        if (!importDdsBytes(bytes, back, err)) return false;
+        if (back.w != src.w || back.h != src.h) return false;
+        // Transparent region (0,0) must stay alpha 0; opaque corner (12,8) stays alpha 255 and close color
+        if (back.layers[0].img.at(0, 0)[3] != 0) return false;
+        const uint8_t* s = src.layers[0].img.at(12, 8);
+        const uint8_t* b = back.layers[0].img.at(12, 8);
+        if (b[3] != 255 || std::abs(int(s[0]) - int(b[0])) > 16 || std::abs(int(s[1]) - int(b[1])) > 16 || std::abs(int(s[2]) - int(b[2])) > 16) return false;
+        // Mid-alpha (5,1) preserved cleanly in BC2 & BC3
+        if (comp != DdsCompression::Bc1 && std::abs(int(back.layers[0].img.at(5, 1)[3]) - 170) > 12) return false;
+    }
+
+    // Cubemap refusal
+    {
+        DdsExportOptions opts{DdsCompression::None, false};
+        std::vector<uint8_t> bytes; std::string err;
+        if (!exportDdsBytes(src, bytes, err, opts)) return false;
+        bytes[112] = 0x00; bytes[113] = 0x02; // DDSCAPS2_CUBEMAP (0x200)
+        Doc d;
+        if (importDdsBytes(bytes, d, err)) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runCodecSelfTests(int& totalOut) {
@@ -549,6 +600,7 @@ int runCodecSelfTests(int& totalOut) {
         {"Radiance HDR (.hdr/.rgbe) adaptive RLE, narrow uncompressed, old RLE and EXPOSURE", testRadianceHdrCodec},
         {"Netpbm (P1-P6, P7 PAM RGBA/CMYK, PFM float) read/write", testNetpbmCodec},
         {"TGA 2.0 scanline-bounded RLE writer (128-px boundary) and ZSoft PCX reader", testTgaWriterAndPcxReader},
+        {"DDS 2D textures (uncompressed BGRA+mips, BC1/BC2/BC3 non-4x4, cubemap refusal)", testDdsCodec},
     };
     int failed = 0;
     for (const Test& test : tests) {

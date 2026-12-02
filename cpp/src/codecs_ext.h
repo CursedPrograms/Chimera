@@ -109,4 +109,20 @@ void tgaRleRow(const uint8_t* row, size_t pixels, size_t bpp, std::vector<uint8_
 bool exportTgaBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err);
 bool saveTgaDoc(const Doc& doc, const std::string& path, std::string& err);
 
+// ---- DirectDraw Surface (.dds) (after PhotoCraft crates/codecs/src/codecs/{dds,dds_bc}.rs) ----
+
+enum class DdsCompression { None, Bc1, Bc2, Bc3 };
+
+struct DdsExportOptions {
+    DdsCompression compression = DdsCompression::None;
+    bool mipmaps = false;
+};
+
+bool isDdsPath(const std::string& path);
+bool importDdsBytes(const std::vector<uint8_t>& bytes, Doc& out, std::string& err);
+bool loadDdsDoc(const std::string& path, Doc& out, std::string& err);
+bool loadDdsFlatImage(const std::string& path, Image& out, std::string& err);
+bool exportDdsBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err, const DdsExportOptions& opts = {});
+bool saveDdsDoc(const Doc& doc, const std::string& path, std::string& err, const DdsExportOptions& opts = {});
+
 } // namespace Codecs
