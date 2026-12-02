@@ -274,6 +274,9 @@ Every PhotoCraft menu, end to end:
 - **Colour management:** Edit > Assign Profile and Convert to Profile (sRGB, Display P3, Adobe RGB, ProPhoto,
   Linear sRGB, ACEScg, Rec. 2020 or any .icc/.icm, with intents, black point compensation and dither). Color Lookup
   also loads ICC Abstract and DeviceLink profiles.
+- **Brush engine (PhotoCraft's):** 36 presets in a searchable Brushes panel, Photoshop .abr import, and a Brush
+  Settings panel (F5) with shape dynamics, scattering, texture, dual brush, colour dynamics, transfer, noise, wet
+  edges and build-up, with a live stroke preview.
 - **Pattern Fill layers** (angle, scale, offset, link with layer), kept in projects and PSD files.
 - **Edit > Check Spelling** with a 72,000-word dictionary; **File > Open EXR Parts** for multi-part and stereo EXRs,
   Cryptomatte and Arnold AOVs. Photoshop paragraph text with damaged text data falls back to its frame.
