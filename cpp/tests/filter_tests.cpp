@@ -1164,6 +1164,115 @@ static bool testLiquifyFieldToolsFreezeAndBicubic() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/lens.rs, wideangle.rs, vanishing.rs tests)
+static bool testLensCorrectionWideAngleAndVanishingPoint() {
+    auto fail = [](const char* msg) -> bool { fprintf(stderr, "  Lens/Geo fail: %s\n", msg); return false; };
+    // ---- 1. Lens Correction (lens.rs) ----
+    // Generic profile: 18mm has stronger barrel distortion than 85mm; straighten angle exact
+    const FxLensProfile p18 = fxLensGenericProfile(18.0);
+    const FxLensProfile p85 = fxLensGenericProfile(85.0);
+    if (!(p18.k1 < p85.k1) || !(p18.vignette[0] < 0.0)) return fail("profile");
+    if (std::fabs(fxLensStraightenAngle(0, 0, 100, 10) - (-std::atan2(10.0, 100.0) * 180.0 / 3.14159265358979323846)) > 1e-4)
+        return fail("straighten");
+
+    // Neutral Lens Correction is an exact identity on opaque pixels
+    Work img = makeNoisyWork(64, 48, 7001, false);
+    for (int i = 0; i < 64 * 48; ++i) img.px[i * 4 + 3] = 1.0f;
+    Work id = img;
+    FxLensCorrection lc;
+    fxLensCorrection(id, {0, 0, 64, 48}, lc);
+    for (size_t i = 0; i < img.px.size(); ++i)
+        if (std::fabs(id.px[i] - img.px[i]) > 1e-4f) return fail("lens identity");
+
+    // Auto scale enlarges when rotating or correcting distortion, edge modes fill corners properly
+    lc.distortion = 40.0;
+    lc.angle = 12.0;
+    const double autoSc = fxLensAutoScale(lc, {0, 0, 64, 48});
+    if (!(autoSc > 105.0 && autoSc <= 150.0)) return fail("autoScale");
+
+    // Chromatic aberration & vignette & solid edge color
+    Work ca = img;
+    lc.redCyan = 50.0; lc.blueYellow = -50.0; lc.vignetteAmount = -40.0;
+    lc.edgeMode = FX_LENS_EDGE_COLOR; lc.edgeColor[0] = 0.2f; lc.edgeColor[1] = 0.6f; lc.edgeColor[2] = 0.9f; lc.edgeColor[3] = 1.0f;
+    fxLensCorrection(ca, {0, 0, 64, 48}, lc);
+    if (ca.px == img.px) return fail("lens ca unchanged");
+    for (float v : ca.px) if (!std::isfinite(v)) return fail("lens ca nan");
+
+    // ---- 2. Adaptive Wide Angle (wideangle.rs) ----
+    FxWideAngle wa;
+    wa.model = FX_WIDE_FISHEYE;
+    wa.focalLength = 12.0;
+    wa.cropFactor = 1.0;
+    wa.scale = 100.0;
+    const FxBox frame{0, 0, 200, 150};
+    // Camera ray <-> pixel round-trip across frame
+    FxWideCamera cam(wa, frame);
+    for (int py : {20, 75, 130}) {
+        for (int px : {30, 100, 170}) {
+            const auto r = cam.ray((double)px, (double)py);
+            double rx = 0, ry = 0;
+            if (!cam.pixel(r, rx, ry)) return fail("cam pixel");
+            if (std::hypot(rx - px, ry - py) > 1e-4) return fail("cam roundtrip");
+        }
+    }
+    // Fisheye arc across top bows upward relative to straight chord (n=8 -> 9 points)
+    const auto arc = cam.arc(20, 20, 180, 20, 8);
+    if (arc.size() != 9 || !(arc[4][1] < 20.0)) return fail("arc bow");
+
+    // Straightening a horizontal and vertical constraint achieves residual < 2.0 px
+    wa.constraints.push_back({20.0, 25.0, 180.0, 25.0, FX_WIDE_HORIZ});
+    wa.constraints.push_back({25.0, 20.0, 25.0, 130.0, FX_WIDE_VERT});
+    const FxWideMesh mesh = fxWideAngleSolve(wa, frame);
+    if (!std::isfinite(mesh.residual) || !(mesh.residual < 2.0)) {
+        fprintf(stderr, "  Lens/Geo fail: wideangle residual=%g\n", mesh.residual);
+        return false;
+    }
+
+    // Hostile NaN inputs do not crash or produce NaN
+    FxWideAngle bad = wa;
+    bad.focalLength = std::numeric_limits<double>::quiet_NaN();
+    bad.constraints.push_back({std::numeric_limits<double>::quiet_NaN(), 10.0, 50.0, 10.0, FX_WIDE_FREE});
+    const FxWideMesh badMesh = fxWideAngleSolve(bad, frame);
+    if (!std::isfinite(badMesh.residual)) return fail("wideangle nan");
+
+    // Apply warp to raster Work
+    Work waImg = makeNoisyWork(80, 60, 7002, false);
+    FxWideAngle waSmall;
+    waSmall.model = FX_WIDE_FISHEYE; waSmall.focalLength = 12.0;
+    waSmall.constraints.push_back({10.0, 12.0, 70.0, 12.0, FX_WIDE_HORIZ});
+    fxWideAngleApply(waImg, {0, 0, 80, 60}, waSmall);
+    for (float v : waImg.px) if (!std::isfinite(v)) return fail("wideangle apply nan");
+
+    // ---- 3. Vanishing Point (vanishing.rs) ----
+    // Valid 1-point perspective trapezoid passes check, and normalized() is CW with top-left first
+    FxVpPlane pl{{{ {30.0, 25.0}, {98.0, 25.0}, {115.0, 105.0}, {13.0, 105.0} }}};
+    if (pl.check(64.0, 64.0) != FX_VP_VALID) return fail("vp pl1");
+    // Valid 2-point perspective quad (opposite vanishing points) recovers positive focal length
+    FxVpPlane pl2{{{ {20.0, 45.0}, {95.0, 25.0}, {110.0, 95.0}, {35.0, 108.0} }}};
+    double fEst = 0.0;
+    if (pl2.check(64.0, 64.0) != FX_VP_VALID || !pl2.focal(64.0, 64.0, fEst) || !(fEst > 10.0)) return fail("vp pl2");
+    const FxVpPlane norm = pl.normalized();
+    if (norm.corners[0][0] + norm.corners[0][1] > norm.corners[2][0] + norm.corners[2][1]) return fail("vp norm");
+
+    // Degenerate / self-intersecting quad is Invalid
+    FxVpPlane bowtie{{{ {10.0, 10.0}, {100.0, 100.0}, {100.0, 10.0}, {10.0, 100.0} }}};
+    if (bowtie.check(64.0, 64.0) != FX_VP_INVALID) return fail("vp bowtie");
+
+    // Tear off perpendicular wall from plane 0
+    FxVpScene sc = FxVpScene::create(norm, 64.0, 64.0, 120.0);
+    const int p1 = sc.tearOff(0, 1, 90.0, 0.8);
+    if (p1 != 1 || sc.planes.size() != 2) return fail("vp tearOff");
+
+    // Perspective clone copies distinct bright patch across the plane
+    Work vpImg = makeWork(128, 128, 0.1f, 0.1f, 0.1f, 1.0f);
+    for (int y = 40; y < 60; ++y)
+        for (int x = 30; x < 50; ++x)
+            vpImg.at(x, y)[0] = 0.95f;
+    const int dabs = fxVpCloneStroke(sc, vpImg, 40.0, 50.0, {{75.0, 65.0}}, 22.0, 0.8, 1.0f);
+    if (dabs < 1 || !(vpImg.at(75, 65)[0] > 0.7f)) return fail("vp clone");
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -1189,6 +1298,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Other: Custom 5x5 (25 taps), HSB/HSL round-trip, Min/Max van Herk & disc, Offset INT_MIN", testOtherCustomHsbMinMaxOffset},
         {"Filter Gallery: all 47 effects, Cutout polygon tracing, Halftone & multi-effect stack", testFilterGalleryAll47CutoutAndHalftone},
         {"Liquify: falloff, ForwardWarp/Twirl/Bloat/Pucker/PushLeft, Freeze Lasso & bicubic", testLiquifyFieldToolsFreezeAndBicubic},
+        {"Lens/Geo: Lens Correction (auto-scale/CA/vignette), Wide Angle (Cholesky/Woodbury), Vanishing Point", testLensCorrectionWideAngleAndVanishingPoint},
     };
     int failed = 0;
     for (const Test& t : tests) {

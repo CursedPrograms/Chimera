@@ -347,6 +347,44 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pf[3] = 80.0f;  // rate
         r.pf[4] = 100.0f; // reconstruct amount
     }
+    // ---- Lens Correction, Adaptive Wide Angle, Vanishing Point ----
+    else if (id == "filter.lensCorrection") {
+        r.label = "Lens Correction";
+        r.pb[0] = false;  // useProfile
+        r.pb[1] = true;   // correctDistortion
+        r.pb[2] = true;   // correctCa
+        r.pb[3] = true;   // correctVignette
+        r.pf[0] = 0.0f;   // distortion
+        r.pf[1] = 0.0f;   // redCyan
+        r.pf[2] = 0.0f;   // blueYellow
+        r.pf[3] = 0.0f;   // vignetteAmount
+        r.pf[4] = 50.0f;  // vignetteMidpoint
+        r.pf[5] = 0.0f;   // vertical
+        r.pf[6] = 0.0f;   // horizontal
+        r.pf[7] = 0.0f;   // angle
+        r.pf[8] = 100.0f; // scale
+        r.pf[9] = 35.0f;  // profileFocal35mm
+        r.pi[0] = FX_LENS_EDGE_TRANSPARENT;
+        r.color[0] = 0.0f; r.color[1] = 0.0f; r.color[2] = 0.0f; r.color[3] = 1.0f;
+    }
+    else if (id == "filter.adaptiveWideAngle") {
+        r.label = "Adaptive Wide Angle";
+        r.pi[0] = FX_WIDE_AUTO;
+        r.pi[1] = FX_WIDE_FREE;
+        r.pf[0] = 0.0f;   // focalLength (0 = auto)
+        r.pf[1] = 1.0f;   // cropFactor
+        r.pf[2] = 100.0f; // scale
+    }
+    else if (id == "filter.vanishingPoint") {
+        r.label = "Vanishing Point";
+        r.pi[0] = 0;      // mode: 0=Edit Plane, 1=Set Source, 2=Paint Clone
+        r.pf[0] = 0.35f;  // clone source X (normalized)
+        r.pf[1] = 0.50f;  // clone source Y (normalized)
+        r.pf[4] = 36.0f;  // brush size
+        r.pf[5] = 50.0f;  // hardness %
+        r.pf[6] = 100.0f; // opacity %
+        r.extraF = {0.15f, 0.25f, 0.85f, 0.25f, 0.90f, 0.85f, 0.10f, 0.85f};
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -666,6 +704,69 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
             FxLiquifyField field(b, FxLiquifyField::autoCell(b));
             for (const auto& s : strokes) field.applyStroke(s);
             fxLiquifyApply(w, field);
+        }
+        return true;
+    }
+
+    // ---- Lens Correction, Adaptive Wide Angle, Vanishing Point ----
+    if (id == "filter.lensCorrection") {
+        FxLensCorrection lc;
+        lc.useProfile = r.pb[0];
+        lc.correctDistortion = r.pb[1];
+        lc.correctCa = r.pb[2];
+        lc.correctVignette = r.pb[3];
+        lc.distortion = r.pf[0];
+        lc.redCyan = r.pf[1];
+        lc.blueYellow = r.pf[2];
+        lc.vignetteAmount = r.pf[3];
+        lc.vignetteMidpoint = r.pf[4];
+        lc.vertical = r.pf[5];
+        lc.horizontal = r.pf[6];
+        lc.angle = r.pf[7];
+        lc.scale = r.pf[8];
+        lc.profileFocal35mm = r.pf[9];
+        lc.edgeMode = r.pi[0];
+        std::memcpy(lc.edgeColor, r.color, 16);
+        fxLensCorrection(w, b, lc);
+        return true;
+    }
+    if (id == "filter.adaptiveWideAngle") {
+        FxWideAngle wa;
+        wa.model = r.pi[0];
+        wa.focalLength = r.pf[0];
+        wa.cropFactor = r.pf[1];
+        wa.scale = r.pf[2];
+        const double bw = (double)std::max(1, b.x1 - b.x0);
+        const double bh = (double)std::max(1, b.y1 - b.y0);
+        for (size_t i = 0; i + 4 < r.extraF.size(); i += 5) {
+            FxWideConstraint c;
+            c.ax = (double)b.x0 + r.extraF[i + 0] * bw;
+            c.ay = (double)b.y0 + r.extraF[i + 1] * bh;
+            c.bx = (double)b.x0 + r.extraF[i + 2] * bw;
+            c.by = (double)b.y0 + r.extraF[i + 3] * bh;
+            c.orientation = (int)std::lround(r.extraF[i + 4]);
+            wa.constraints.push_back(c);
+        }
+        fxWideAngleApply(w, b, wa);
+        return true;
+    }
+    if (id == "filter.vanishingPoint") {
+        if (r.extraF.size() >= 10) {
+            const double bw = (double)std::max(1, b.x1 - b.x0);
+            const double bh = (double)std::max(1, b.y1 - b.y0);
+            FxVpPlane pl;
+            for (int i = 0; i < 4; ++i)
+                pl.corners[i] = {(double)b.x0 + r.extraF[i * 2] * bw, (double)b.y0 + r.extraF[i * 2 + 1] * bh};
+            if (pl.check(b.x0 + bw * 0.5, b.y0 + bh * 0.5) != FX_VP_INVALID) {
+                const FxVpScene sc = FxVpScene::create(pl.normalized(), b.x0 + bw * 0.5, b.y0 + bh * 0.5, std::max(bw, bh));
+                std::vector<std::array<double, 2>> pts;
+                for (size_t i = 8; i + 1 < r.extraF.size(); i += 2)
+                    pts.push_back({(double)b.x0 + r.extraF[i] * bw, (double)b.y0 + r.extraF[i + 1] * bh});
+                fxVpCloneStroke(sc, w, b.x0 + r.pf[0] * bw, b.y0 + r.pf[1] * bh, pts,
+                                std::max(1.0, (double)r.pf[4]),
+                                std::clamp((double)r.pf[5] / 100.0, 0.0, 0.99),
+                                std::clamp(r.pf[6] / 100.0f, 0.0f, 1.0f));
+            }
         }
         return true;
     }
@@ -1182,6 +1283,15 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
     }
     else if (id == "filter.liquify") {
         ch |= drawLiquifyDialogUI(r, doc);
+    }
+    else if (id == "filter.lensCorrection") {
+        ch |= drawLensCorrectionUI(r, doc);
+    }
+    else if (id == "filter.adaptiveWideAngle") {
+        ch |= drawWideAngleUI(r, doc);
+    }
+    else if (id == "filter.vanishingPoint") {
+        ch |= drawVanishingPointUI(r, doc);
     }
 
     return ch;

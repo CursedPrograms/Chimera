@@ -411,6 +411,89 @@ void packLiquifyStrokes(FilterRecord& r, const std::vector<FxLiquifyStroke>& str
 std::vector<FxLiquifyStroke> unpackLiquifyStrokes(const FilterRecord& r);
 bool drawLiquifyDialogUI(FilterRecord& r, const Doc& doc);
 
+// ---------- Group 11c: Lens Correction, Adaptive Wide Angle, Vanishing Point (filter_lens_geo.cpp) ----------
+// after PhotoCraft (crates/algo/src/lens.rs, wideangle.rs, vanishing.rs)
+enum FxLensEdgeMode { FX_LENS_EDGE_TRANSPARENT = 0, FX_LENS_EDGE_EXTENSION = 1, FX_LENS_EDGE_COLOR = 2 };
+
+struct FxLensProfile {
+    double k1 = 0, k2 = 0, p1 = 0, p2 = 0;
+    double vignette[3] = {0, 0, 0};
+    double caRed = 0, caBlue = 0;
+};
+
+struct FxLensCorrection {
+    bool useProfile = false;
+    double profileFocal35mm = 35.0;
+    bool correctDistortion = true;
+    bool correctVignette = true;
+    bool correctCa = true;
+    double distortion = 0.0;      // -100..100
+    double redCyan = 0.0;         // -100..100
+    double blueYellow = 0.0;      // -100..100
+    double vignetteAmount = 0.0;  // -100..100
+    double vignetteMidpoint = 50.0;
+    double vertical = 0.0;        // -100..100
+    double horizontal = 0.0;      // -100..100
+    double angle = 0.0;           // degrees
+    double scale = 100.0;         // 50..150
+    int edgeMode = FX_LENS_EDGE_TRANSPARENT;
+    float edgeColor[4] = {0, 0, 0, 1};
+};
+
+FxLensProfile fxLensGenericProfile(double focal35mm);
+double fxLensStraightenAngle(double ax, double ay, double bx, double by);
+double fxLensAutoScale(const FxLensCorrection& lc, FxBox frame);
+void fxLensCorrection(Work& w, FxBox frame, const FxLensCorrection& lc);
+bool drawLensCorrectionUI(FilterRecord& r, const Doc& doc);
+
+enum FxWideModel { FX_WIDE_AUTO = 0, FX_WIDE_FISHEYE = 1, FX_WIDE_PERSPECTIVE = 2, FX_WIDE_FULL_SPHERICAL = 3 };
+enum FxWideOrientation { FX_WIDE_FREE = 0, FX_WIDE_HORIZ = 1, FX_WIDE_VERT = 2 };
+
+struct FxWideConstraint { double ax = 0, ay = 0, bx = 0, by = 0; int orientation = FX_WIDE_FREE; };
+struct FxWideAngle {
+    int model = FX_WIDE_AUTO;
+    double focalLength = 0.0;
+    double cropFactor = 1.0;
+    double scale = 100.0;
+    std::vector<FxWideConstraint> constraints;
+};
+struct FxWideCamera {
+    int model = FX_WIDE_PERSPECTIVE;
+    double f = 500.0, cx = 0, cy = 0, w = 1, h = 1;
+    FxWideCamera(const FxWideAngle& p, FxBox frame);
+    std::array<double, 3> ray(double x, double y) const;
+    bool pixel(const std::array<double, 3>& d, double& px, double& py) const;
+    std::vector<std::array<double, 2>> arc(double ax, double ay, double bx, double by, int n) const;
+};
+struct FxWideMesh {
+    int nx = 0, ny = 0;
+    std::vector<std::pair<std::array<double, 2>, std::array<double, 2>>> verts;
+    std::vector<std::vector<std::array<double, 2>>> curves;
+    double residual = 0.0;
+    std::array<double, 2> map(FxBox frame, double x, double y) const;
+};
+FxWideMesh fxWideAngleSolve(const FxWideAngle& p, FxBox frame);
+void fxWideAngleApply(Work& w, FxBox frame, const FxWideAngle& p);
+bool drawWideAngleUI(FilterRecord& r, const Doc& doc);
+
+enum FxVpCheck { FX_VP_VALID = 0, FX_VP_QUESTIONABLE = 1, FX_VP_INVALID = 2 };
+struct FxVpPlane {
+    std::array<std::array<double, 2>, 4> corners{};
+    bool focal(double cx, double cy, double& fOut) const;
+    int check(double cx, double cy) const;
+    FxVpPlane normalized() const;
+};
+struct FxVpScene {
+    std::vector<FxVpPlane> planes;
+    double focal = 500.0, cx = 0, cy = 0;
+    static FxVpScene create(const FxVpPlane& first, double cx, double cy, double fallbackFocal);
+    int tearOff(int from, int edge, double angleDeg, double depth);
+    int planeAt(double x, double y) const;
+};
+int fxVpCloneStroke(const FxVpScene& sc, Work& w, double srcX, double srcY,
+                    const std::vector<std::array<double, 2>>& points, double size, double hardness, float opacity);
+bool drawVanishingPointUI(FilterRecord& r, const Doc& doc);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);
