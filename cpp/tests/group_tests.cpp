@@ -7,6 +7,7 @@
 #include "lutfile.h"
 #include "vector_trace.h"
 #include "stylepresets.h"
+#include "contours.h"
 #include <cmath>
 #include "imgui_internal.h"
 
@@ -3560,6 +3561,61 @@ static bool stylePresetsFileAndGroupEdits() {
     if (!Styles::move(g, 2, 0, "Fresh Group", 0) || g.back().name != "Fresh Group" || g.back().items[0].name != "Glass") return false;
     return true;
 }
+// ---------- Contour Editor files and library, Scale Effects (after PhotoCraft crates/psd/src/shc.rs tests,
+// contour_lib_cmds.rs and image_cmds.rs scale_effects)
+static bool contourShcRoundTripsAndRejectsHostileInput() {
+    FxContour cone; cone.name = "Cone"; cone.xy = {0, 0, 128 / 255.0f, 1, 1, 0}; cone.corners = {0, 1, 0};
+    std::vector<uint8_t> bytes; std::string err;
+    if (!Contours::writeShc({cone}, bytes, err) || bytes.size() < 4 || memcmp(bytes.data(), "8BFS", 4) != 0) return false;
+    std::vector<FxContour> back;
+    if (!Contours::parseShc(bytes, back, err) || back.size() != 1 || back[0].name != "Cone" || back[0].xy.size() != 6) return false;
+    if (std::fabs(back[0].xy[2] - 128 / 255.0f) > 1e-6f || back[0].xy[3] != 1 || back[0].corners != std::vector<uint8_t>{0, 1, 0}) return false;
+    // version 1 contours: no continuity flags (all smooth), "OK"
+    const std::vector<uint8_t> v1 = {'8', 'B', 'F', 'S', 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 'O', 0, 'K', 0, 0, 0, 2,
+                                     0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255};
+    if (!Contours::parseShc(v1, back, err) || back[0].name != "OK" || back[0].corners != std::vector<uint8_t>{0, 0} || back[0].xy[2] != 1) return false;
+    // every truncation fails, as do a bad signature and an absurd count
+    for (size_t cut = 0; cut < bytes.size(); ++cut)
+        if (Contours::parseShc(std::vector<uint8_t>(bytes.begin(), bytes.begin() + cut), back, err)) return false;
+    if (Contours::parseShc({'8', 'B', 'F', 'X', 0, 1, 0, 0, 0, 0}, back, err)) return false;
+    if (Contours::parseShc({'8', 'B', 'F', 'S', 0, 1, 255, 255, 255, 255}, back, err)) return false;
+    FxContour many; many.name = "x"; for (size_t i = 0; i <= Contours::SHC_MAX_POINTS; ++i) { many.xy.push_back(0); many.xy.push_back(0); }
+    if (Contours::writeShc({many}, bytes, err)) return false;
+    // names: a long one is capped without losing the next contour; non-ASCII survives
+    FxContour longName = cone; longName.name = std::string(Contours::SHC_MAX_NAME_UNITS * 2, 'b');
+    FxContour next = cone; next.name = "N\xC3\xA4" "chste \xF0\x9F\x98\x80";
+    if (!Contours::writeShc({longName, next}, bytes, err) || !Contours::parseShc(bytes, back, err) || back.size() != 2) return false;
+    return back[0].name.size() == Contours::SHC_MAX_NAME_UNITS && back[1].name == next.name;
+}
+static bool contourLibraryNamesAndFile() {
+    std::vector<FxContour> lib;
+    FxContour cone; cone.xy = {0, 0, 0.5f, 1, 1, 0}; cone.corners = {0, 1, 0};
+    // a user contour never takes a standard contour's name, nor another user contour's
+    if (Contours::add(lib, cone, "Cone") != "Cone 2" || Contours::add(lib, cone, "Mine") != "Mine" || Contours::add(lib, cone, "Mine") != "Mine 2") return false;
+    if (Contours::add(lib, FxContour{}, "  ") != "Contour 4" || lib.back().xy.size() != 4) return false;   // Linear is stored as its curve
+    if (!Contours::isStandardName("Linear") || Contours::isStandardName("Mine")) return false;
+    const std::vector<FxContour> back = Contours::loadLibrary(Contours::saveLibrary(lib));
+    if (back.size() != lib.size()) return false;
+    for (size_t i = 0; i < lib.size(); ++i) if (back[i].name != lib[i].name || back[i].xy != lib[i].xy || back[i].corners != lib[i].corners) return false;
+    // unusable entries are skipped, never refused
+    if (Contours::loadLibrary("chimera-contours 1\nOne 0,0,0\nBad x\nTwo 0,0,0 1,1,1\n").size() != 1) return false;
+    return Contours::loadLibrary("garbage").empty() && Contours::editable(FxContour{}).xy == std::vector<float>{0, 0, 1, 1};
+}
+static bool scaleEffectsSizesDistancesAndPatterns() {
+    std::vector<LayerEffect> fx = {defaultEffect(FX_DROP_SHADOW), defaultEffect(FX_OUTER_GLOW), defaultEffect(FX_STROKE), defaultEffect(FX_SATIN),
+                                   defaultEffect(FX_BEVEL), defaultEffect(FX_PATTERN_OVERLAY), defaultEffect(FX_COLOR_OVERLAY)};
+    fx[4].soften = 2; fx[4].hasTexture = true; fx[4].patternScale = 0.5f;
+    fx[5].patternScale = 0.02f;
+    fx[2].paint = FXP_PATTERN; fx[2].patternScale = 8;
+    const std::string colourBefore = fx[6].save();
+    Contours::scaleEffects(fx, 0.25f);
+    if (fx[0].distance != 1.25f || fx[0].size != 1.25f || fx[1].size != 1.25f || fx[2].size != 0.25f) return false;
+    if (fx[3].distance != 2.75f || fx[3].size != 3.5f || fx[4].size != 1.25f || fx[4].soften != 0.5f || fx[4].patternScale != 0.125f) return false;
+    // pattern scales stay within 1..1000 %: 2 % at a quarter is 1 %, not 0.5 %
+    if (fx[5].patternScale != 0.01f || fx[6].save() != colourBefore) return false;
+    Contours::scaleEffects(fx, 10);
+    return fx[2].patternScale == 10 && fx[0].distance == 12.5f;
+}
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -3743,6 +3799,9 @@ int runSelfTests() {
         {"styles apply, add, clear, New Style from a layer, swatches", stylePresetsApplyAddClearAndNewFromLayer},
         {"styles carry blending options, an Opacity on its own", stylePresetBlendingOptions},
         {"styles file round trip, unique names, rename and move", stylePresetsFileAndGroupEdits},
+        {"contour .shc files round trip, version 1, hostile input, long names", contourShcRoundTripsAndRejectsHostileInput},
+        {"user contours: unique names, Linear as a curve, the library file", contourLibraryNamesAndFile},
+        {"Scale Effects: sizes, distances, pattern scales kept in range", scaleEffectsSizesDistancesAndPatterns},
     };
     int total = (int)(sizeof(tests) / sizeof(tests[0]));
     int failed = 0;

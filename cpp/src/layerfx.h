@@ -28,6 +28,8 @@ struct FxContour {
 // The contour presets of Photoshop's Contour Picker (PhotoCraft's set)
 int fxContourPresetCount();
 FxContour fxContourPreset(int i);
+std::vector<float> fxContourTable(const FxContour& c);   // the curve as a table (empty: Linear)
+float fxTableAt(const std::vector<float>& l, float v);
 
 // A gradient: colour stops (position, r, g, b) and opacity stops (position, alpha; empty = opaque)
 enum { FXG_LINEAR, FXG_RADIAL, FXG_ANGLE, FXG_REFLECTED, FXG_DIAMOND };

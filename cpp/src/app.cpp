@@ -25,6 +25,7 @@
 #include "vector_trace.h"
 #include "merge.h"
 #include "stylepresets.h"
+#include "contours.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -1000,7 +1001,7 @@ static void openDlg(int d) {
     memset(p, 0, sizeof p); memset(pb, 0, sizeof pb); memset(pi, 0, sizeof pi);
     switch (d) {
     case D_NEW: pi[0] = 1920; pi[1] = 1080; pb[0] = true; break;
-    case D_IMGSIZE: pi[0] = doc.w; pi[1] = doc.h; pb[0] = true; break;
+    case D_IMGSIZE: pi[0] = doc.w; pi[1] = doc.h; pb[0] = true; pb[1] = true; break;
     case D_CANVAS: pi[0] = doc.w; pi[1] = doc.h; pi[2] = 1; pi[3] = 1; break;
     case D_GAUSS: p[0] = 4; break;
     case D_BOX: p[0] = 6; break;
@@ -1520,6 +1521,8 @@ static void drawDialog() {
         if (ImGui::InputInt("Height", &pi[1]) && pb[0]) pi[0] = std::max(1, (int)std::lround((double)pi[1] * doc.w / doc.h));
         (void)ow;
         ImGui::Checkbox("Keep proportions", &pb[0]);
+        ImGui::Checkbox("Scale Styles", &pb[1]);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Scale the layer effects with the pixels");
         ImGui::TextDisabled("Every layer and mask is resampled (bicubic).");
         break;
     }
@@ -1732,7 +1735,13 @@ static void drawDialog() {
         scriptOk = false;
         switch (dlg) {
         case D_NEW: if (pi[0] > 0 && pi[1] > 0 && pi[0] <= 16384 && pi[1] <= 16384) { newTab(); doc = newDoc(pi[0], pi[1], pb[0]); fresh(); setTitle(); } break;
-        case D_IMGSIZE: if (pi[0] > 0 && pi[1] > 0 && pi[0] <= 16384 && pi[1] <= 16384) { remember("Image Size"); resizeImage(doc, pi[0], pi[1]); changed(); selChanged(); fitNext = true; } break;
+        case D_IMGSIZE: if (pi[0] > 0 && pi[1] > 0 && pi[0] <= 16384 && pi[1] <= 16384) {
+            remember("Image Size");
+            // after PhotoCraft image_cmds.rs resample_doc_with_styles: effects scale by the mean of the two factors
+            const float k = (float)(((double)pi[0] / std::max(1, doc.w) + (double)pi[1] / std::max(1, doc.h)) / 2);
+            resizeImage(doc, pi[0], pi[1]);
+            if (pb[1] && k != 1) for (Layer& sl : doc.layers) Contours::scaleEffects(sl.effects, k);
+            changed(); selChanged(); fitNext = true; } break;
         case D_CANVAS: if (pi[0] > 0 && pi[1] > 0 && pi[0] <= 16384 && pi[1] <= 16384) { remember("Canvas Size"); resizeCanvas(doc, pi[0], pi[1], pi[2], pi[3]); changed(); selChanged(); fitNext = true; } break;
         case D_FEATHER: remember("Feather"); featherSel(doc, p[0]); selChanged(); break;
         case D_GROW: remember(pi[0] > 0 ? "Grow" : "Shrink"); if (pi[0] > 0) selExpand(doc, (float)pi[0]); else selContract(doc, (float)-pi[0]); selChanged(); break;
@@ -8931,18 +8940,248 @@ static bool lsPercent(const char* label, float* v, float lo = 0, float hi = 100)
 }
 static bool lsPixels(const char* label, float* v, float lo, float hi) { ImGui::SetNextItemWidth(220); return sliderF(label, v, lo, hi, "%.0f px"); }
 static bool lsColour(const char* id, float* rgb) { return ImGui::ColorEdit3(id, rgb, ImGuiColorEditFlags_NoInputs); }
+// ---------- the Contour Editor, after PhotoCraft (crates/ui-egui/src/dialogs/layer_style/contour.rs) and the user
+// contour library (engine contour_lib_cmds.rs): the curve as points on a 0..100 % grid, Input / Output, Corner,
+// Load / Save (.shc) and New (adds it to the library, listed after the standard contours)
+static std::vector<FxContour> userContours; static bool userContoursLoaded = false;
+static std::filesystem::path contoursFile() { return (prefs.empty() ? std::filesystem::current_path() : std::filesystem::u8path(prefs)) / "contours.txt"; }
+static bool contoursScratch = false;   // scripts: keep the user's library file as it is
+static void loadUserContours() {
+    userContoursLoaded = true;
+    std::ifstream f(contoursFile(), std::ios::binary);
+    if (!f) return;
+    std::stringstream ss; ss << f.rdbuf();
+    userContours = Contours::loadLibrary(ss.str());
+}
+static void saveUserContours() {
+    if (contoursScratch) return;
+    std::ofstream f(contoursFile(), std::ios::binary);
+    if (f) f << Contours::saveLibrary(userContours);
+}
+static std::vector<uint8_t> readBytes(const std::string& path) {
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+static bool writeBytes(const std::string& path, const std::vector<uint8_t>& b) {
+    std::ofstream f(std::filesystem::u8path(path), std::ios::binary);
+    return f && f.write((const char*)b.data(), (std::streamsize)b.size());
+}
+// draws contour c in [a, b]: the field, the curve, a border
+static void drawContour(ImDrawList* dl, ImVec2 a, ImVec2 b, const FxContour& c, bool grid) {
+    dl->AddRectFilled(a, b, IM_COL32(30, 30, 30, 255));
+    const float w = b.x - a.x, h = b.y - a.y;
+    if (grid)
+        for (int i = 1; i < 4; ++i) {
+            dl->AddLine(ImVec2(a.x + w * i / 4, a.y), ImVec2(a.x + w * i / 4, b.y), IM_COL32(70, 70, 70, 255));
+            dl->AddLine(ImVec2(a.x, a.y + h * i / 4), ImVec2(b.x, a.y + h * i / 4), IM_COL32(70, 70, 70, 255));
+        }
+    const std::vector<float> lut = fxContourTable(c);
+    std::vector<ImVec2> line;
+    const int n = std::max(2, (int)w);
+    for (int k = 0; k <= n; ++k) {
+        const float x = (float)k / n, y = lut.empty() ? x : fxTableAt(lut, x);
+        line.push_back(ImVec2(a.x + x * w, b.y - std::clamp(y, 0.0f, 1.0f) * h));
+    }
+    dl->AddPolyline(line.data(), (int)line.size(), IM_COL32(225, 225, 225, 255), 0, grid ? 1.5f : 1.0f);
+    dl->AddRect(a, b, IM_COL32(90, 90, 90, 255));
+}
+static FxContour* ceTarget = nullptr;
+static bool ceAutoOpen = false;   // scripts: open the editor on the first contour row drawn
+static FxContour ceOriginal, ceEdit;
+static int ceSel = -1; static bool ceDrag = false, ceNaming = false;
+static char ceName[128];
+static void ceStore() {
+    // editing a standard contour makes a "Custom" one, so a saved file doesn't call the edit by the preset's name
+    if (Contours::isStandardName(ceEdit.name)) ceEdit.name = "Custom";
+    *ceTarget = ceEdit;
+}
+static int ceInsert(float x, float y) {
+    size_t i = 0;
+    while (i * 2 < ceEdit.xy.size() && ceEdit.xy[i * 2] < x) ++i;
+    ceEdit.xy.insert(ceEdit.xy.begin() + i * 2, {x, y});
+    ceEdit.corners.insert(ceEdit.corners.begin() + i, 0);
+    return (int)i;
+}
+static void ceRemove(int i) {
+    if (ceEdit.xy.size() <= 4 || i < 0 || i * 2 >= (int)ceEdit.xy.size()) return;
+    ceEdit.xy.erase(ceEdit.xy.begin() + i * 2, ceEdit.xy.begin() + i * 2 + 2);
+    ceEdit.corners.erase(ceEdit.corners.begin() + i);
+    ceSel = -1;
+}
+static bool contourEditor() {
+    bool ed = false;
+    if (!ImGui::BeginPopupModal("Contour Editor", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return false;
+    if (!ceTarget) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return false; }
+    ImGui::BeginGroup();
+    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Preset:"); ImGui::SameLine();
+    ImGui::SetNextItemWidth(190);
+    if (ImGui::BeginCombo("##cepreset", ceEdit.name.c_str())) {
+        for (int i = 0; i < fxContourPresetCount(); ++i) {
+            const FxContour p = fxContourPreset(i);
+            if (ImGui::Selectable(p.name.c_str(), p.name == ceEdit.name)) { ceEdit = Contours::editable(p); *ceTarget = p; ceSel = -1; ed = true; }
+        }
+        for (const FxContour& u : userContours) if (ImGui::Selectable(u.name.c_str(), u.name == ceEdit.name)) { ceEdit = Contours::editable(u); *ceTarget = u; ceSel = -1; ed = true; }
+        ImGui::EndCombo();
+    }
+    const float side = 220;
+    const ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + side, a.y + side);
+    ImGui::InvisibleButton("##cegraph", ImVec2(side, side));
+    const bool hovered = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 m = ImGui::GetIO().MousePos;
+    auto ptAt = [&](int i) { return ImVec2(a.x + ceEdit.xy[i * 2] * side, b.y - ceEdit.xy[i * 2 + 1] * side); };
+    const int n = (int)ceEdit.xy.size() / 2;
+    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        int hit = -1;
+        for (int i = 0; i < n; ++i) { const ImVec2 p = ptAt(i); if (std::fabs(p.x - m.x) <= 6 && std::fabs(p.y - m.y) <= 6) hit = i; }
+        if (hit < 0) {   // a click on the curve's field adds a point there
+            hit = ceInsert(std::clamp((m.x - a.x) / side, 0.0f, 1.0f), std::clamp((b.y - m.y) / side, 0.0f, 1.0f));
+            ceStore(); ed = true;
+        }
+        ceSel = hit; ceDrag = true;
+    }
+    if (ceDrag && ImGui::IsMouseDown(ImGuiMouseButton_Left) && ceSel >= 0 && ceSel < (int)ceEdit.xy.size() / 2) {
+        const int cnt = (int)ceEdit.xy.size() / 2;
+        // dragged well off the graph: a middle point goes (Photoshop's Curves)
+        if (cnt > 2 && ceSel > 0 && ceSel < cnt - 1 && (m.x < a.x - 20 || m.x > b.x + 20 || m.y < a.y - 20 || m.y > b.y + 20)) { ceRemove(ceSel); ceDrag = false; ceStore(); ed = true; }
+        else {
+            const float lo = ceSel > 0 ? ceEdit.xy[(ceSel - 1) * 2] + 1.0f / 255 : 0.0f, hi = ceSel < cnt - 1 ? ceEdit.xy[(ceSel + 1) * 2] - 1.0f / 255 : 1.0f;
+            const float x = std::clamp((m.x - a.x) / side, std::min(lo, hi), std::max(lo, hi)), y = std::clamp((b.y - m.y) / side, 0.0f, 1.0f);
+            if (x != ceEdit.xy[ceSel * 2] || y != ceEdit.xy[ceSel * 2 + 1]) { ceEdit.xy[ceSel * 2] = x; ceEdit.xy[ceSel * 2 + 1] = y; ceStore(); ed = true; }
+        }
+    }
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) ceDrag = false;
+    if (ceSel >= 0 && !ceNaming && (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace))) { ceRemove(ceSel); ceStore(); ed = true; }
+    drawContour(dl, a, b, ceEdit, true);
+    for (int i = 0; i < (int)ceEdit.xy.size() / 2; ++i) {
+        const ImVec2 p = ptAt(i);
+        const bool corner = i < (int)ceEdit.corners.size() && ceEdit.corners[i];
+        if (i == ceSel) dl->AddRectFilled(ImVec2(p.x - 3.5f, p.y - 3.5f), ImVec2(p.x + 3.5f, p.y + 3.5f), IM_COL32(225, 225, 225, 255));
+        else if (corner) dl->AddRect(ImVec2(p.x - 3.5f, p.y - 3.5f), ImVec2(p.x + 3.5f, p.y + 3.5f), IM_COL32(225, 225, 225, 255));
+        else dl->AddCircle(p, 3.5f, IM_COL32(225, 225, 225, 255));
+    }
+    if (ceNaming) {
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Name:"); ImGui::SameLine();
+        ImGui::SetNextItemWidth(150);
+        const bool enter = ImGui::InputText("##cename", ceName, sizeof ceName, ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        if (enter || ImGui::Button("OK##name")) {
+            const std::string stored = Contours::add(userContours, ceEdit, ceName);
+            if (stored.empty()) say("The contour library is full");
+            else { saveUserContours(); ceEdit.name = stored; *ceTarget = ceEdit; ed = true; say("New contour: " + stored); }
+            ceNaming = false;
+        }
+    }
+    // Input / Output in percent and Corner, for the selected point
+    const bool has = ceSel >= 0 && ceSel < (int)ceEdit.xy.size() / 2;
+    float vi = has ? std::round(ceEdit.xy[ceSel * 2] * 100) : 0, vo = has ? std::round(ceEdit.xy[ceSel * 2 + 1] * 100) : 0;
+    ImGui::BeginDisabled(!has);
+    ImGui::SetNextItemWidth(70);
+    const bool ci = ImGui::DragFloat("Input##ce", &vi, 0.5f, 0, 100, "%.0f %%");
+    ImGui::SameLine(); ImGui::SetNextItemWidth(70);
+    const bool co = ImGui::DragFloat("Output##ce", &vo, 0.5f, 0, 100, "%.0f %%");
+    if (has && (ci || co)) {
+        const int cnt = (int)ceEdit.xy.size() / 2;
+        const float lo = ceSel > 0 ? ceEdit.xy[(ceSel - 1) * 2] + 1.0f / 255 : 0.0f, hi = ceSel < cnt - 1 ? ceEdit.xy[(ceSel + 1) * 2] - 1.0f / 255 : 1.0f;
+        ceEdit.xy[ceSel * 2] = std::clamp(vi / 100, std::min(lo, hi), std::max(lo, hi)); ceEdit.xy[ceSel * 2 + 1] = std::clamp(vo / 100, 0.0f, 1.0f);
+        ceStore(); ed = true;
+    }
+    ImGui::SameLine();
+    bool corner = has && ceSel < (int)ceEdit.corners.size() && ceEdit.corners[ceSel];
+    if (ImGui::Checkbox("Corner", &corner) && has) { ceEdit.corners[ceSel] = corner ? 1 : 0; ceStore(); ed = true; }
+    ImGui::EndDisabled();
+    ImGui::EndGroup();
+    ImGui::SameLine(0, 12);
+    ImGui::BeginGroup();
+    bool close = false, keep = false;
+    if (ImGui::Button("OK", ImVec2(84, 0)) || (!ceNaming && ImGui::IsKeyPressed(ImGuiKey_Enter))) close = keep = true;
+    if (ImGui::Button("Cancel", ImVec2(84, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) close = true;
+    ImGui::Dummy(ImVec2(0, 8));
+    if (ImGui::Button("Load...", ImVec2(84, 0))) {
+        const std::string path = fileDialog(false, "Contours (*.shc)|*.shc|", "shc", "");
+        if (!path.empty()) {
+            std::vector<FxContour> list; std::string err;
+            if (!Contours::parseShc(readBytes(path), list, err)) say(err);
+            else if (list.empty()) say("No contours in that file");
+            else {
+                FxContour c = list[0];
+                if (c.xy.size() < 4) say("That contour has too few points");
+                else { ceEdit = Contours::editable(c); *ceTarget = ceEdit; ceSel = -1; ed = true; }
+            }
+        }
+    }
+    if (ImGui::Button("Save...", ImVec2(84, 0))) {
+        const std::string path = fileDialog(true, "Contours (*.shc)|*.shc|", "shc", ceEdit.name + ".shc");
+        std::vector<uint8_t> bytes; std::string err;
+        if (!path.empty()) { if (!Contours::writeShc({ceEdit}, bytes, err) || !writeBytes(path, bytes)) say(err.empty() ? "Could not save the contour" : err); }
+    }
+    if (ImGui::Button("New...", ImVec2(84, 0)) && !ceNaming) {   // Photoshop asks for the new contour's name; "Contour N" is its suggestion
+        if (!userContoursLoaded) loadUserContours();
+        snprintf(ceName, sizeof ceName, "Contour %d", (int)userContours.size() + 1); ceNaming = true;
+    }
+    ImGui::EndGroup();
+    if (close) {
+        if (!keep) { *ceTarget = ceOriginal; ed = true; }
+        ceTarget = nullptr; ceNaming = false; ceSel = -1;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+    return ed;
+}
 static bool lsContour(const char* label, FxContour* c) {
+    if (!userContoursLoaded) loadUserContours();
     bool picked = false;
     ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label, strstr(label, "##")); ImGui::SameLine(0, 5);
-    ImGui::SetNextItemWidth(220);
     ImGui::PushID(label);
+    // the thumbnail opens the Contour Editor on this contour
+    const ImVec2 t = ImGui::GetCursorScreenPos();
+    if (ImGui::InvisibleButton("##thumb", ImVec2(24, 24)) || ceAutoOpen) {
+        ceAutoOpen = false;
+        ceTarget = c; ceOriginal = *c; ceEdit = Contours::editable(*c); ceSel = -1; ceNaming = false;
+        ImGui::OpenPopup("Contour Editor");
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click to edit the contour");
+    drawContour(ImGui::GetWindowDrawList(), t, ImVec2(t.x + 24, t.y + 24), *c, false);
+    ImGui::SameLine(0, 4);
+    ImGui::SetNextItemWidth(192);
     if (ImGui::BeginCombo("##contour", c->name.c_str())) {
         for (int i = 0; i < fxContourPresetCount(); ++i) {
             const FxContour p = fxContourPreset(i);
             if (ImGui::Selectable(p.name.c_str(), p.name == c->name)) { *c = p; picked = true; }
         }
+        // the user's own contours follow the standard ones (Contour Editor > New...)
+        if (!userContours.empty()) ImGui::Separator();
+        int drop = -1;
+        for (int i = 0; i < (int)userContours.size(); ++i) {
+            ImGui::PushID(i);
+            if (ImGui::Selectable(userContours[i].name.c_str(), userContours[i].name == c->name)) { *c = userContours[i]; picked = true; }
+            if (ImGui::BeginPopupContextItem("user")) { if (ImGui::MenuItem("Delete Contour")) drop = i; ImGui::EndPopup(); }
+            ImGui::PopID();
+        }
+        if (drop >= 0) { userContours.erase(userContours.begin() + drop); saveUserContours(); }
+        ImGui::Separator();
+        auto loadFile = [](bool replace) {
+            const std::string path = fileDialog(false, "Contours (*.shc)|*.shc|", "shc", "");
+            if (path.empty()) return;
+            std::vector<FxContour> list; std::string err;
+            if (!Contours::parseShc(readBytes(path), list, err)) { say(err); return; }
+            if (replace) userContours.clear();
+            int added = 0;
+            for (const FxContour& k : list)
+                if (k.xy.size() >= 4 && k.xy.size() <= 128 && !Contours::add(userContours, k, k.name.empty() ? "Contour" : k.name).empty()) ++added;
+            saveUserContours();
+            say(std::to_string(added) + (added == 1 ? " contour loaded" : " contours loaded"));
+        };
+        if (ImGui::Selectable("Load Contours...")) loadFile(false);
+        if (ImGui::Selectable("Replace Contours...")) loadFile(true);
+        if (!userContours.empty() && ImGui::Selectable("Save Contours...")) {
+            const std::string path = fileDialog(true, "Contours (*.shc)|*.shc|", "shc", "Contours.shc");
+            std::vector<uint8_t> bytes; std::string err;
+            if (!path.empty() && (!Contours::writeShc(userContours, bytes, err) || !writeBytes(path, bytes))) say(err.empty() ? "Could not save the contours" : err);
+        }
         ImGui::EndCombo();
     }
+    picked |= contourEditor();
     ImGui::PopID();
     return picked;
 }
@@ -9489,6 +9728,26 @@ static void stylesPanel() {
         ImGui::EndPopup();
     }
     ImGui::End();
+}
+// Layer > Layer Style > Scale Effects, after PhotoCraft (layer_menu_cmds.rs scale_effects: 1..1000 %), previewed live
+static bool seAsk = false; static int seLayer = -1; static float seScale = 100; static std::vector<LayerEffect> seBefore;
+static void drawScaleEffects() {
+    if (seAsk) { seAsk = false; ImGui::OpenPopup("Scale Layer Effects"); }
+    if (!ImGui::BeginPopupModal("Scale Layer Effects", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    if (seLayer < 0 || seLayer >= (int)doc.layers.size()) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return; }
+    Layer& l = doc.layers[seLayer];
+    ImGui::SetNextItemWidth(260);
+    if (sliderF("Scale", &seScale, 1, 1000, "%.0f %%", ImGuiSliderFlags_Logarithmic)) {
+        l.effects = seBefore; Contours::scaleEffects(l.effects, seScale / 100); changed();
+    }
+    ImGui::TextDisabled("Sizes, distances and pattern scales of every effect");
+    if (ImGui::Button("OK", ImVec2(100, 0)) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+        if (seScale == 100) forgetLastStep();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(100, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) { l.effects = seBefore; forgetLastStep(); changed(); ImGui::CloseCurrentPopup(); }
+    ImGui::EndPopup();
 }
 static void drawLayerStyle() {
     syncFxPatterns();
@@ -12318,6 +12577,7 @@ static void menus() {
             }
             ImGui::Separator();
             if (item("Global Light...")) openLayerStyle(-1);
+            if (item("Scale Effects...", nullptr, !L.effects.empty())) { remember("Scale Effects"); seLayer = doc.active; seBefore = L.effects; seScale = 100; seAsk = true; }
             if (item(L.effectsOn ? "Hide All Effects" : "Show All Effects", nullptr, !L.effects.empty())) { remember("Show Effects"); L.effectsOn = !L.effectsOn; changed(); }
             if (item("Rasterize Layer Style", nullptr, layerHasEffects(L))) { remember("Rasterize Layer Style"); rasterizeLayerStyle(doc, L); changed(); }
             ImGui::EndMenu();
@@ -13033,6 +13293,7 @@ void frame() {
     drawStyle();
     drawWarpText();
     drawLayerStyle();
+    drawScaleEffects();
     layerCompsPanel();
     stylesPanel();
     drawMergeDialogs();
@@ -14064,7 +14325,7 @@ void script(const std::string& what) {
         changed();
         return;
     }
-    if (what == "layer-style" || what == "layer-style-dialog" || what == "layer-style-blending" || what == "layer-comps") {
+    if (what == "layer-style" || what == "layer-style-dialog" || what == "contour-editor" || what == "layer-style-blending" || what == "layer-comps") {
         // after PhotoCraft's layer style dialog: four shapes over a mid grey, each with a different stack (drop shadow +
         // inner bevel, outer glow + stroke, gradient overlay + satin + inner shadow, emboss + pattern overlay), saved and
         // read back; -dialog opens Layer Style on the first with Bevel & Emboss picked
@@ -14109,6 +14370,14 @@ void script(const std::string& what) {
         const bool shadow = under[0] < 120;
         fprintf(stderr, "layer-style: %s; saved=%d same settings=%d same pixels=%d shadow=%d\n", saved && same && pixels && shadow ? "passed" : "failed", saved, same, pixels, shadow);
         if (what == "layer-style-dialog") { doc.active = 1; openLayerStyle(FX_BEVEL); }
+        if (what == "contour-editor") {   // the star's Outer Glow with a Ring - Double contour, edited: a corner point added
+            contoursScratch = true;
+            doc.active = 2;
+            LayerEffect& g = doc.layers[2].effects[0];
+            for (int i = 0; i < fxContourPresetCount(); ++i) if (fxContourPreset(i).name == "Ring - Double") g.contour = fxContourPreset(i);
+            openLayerStyle(FX_OUTER_GLOW); ceAutoOpen = true;
+            fprintf(stderr, "contour-editor: %s; glow contour %s\n", g.contour.name == "Ring - Double" ? "opened" : "failed", g.contour.name.c_str());
+        }
         if (what == "layer-comps") {   // two comps: everything shown, then the star hidden and the box moved; the panel open
             newLayerComp(doc, "All shapes", true, true, true);
             doc.layers[2].visible = false; doc.layers[1].x += 120; doc.layers[1].effectsOn = false; renderFill(doc, doc.layers[1]);

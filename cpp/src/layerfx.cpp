@@ -1536,3 +1536,7 @@ bool compositesOverBackdrop() {
            back.gloss.corners == e.gloss.corners && back.gradient.stops.size() == 12 && !back.load("fx1 kind=99");
 }
 }  // namespace LayerFxTests
+
+// for the Contour Editor: the curve table and its lookup, outside the renderer
+std::vector<float> fxContourTable(const FxContour& c) { return contourLut(c); }
+float fxTableAt(const std::vector<float>& l, float v) { return lutAt(l, v); }

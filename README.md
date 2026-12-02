@@ -214,6 +214,9 @@ Mimic is installed, or in a Mimic folder nearby; otherwise use **Filter > Mimic 
   File > Automate > **Photomerge** for panoramas and **Merge to HDR Pro** (ghost removal and tone mapping); and
   **Stack Mode** (Median, Mean, Maximum, Range... 12 modes), so a median of several shots removes people walking
   through the scene. File > Scripts > Statistics does it from files.
+- **Contour Editor:** click a contour thumbnail in Layer Style to shape the curve (add, drag, delete points, Input /
+  Output, Corner); New saves it to your contours, Load / Save / Replace use Photoshop .shc files. **Scale Effects**
+  (Layer > Layer Style) resizes every effect, and Image Size scales styles with the pixels.
 - **Styles** (View > Styles): layer style presets as swatches in groups (Basics, Text Effects, Buttons); click to
   apply to the selected layers, Shift-click to add, Clear Style; New Style saves a layer's effects and blending (also
   from the Layer Style dialog); rename, move, delete, groups, restore or append the defaults.
