@@ -2274,7 +2274,7 @@ struct EdParser {
         }
         return s;
     }
-    bool parseVal(EdVal& out, int depth) {
+    bool parseVal(EdVal& out, int depth, bool allowPartial = false) {
         if (depth > 64) return false;
         ws();
         if (i >= n) return false;
@@ -2284,11 +2284,16 @@ struct EdParser {
             out.kind = EdVal::Dict;
             for (;;) {
                 ws();
+                if (i >= n) return allowPartial;
                 if (i + 1 < n && b[i] == '>' && b[i + 1] == '>') { i += 2; return true; }
-                if (i >= n || b[i] != '/') return false;
+                if (b[i] != '/') return allowPartial && !out.dict.empty();
                 std::string k = readName();
                 EdVal v;
-                if (!parseVal(v, depth + 1)) return false;
+                if (!parseVal(v, depth + 1, allowPartial)) {
+                    if (allowPartial && !k.empty() && v.kind == EdVal::Dict && !v.dict.empty())
+                        out.dict.emplace_back(std::move(k), std::move(v));
+                    return allowPartial && !out.dict.empty();
+                }
                 out.dict.emplace_back(std::move(k), std::move(v));
             }
         }
@@ -2297,10 +2302,10 @@ struct EdParser {
             out.kind = EdVal::Array;
             for (;;) {
                 ws();
-                if (i >= n) return false;
+                if (i >= n) return allowPartial;
                 if (b[i] == ']') { ++i; return true; }
                 EdVal v;
-                if (!parseVal(v, depth + 1)) return false;
+                if (!parseVal(v, depth + 1, allowPartial)) return allowPartial && !out.arr.empty();
                 out.arr.push_back(std::move(v));
             }
         }
@@ -2319,7 +2324,14 @@ struct EdParser {
                         case 'b': raw.push_back('\b'); break;
                         case 'f': raw.push_back('\f'); break;
                         case '(': case ')': case '\\': raw.push_back(esc); break;
-                        default: raw.push_back(esc); break;
+                        default:
+                            if (esc >= '0' && esc <= '7') {
+                                int val = esc - '0';
+                                for (int k = 0; k < 2 && i < n && b[i] >= '0' && b[i] <= '7'; ++k)
+                                    val = val * 8 + (b[i++] - '0');
+                                raw.push_back(uint8_t(val & 0xFF));
+                            } else raw.push_back(esc);
+                            break;
                     }
                 } else if (ch == '(') {
                     ++parens;
@@ -2331,7 +2343,7 @@ struct EdParser {
                     raw.push_back(ch);
                 }
             }
-            if (parens != 0) return false;
+            if (parens != 0 && !allowPartial) return false;
             out.kind = EdVal::Str;
             if (raw.size() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
                 std::vector<uint16_t> units;
@@ -2349,7 +2361,7 @@ struct EdParser {
             out.str = readName();
             return true;
         }
-        // Token: true, false, or number
+        // Token: true, false, nan/inf, or number
         const size_t start = i;
         while (i < n) {
             const uint8_t ch = b[i];
@@ -2360,6 +2372,17 @@ struct EdParser {
         if (tok == "true") { out.kind = EdVal::Bool; out.b = true; return true; }
         if (tok == "false") { out.kind = EdVal::Bool; out.b = false; return true; }
         if (tok.empty()) return false;
+        std::string lo = tok;
+        for (char& ch : lo) ch = char(std::tolower((unsigned char)ch));
+        if (lo == "nan" || lo == "-nan" || lo == "+nan") {
+            out.kind = EdVal::Real; out.dbl = std::numeric_limits<double>::quiet_NaN(); return true;
+        }
+        if (lo == "inf" || lo == "+inf" || lo == "infinity" || lo == "+infinity") {
+            out.kind = EdVal::Real; out.dbl = std::numeric_limits<double>::infinity(); return true;
+        }
+        if (lo == "-inf" || lo == "-infinity") {
+            out.kind = EdVal::Real; out.dbl = -std::numeric_limits<double>::infinity(); return true;
+        }
         const bool isFloat = (tok.find('.') != std::string::npos || tok.find('e') != std::string::npos || tok.find('E') != std::string::npos);
         char* endp = nullptr;
         if (isFloat) {
@@ -2372,6 +2395,256 @@ struct EdParser {
         return endp != tok.c_str();
     }
 };
+
+static bool edParseTxt2(const uint8_t* data, size_t len, EdVal& out) {
+    if (!data || !len) return false;
+    std::vector<uint8_t> wrapped;
+    wrapped.reserve(len + 4);
+    wrapped.push_back('<'); wrapped.push_back('<');
+    wrapped.insert(wrapped.end(), data, data + len);
+    wrapped.push_back('>'); wrapped.push_back('>');
+    EdParser ep{wrapped.data(), wrapped.size(), 0};
+    return ep.parseVal(out, 0, true) && out.kind == EdVal::Dict;
+}
+
+static std::vector<double> edArrF64(const EdVal* v, size_t cap = 65536) {
+    std::vector<double> out;
+    if (!v || v->kind != EdVal::Array) return out;
+    const size_t n = std::min(v->arr.size(), cap);
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (auto d = v->arr[i].asF64()) out.push_back(*d);
+    }
+    return out;
+}
+
+static bool descRect(const Descriptor& td, const char* key, double out[4]) {
+    const Descriptor* r = dDesc(td, key);
+    if (!r) return false;
+    auto num = [&](const char* k) -> std::optional<double> {
+        const Value* v = r->get(k);
+        if (!v) return std::nullopt;
+        if (v->kind == Value::Double && std::isfinite(v->dbl)) return v->dbl;
+        if (v->kind == Value::UnitFloat && std::isfinite(v->dbl)) return v->dbl;
+        if (v->kind == Value::Integer) return double(v->i32);
+        return std::nullopt;
+    };
+    auto l = num("Left"), t = num("Top "), rg = num("Rght"), b = num("Btom");
+    if (!l || !t || !rg || !b) return false;
+    if (!(*rg > *l && *b > *t)) return false;
+    out[0] = *l; out[1] = *t; out[2] = *rg; out[3] = *b;
+    return true;
+}
+
+static std::string normalizePsdText(std::string s) {
+    if (!s.empty() && s.back() == '\r') s.pop_back();
+    for (char& ch : s) if (ch == '\r') ch = '\n';
+    return s;
+}
+
+// after PhotoCraft (crates/text/src/psd/import.rs object_frame & layer_frame)
+static const EdVal* findTxt2Frame(const EdVal& txt2, const Descriptor& td, const std::string& layerText, bool namedFallback) {
+    const Value* idxVal = td.get("TextIndex");
+    if (!idxVal || idxVal->kind != Value::Integer || idxVal->i32 < 0) return nullptr;
+    const size_t index = size_t(idxVal->i32);
+    const EdVal* objs = txt2.path({"1", "1"});
+    if (!objs || objs->kind != EdVal::Array || index >= objs->arr.size()) return nullptr;
+    const EdVal& obj = objs->arr[index];
+    if (const EdVal* txtVal = obj.path({"0", "0"}); txtVal && txtVal->kind == EdVal::Str) {
+        if (!layerText.empty() && normalizePsdText(txtVal->str) != layerText) return nullptr;
+    }
+    int64_t frameIdx = -1;
+    if (const EdVal* strikes = obj.path({"1", "2"}); strikes && strikes->kind == EdVal::Array && !strikes->arr.empty()) {
+        if (const EdVal* parts = strikes->arr[0].get("6"); parts && parts->kind == EdVal::Array) {
+            for (const EdVal& part : parts->arr) {
+                if (const EdVal* f = part.get("10"); f && f->asI64()) { frameIdx = *f->asI64(); break; }
+            }
+        }
+    }
+    if (frameIdx < 0 && namedFallback) {
+        if (const EdVal* view = obj.path({"1", "0"}); view && view->kind == EdVal::Array && !view->arr.empty()) {
+            if (const EdVal* f = view->arr[0].get("0"); f && f->asI64()) frameIdx = *f->asI64();
+        }
+    }
+    if (frameIdx < 0) return nullptr;
+    const EdVal* frames = txt2.path({"0", "8", "0"});
+    if (!frames || frames->kind != EdVal::Array || size_t(frameIdx) >= frames->arr.size()) return nullptr;
+    return frames->arr[size_t(frameIdx)].get("0");
+}
+
+static int64_t txt2FrameKind(const EdVal* frame) {
+    if (!frame) return 0;
+    if (const EdVal* k = frame->path({"2", "0"}); k && k->asI64()) return *k->asI64();
+    return 0;
+}
+
+// after PhotoCraft (crates/text/src/psd_path.rs segments / read_shape)
+static bool parseTxt2FrameSegments(const EdVal& frame, std::vector<std::array<double, 8>>& segsOut, bool& closedOut, std::string& errOut) {
+    static constexpr size_t MAX_SEGS = 4096;
+    static constexpr double SAME = 1e-3;
+    const EdVal* raw = frame.path({"1", "0"});
+    if (!raw || raw->kind != EdVal::Array) { errOut = "the frame has no path"; return false; }
+    std::vector<double> v;
+    v.reserve(raw->arr.size());
+    for (const EdVal& item : raw->arr) {
+        auto d = item.asF64();
+        if (!d) { errOut = "a path coordinate is not a number"; return false; }
+        v.push_back(*d);
+    }
+    if (v.empty() || (v.size() % 8) != 0) { errOut = "its path does not hold whole curve segments"; return false; }
+    if (v.size() / 8 > MAX_SEGS) { errOut = "its path has too many segments"; return false; }
+    double fm[6] = {1, 0, 0, 1, 0, 0};
+    if (const EdVal* mVal = frame.path({"2", "2"})) {
+        auto mv = edArrF64(mVal, 16);
+        if (mv.size() != 6) { errOut = "its frame matrix is not six numbers"; return false; }
+        const double det = mv[0] * mv[3] - mv[1] * mv[2];
+        if (!std::isfinite(det) || std::fabs(det) <= 1e-12) { errOut = "its frame matrix is degenerate"; return false; }
+        for (int k = 0; k < 6; ++k) fm[k] = mv[k];
+    }
+    auto xform = [&](double x, double y, double& ox, double& oy) {
+        ox = fm[0] * x + fm[2] * y + fm[4];
+        oy = fm[1] * x + fm[3] * y + fm[5];
+    };
+    const size_t nseg = v.size() / 8;
+    segsOut.clear(); segsOut.reserve(nseg);
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (size_t s = 0; s < nseg; ++s) {
+        std::array<double, 8> seg{};
+        for (int p = 0; p < 4; ++p) {
+            xform(v[s * 8 + p * 2], v[s * 8 + p * 2 + 1], seg[p * 2], seg[p * 2 + 1]);
+            if (!std::isfinite(seg[p * 2]) || !std::isfinite(seg[p * 2 + 1])) { errOut = "its path is out of range"; return false; }
+            x0 = std::min(x0, seg[p * 2]); x1 = std::max(x1, seg[p * 2]);
+            y0 = std::min(y0, seg[p * 2 + 1]); y1 = std::max(y1, seg[p * 2 + 1]);
+        }
+        if (s > 0) {
+            const auto& prev = segsOut.back();
+            if (std::hypot(prev[6] - seg[0], prev[7] - seg[1]) > SAME) { errOut = "its path has more than one piece"; return false; }
+        }
+        segsOut.push_back(seg);
+    }
+    if (x1 - x0 <= SAME && y1 - y0 <= SAME) { errOut = "its path has no length"; return false; }
+    closedOut = std::hypot(segsOut.back()[6] - segsOut.front()[0], segsOut.back()[7] - segsOut.front()[1]) <= SAME;
+    return true;
+}
+
+static bool txt2FrameBounds(const EdVal& frame, double out[4]) {
+    std::vector<std::array<double, 8>> segs;
+    bool closed = false; std::string dummy;
+    if (!parseTxt2FrameSegments(frame, segs, closed, dummy) || segs.empty()) return false;
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (const auto& s : segs) {
+        for (int p = 0; p < 4; ++p) {
+            x0 = std::min(x0, s[p * 2]); x1 = std::max(x1, s[p * 2]);
+            y0 = std::min(y0, s[p * 2 + 1]); y1 = std::max(y1, s[p * 2 + 1]);
+        }
+    }
+    if (!(x1 > x0 && y1 > y0)) return false;
+    out[0] = x0; out[1] = y0; out[2] = x1; out[3] = y1;
+    return true;
+}
+
+static bool txt2ReadPathShape(const EdVal& frame, BezierPath& outPath, float& outStart, bool& outFlip, std::string& errOut) {
+    std::vector<std::array<double, 8>> segs;
+    bool closed = false;
+    if (!parseTxt2FrameSegments(frame, segs, closed, errOut)) return false;
+    Subpath sp;
+    sp.closed = closed;
+    sp.op = PATH_COMBINE;
+    for (size_t i = 0; i < segs.size(); ++i) {
+        const auto& s = segs[i];
+        const double ix = (i > 0) ? segs[i - 1][4] : (closed ? segs.back()[4] : s[0]);
+        const double iy = (i > 0) ? segs[i - 1][5] : (closed ? segs.back()[5] : s[1]);
+        Knot k;
+        k.ax = float(s[0]); k.ay = float(s[1]);
+        k.ix = float(ix); k.iy = float(iy);
+        k.ox = float(s[2]); k.oy = float(s[3]);
+        const double dax = ix - s[0], day = iy - s[1], dbx = s[2] - s[0], dby = s[3] - s[1];
+        const double la = std::hypot(dax, day), lb = std::hypot(dbx, dby);
+        k.smooth = (la > 1e-3 && lb > 1e-3 && std::fabs(dax * dby - day * dbx) <= 1e-3 * la * lb && dax * dbx + day * dby < 0.0);
+        sp.knots.push_back(k);
+    }
+    if (!closed) {
+        const auto& last = segs.back();
+        Knot k; k.ax = float(last[6]); k.ay = float(last[7]);
+        k.ix = float(last[4]); k.iy = float(last[5]);
+        k.ox = k.ax; k.oy = k.ay; k.smooth = false;
+        sp.knots.push_back(k);
+    } else if (!sp.knots.empty()) {
+        std::rotate(sp.knots.rbegin(), sp.knots.rbegin() + 1, sp.knots.rend());
+    }
+    outPath = {std::move(sp)};
+    outFlip = false;
+    if (const EdVal* fl = frame.path({"2", "11", "0"}); fl && fl->asBool()) outFlip = *fl->asBool();
+    outStart = 0.0f;
+    if (const EdVal* rng = frame.path({"2", "6"})) {
+        auto rv = edArrF64(rng, 4);
+        if (!rv.empty() && rv[0] >= 0.0 && rv[0] <= double(segs.size())) {
+            double acc = 0.0;
+            for (size_t i = 0; i < segs.size(); ++i) {
+                const auto& s = segs[i];
+                const double tMax = std::clamp(rv[0] - double(i), 0.0, 1.0);
+                if (tMax <= 0.0) break;
+                double px = s[0], py = s[1];
+                const int steps = 16;
+                for (int k = 1; k <= steps; ++k) {
+                    const double t = tMax * double(k) / steps, u = 1.0 - t;
+                    const double nx = u*u*u*s[0] + 3*u*u*t*s[2] + 3*u*t*t*s[4] + t*t*t*s[6];
+                    const double ny = u*u*u*s[1] + 3*u*u*t*s[3] + 3*u*t*t*s[5] + t*t*t*s[7];
+                    acc += std::hypot(nx - px, ny - py);
+                    px = nx; py = ny;
+                }
+                if (tMax < 1.0) break;
+            }
+            outStart = float(acc);
+        }
+    }
+    return true;
+}
+
+static const EdVal* edLookup(const EdVal* primary, const std::vector<const EdVal*>& fallbacks, const char* key) {
+    if (primary) {
+        if (const EdVal* v = primary->get(key)) return v;
+    }
+    for (const EdVal* b : fallbacks) {
+        if (b) {
+            if (const EdVal* v = b->get(key)) return v;
+        }
+    }
+    return nullptr;
+}
+
+static const EdVal* findNamedSheet(const EdVal* set, const EdVal* sheet) {
+    if (!set || set->kind != EdVal::Array || !sheet) return nullptr;
+    if (const EdVal* par = sheet->get("Parent"); par && par->asI64()) {
+        const int64_t idx = *par->asI64();
+        if (idx >= 0 && size_t(idx) < set->arr.size()) return &set->arr[size_t(idx)];
+    }
+    if (const EdVal* nm = sheet->get("Name"); nm && nm->kind == EdVal::Str) {
+        for (const EdVal& item : set->arr) {
+            if (const EdVal* in = item.get("Name"); in && in->kind == EdVal::Str && in->str == nm->str) return &item;
+        }
+    }
+    return nullptr;
+}
+
+static void mulAffine(const double a[6], const double b[6], double out[6]) {
+    out[0] = a[0] * b[0] + a[2] * b[1];
+    out[1] = a[1] * b[0] + a[3] * b[1];
+    out[2] = a[0] * b[2] + a[2] * b[3];
+    out[3] = a[1] * b[2] + a[3] * b[3];
+    out[4] = a[0] * b[4] + a[2] * b[5] + a[4];
+    out[5] = a[1] * b[4] + a[3] * b[5] + a[5];
+}
+
+static void applyAffineToText(const double m[6], Text& outText) {
+    outText.x = float(m[4]);
+    outText.y = float(m[5]);
+    const double sx = std::hypot(m[0], m[1]);
+    const double sy = std::hypot(m[2], m[3]);
+    outText.scaleX = (sx > 1e-6) ? float(sx) : 1.0f;
+    outText.scaleY = (sy > 1e-6) ? float(sy) : 1.0f;
+    outText.rotation = float(std::atan2(m[1], m[0]) * (180.0 / 3.14159265358979323846));
+}
 
 static std::string escapeEdUtf16(const std::string& utf8) {
     auto units = utf8ToUtf16(utf8);
@@ -2392,8 +2665,11 @@ static std::string escapeEdUtf16(const std::string& utf8) {
 
 } // namespace
 
-// after PhotoCraft (crates/text/src/psd.rs parse_tysh & import.rs text_layer_from_tysh)
-bool parseTyshText(const uint8_t* data, size_t len, float dpi, Text& outText, Fill& outFill) {
+// after PhotoCraft (crates/text/src/psd.rs parse_tysh, import.rs text_layer_from_tysh / apply_txt2_path / apply_txt2_frame)
+bool parseTyshText(const uint8_t* data, size_t len, float dpi,
+                   const uint8_t* txt2Data, size_t txt2Len,
+                   Text& outText, Fill& outFill, std::string* warningOut) {
+    if (warningOut) warningOut->clear();
     if (len < 56) return false;
     bool ok = true;
     double m[6] = {};
@@ -2411,8 +2687,7 @@ bool parseTyshText(const uint8_t* data, size_t len, float dpi, Text& outText, Fi
     outFill.kind = FILL_SOLID;
     outFill.colour[0] = outFill.colour[1] = outFill.colour[2] = 0.0f;
 
-    outText.str = dText(td, "Txt ").value_or("");
-    for (char& ch : outText.str) if (ch == '\r') ch = '\n';
+    outText.str = normalizePsdText(dText(td, "Txt ").value_or(""));
     outText.vertical = (dEnum(td, "Ornt") == std::string("Vrtc"));
     auto anta = dEnum(td, "AntA");
     if (anta == "Anno" || anta == "antiAliasNone") outText.antiAlias = TextAntiAlias::None;
@@ -2421,20 +2696,17 @@ bool parseTyshText(const uint8_t* data, size_t len, float dpi, Text& outText, Fi
     else if (anta == "AnSt" || anta == "antiAliasStrong") outText.antiAlias = TextAntiAlias::Strong;
     else outText.antiAlias = TextAntiAlias::Smooth;
 
-    // Decompose affine matrix m = [xx, xy, yx, yy, tx, ty]
-    outText.x = float(m[4]);
-    outText.y = float(m[5]);
-    const double sx = std::hypot(m[0], m[1]);
-    const double sy = std::hypot(m[2], m[3]);
-    if (sx > 1e-6) outText.scaleX = float(sx);
-    if (sy > 1e-6) outText.scaleY = float(sy);
-    outText.rotation = float(std::atan2(m[1], m[0]) * (180.0 / 3.14159265358979323846));
+    applyAffineToText(m, outText);
 
-    // Optional warp descriptor follows text descriptor after 2-byte warp version
+    // Optional warp descriptor + trailing 4 x f32 bounds (after PhotoCraft psd.rs parse_tysh)
     const size_t afterText = 52 + used;
+    double trailBounds[4] = {0, 0, 0, 0};
+    bool hasTrailBounds = false;
     if (afterText + 6 <= len) {
-        Descriptor wd;
-        if (parsePrefixDesc(data + afterText + 2, len - (afterText + 2), wd)) {
+        size_t wused = 0;
+        VersionedDescriptor wvd;
+        if (afterText + 2 < len && !VersionedDescriptor::parsePrefix(data + afterText + 2, len - (afterText + 2), wvd, wused)) {
+            const Descriptor& wd = wvd.descriptor;
             const std::string ws = dEnum(wd, "warpStyle").value_or("warpNone");
             if (ws != "warpNone") {
                 outText.warpStyle = ws;
@@ -2443,87 +2715,299 @@ bool parseTyshText(const uint8_t* data, size_t len, float dpi, Text& outText, Fi
                 outText.warpVDistort = std::clamp(dF(wd, "warpPerspectiveOther", 0.0f), -100.0f, 100.0f);
                 outText.warpHorizontal = (dEnum(wd, "warpRotate") != std::string("Vrtc"));
             }
+            const size_t tailOff = afterText + 2 + wused;
+            if (tailOff + 16 <= len) {
+                for (int k = 0; k < 4; ++k) {
+                    const size_t o = tailOff + size_t(k) * 4;
+                    const uint32_t bits = (uint32_t(data[o]) << 24) | (uint32_t(data[o + 1]) << 16) |
+                                          (uint32_t(data[o + 2]) << 8) | uint32_t(data[o + 3]);
+                    float fv = 0.0f; memcpy(&fv, &bits, 4);
+                    trailBounds[k] = double(fv);
+                }
+                if (std::isfinite(trailBounds[0]) && std::isfinite(trailBounds[1]) &&
+                    std::isfinite(trailBounds[2]) && std::isfinite(trailBounds[3]) &&
+                    trailBounds[2] > trailBounds[0] && trailBounds[3] > trailBounds[1]) {
+                    hasTrailBounds = true;
+                }
+            }
         }
     }
 
-    // Parse EngineData if present for style, color, paragraph alignment, box bounds
+    // Parse optional global Txt2 block
+    EdVal txt2Root;
+    const bool haveTxt2 = (txt2Data && txt2Len > 0 && edParseTxt2(txt2Data, txt2Len, txt2Root));
+
+    // Parse EngineData (allowing partial / truncated EngineData recovery)
+    EdVal root;
+    bool haveEd = false;
     if (const Value* edRaw = td.get("EngineData"); edRaw && edRaw->kind == Value::RawData && !edRaw->bytes.empty()) {
         EdParser ep{edRaw->bytes.data(), edRaw->bytes.size(), 0};
-        EdVal root;
-        if (ep.parseVal(root, 0)) {
-            if (outText.str.empty()) {
-                if (const EdVal* et = root.path({"EngineDict", "Editor", "Text"}); et && et->kind == EdVal::Str) {
-                    outText.str = et->str;
-                    if (!outText.str.empty() && outText.str.back() == '\r') outText.str.pop_back();
-                    for (char& ch : outText.str) if (ch == '\r') ch = '\n';
+        haveEd = ep.parseVal(root, 0, true) && root.kind == EdVal::Dict;
+    }
+
+    bool isBox = false;
+    bool declaredBox = false;
+    bool hasPointBaseZero = false;
+    double boxRect[4] = {0, 0, 0, 0};
+
+    if (haveEd) {
+        if (outText.str.empty()) {
+            if (const EdVal* et = root.path({"EngineDict", "Editor", "Text"}); et && et->kind == EdVal::Str) {
+                outText.str = normalizePsdText(et->str);
+            }
+        }
+        if (!dEnum(td, "Ornt").has_value()) {
+            if (const EdVal* wd = root.path({"EngineDict", "Rendered", "Shapes", "WritingDirection"}); wd && wd->asI64() == 2) {
+                outText.vertical = true;
+            }
+        }
+        if (!anta.has_value()) {
+            if (const EdVal* ea = root.path({"EngineDict", "AntiAlias"}); ea && ea->asI64()) {
+                const int64_t a = *ea->asI64();
+                if (a == 0) outText.antiAlias = TextAntiAlias::None;
+                else if (a == 1) outText.antiAlias = TextAntiAlias::Crisp;
+                else if (a == 2) outText.antiAlias = TextAntiAlias::Strong;
+                else if (a == 4) outText.antiAlias = TextAntiAlias::Sharp;
+                else outText.antiAlias = TextAntiAlias::Smooth;
+            }
+        }
+
+        // Shape detection (after PhotoCraft import.rs + partial EngineData fallback)
+        if (const EdVal* ch = root.path({"EngineDict", "Rendered", "Shapes", "Children"}); ch && ch->kind == EdVal::Array && !ch->arr.empty()) {
+            const EdVal& sh = ch->arr[0];
+            std::optional<int64_t> st = sh.get("ShapeType") ? sh.get("ShapeType")->asI64() : std::nullopt;
+            if (!st) {
+                if (const EdVal* st2 = sh.path({"Cookie", "Photoshop", "ShapeType"})) st = st2->asI64();
+            }
+            if (!st) {
+                if (const EdVal* st3 = sh.path({"Cookie", "Photoshop", "Base", "ShapeType"})) st = st3->asI64();
+            }
+            if (st && *st == 1) declaredBox = true;
+
+            if (const EdVal* bb = sh.path({"Cookie", "Photoshop", "BoxBounds"})) {
+                auto bv = edArrF64(bb, 8);
+                if (bv.size() >= 4 && bv[2] > bv[0] && bv[3] > bv[1]) {
+                    isBox = true;
+                    declaredBox = true;
+                    for (int k = 0; k < 4; ++k) boxRect[k] = bv[k];
                 }
             }
-            if (!dEnum(td, "Ornt").has_value()) {
-                if (const EdVal* wd = root.path({"EngineDict", "Rendered", "Shapes", "WritingDirection"}); wd && wd->asI64() == 2) {
-                    outText.vertical = true;
+            if (!isBox) {
+                if (const EdVal* pb = sh.path({"Cookie", "Photoshop", "PointBase"})) {
+                    auto pv = edArrF64(pb, 4);
+                    if (pv.size() == 2 && pv[0] == 0.0 && pv[1] == 0.0) hasPointBaseZero = true;
                 }
             }
-            // Box text bounds
-            if (const EdVal* ch = root.path({"EngineDict", "Rendered", "Shapes", "Children"}); ch && ch->kind == EdVal::Array && !ch->arr.empty()) {
-                const EdVal& sh = ch->arr[0];
-                if (const EdVal* st = sh.get("ShapeType"); st && st->asI64() == 1) {
-                    if (const EdVal* bb = sh.path({"Cookie", "Photoshop", "BoxBounds"}); bb && bb->kind == EdVal::Array && bb->arr.size() >= 4) {
-                        const double x0 = bb->arr[0].asF64().value_or(0.0);
-                        const double y0 = bb->arr[1].asF64().value_or(0.0);
-                        const double x1 = bb->arr[2].asF64().value_or(0.0);
-                        const double y1 = bb->arr[3].asF64().value_or(0.0);
-                        if (x1 > x0 && y1 > y0) {
-                            outText.x += float(x0);
-                            outText.y += float(y0);
-                            outText.boxWidth = float(x1 - x0);
-                            outText.boxHeight = float(y1 - y0);
-                        }
-                    }
+        }
+
+        // StyleSheet & ParagraphSheet cascade (after PhotoCraft crates/text/src/psd/import.rs #3795)
+        const EdVal* res = root.get("ResourceDict");
+        if (!res) res = root.get("DocumentResources");
+        const EdVal* styleSet = res ? res->get("StyleSheetSet") : nullptr;
+        const EdVal* paraSet = res ? res->get("ParagraphSheetSet") : nullptr;
+        auto sheetAt = [](const EdVal* set, const EdVal* resDict, const char* idxKey) -> const EdVal* {
+            if (!set || set->kind != EdVal::Array || set->arr.empty()) return nullptr;
+            if (resDict) {
+                if (const EdVal* iv = resDict->get(idxKey); iv && iv->asI64()) {
+                    const int64_t i = *iv->asI64();
+                    if (i >= 0 && size_t(i) < set->arr.size()) return &set->arr[size_t(i)];
                 }
             }
-            // First paragraph justification
-            if (const EdVal* pra = root.path({"EngineDict", "ParagraphRun", "RunArray"}); pra && pra->kind == EdVal::Array && !pra->arr.empty()) {
-                if (const EdVal* props = pra->arr[0].path({"ParagraphSheet", "Properties"})) {
-                    const int64_t j = props->get("Justification") ? props->get("Justification")->asI64().value_or(0) : 0;
-                    // Photoshop: 0 Left, 1 Right, 2 Center, 3..6 Justify
-                    if (j == 2) outText.align = 1;
-                    else if (j == 1) outText.align = 2;
-                    else outText.align = 0;
-                }
+            return &set->arr[0];
+        };
+        const EdVal* normalStyle = sheetAt(styleSet, res, "TheNormalStyleSheet");
+        const EdVal* normalPara = sheetAt(paraSet, res, "TheNormalParagraphSheet");
+
+        // Paragraph sheet (RunArray[0] -> DefaultRunData -> ParagraphSheetSet -> TheNormalParagraphSheet)
+        const EdVal* paraSheet = nullptr;
+        if (const EdVal* pra = root.path({"EngineDict", "ParagraphRun", "RunArray"}); pra && pra->kind == EdVal::Array && !pra->arr.empty())
+            paraSheet = pra->arr[0].get("ParagraphSheet");
+        if (!paraSheet) paraSheet = root.path({"EngineDict", "ParagraphRun", "DefaultRunData", "ParagraphSheet"});
+        const EdVal* paraParent = findNamedSheet(paraSet, paraSheet);
+        std::vector<const EdVal*> paraFallbacks;
+        if (paraParent) paraFallbacks.push_back(paraParent->get("Properties"));
+        if (normalPara) paraFallbacks.push_back(normalPara->get("Properties"));
+        const EdVal* paraProps = paraSheet ? paraSheet->get("Properties") : nullptr;
+
+        if (const EdVal* jv = edLookup(paraProps, paraFallbacks, "Justification"); jv && jv->asI64()) {
+            const int64_t j = *jv->asI64();
+            if (j == 2) outText.align = 1;
+            else if (j == 1) outText.align = 2;
+            else if (j >= 3 && j <= 6) outText.align = int(j);
+            else outText.align = 0;
+        }
+
+        // Character style sheet (RunArray[0] -> DefaultRunData -> StyleSheetSet -> para DefaultStyleSheet -> TheNormalStyleSheet)
+        const EdVal* charSheet = nullptr;
+        if (const EdVal* sra = root.path({"EngineDict", "StyleRun", "RunArray"}); sra && sra->kind == EdVal::Array && !sra->arr.empty())
+            charSheet = sra->arr[0].get("StyleSheet");
+        if (!charSheet) charSheet = root.path({"EngineDict", "StyleRun", "DefaultRunData", "StyleSheet"});
+        const EdVal* charParent = findNamedSheet(styleSet, charSheet);
+        const EdVal* paraDefaultChar = nullptr;
+        for (const EdVal* cand : {paraSheet, paraParent}) {
+            if (!cand || !styleSet || styleSet->kind != EdVal::Array) continue;
+            if (const EdVal* ds = cand->get("DefaultStyleSheet"); ds && ds->asI64()) {
+                const int64_t idx = *ds->asI64();
+                if (idx >= 0 && size_t(idx) < styleSet->arr.size()) { paraDefaultChar = &styleSet->arr[size_t(idx)]; break; }
             }
-            // First character style run (size, color, tracking, leading)
-            if (const EdVal* sra = root.path({"EngineDict", "StyleRun", "RunArray"}); sra && sra->kind == EdVal::Array && !sra->arr.empty()) {
-                if (const EdVal* sd = sra->arr[0].path({"StyleSheet", "StyleSheetData"})) {
-                    const float effDpi = (std::isfinite(dpi) && dpi > 0.0f) ? dpi : 72.0f;
-                    (void)effDpi;
-                    if (const EdVal* fs = sd->get("FontSize"); fs && fs->asF64()) {
-                        outText.size = std::clamp(float(*fs->asF64()), 1.0f, 2000.0f);
-                    }
-                    if (const EdVal* tr = sd->get("Tracking"); tr && tr->asF64()) {
-                        outText.tracking = float(*tr->asF64());
-                    }
-                    if (const EdVal* ld = sd->get("Leading"); ld && ld->asF64() && *ld->asF64() > 0.0 &&
-                        !(sd->get("AutoLeading") && sd->get("AutoLeading")->asBool() == true)) {
-                        outText.leading = std::clamp(float(*ld->asF64()) / (std::max)(outText.size, 1.0f), 0.2f, 10.0f);
-                    }
-                    if (const EdVal* fc = sd->get("FillColor")) {
-                        const int64_t ctype = fc->get("Type") ? fc->get("Type")->asI64().value_or(1) : 1;
-                        if (const EdVal* vals = fc->get("Values"); vals && vals->kind == EdVal::Array) {
-                            if (ctype == 1 && vals->arr.size() >= 4) {
-                                outFill.colour[0] = float(vals->arr[1].asF64().value_or(0.0));
-                                outFill.colour[1] = float(vals->arr[2].asF64().value_or(0.0));
-                                outFill.colour[2] = float(vals->arr[3].asF64().value_or(0.0));
-                            } else if (ctype == 0 && vals->arr.size() >= 2) {
-                                const float g = float(vals->arr[1].asF64().value_or(0.0));
-                                outFill.colour[0] = outFill.colour[1] = outFill.colour[2] = g;
-                            }
-                        }
+        }
+        std::vector<const EdVal*> charFallbacks;
+        if (charParent) charFallbacks.push_back(charParent->get("StyleSheetData"));
+        if (paraDefaultChar) charFallbacks.push_back(paraDefaultChar->get("StyleSheetData"));
+        if (normalStyle) charFallbacks.push_back(normalStyle->get("StyleSheetData"));
+        const EdVal* sd = charSheet ? charSheet->get("StyleSheetData") : nullptr;
+
+        (void)dpi;
+        if (const EdVal* fs = edLookup(sd, charFallbacks, "FontSize"); fs && fs->asF64()) {
+            const double v = *fs->asF64();
+            if (v > 0.0 && v <= 1e6) outText.size = std::clamp(float(v), 1.0f, 2000.0f);
+        }
+        if (const EdVal* tr = edLookup(sd, charFallbacks, "Tracking"); tr && tr->asF64()) {
+            const double v = *tr->asF64();
+            if (std::fabs(v) <= 1e6) outText.tracking = float(v);
+        }
+        const EdVal* autoLead = edLookup(sd, charFallbacks, "AutoLeading");
+        if (const EdVal* ld = edLookup(sd, charFallbacks, "Leading"); ld && ld->asF64() && *ld->asF64() > 0.0 && *ld->asF64() <= 1e6 &&
+            !(autoLead && autoLead->asBool() == true)) {
+            outText.leading = std::clamp(float(*ld->asF64()) / (std::max)(outText.size, 1.0f), 0.2f, 10.0f);
+        }
+        if (const EdVal* fc = edLookup(sd, charFallbacks, "FillColor")) {
+            if (const EdVal* vals = fc->get("Values"); vals && vals->kind == EdVal::Array) {
+                auto cv = edArrF64(vals, 8);
+                if (cv.size() == vals->arr.size()) {
+                    if (cv.size() == 4) {
+                        outFill.colour[0] = std::clamp(float(cv[1]), 0.0f, 1.0f);
+                        outFill.colour[1] = std::clamp(float(cv[2]), 0.0f, 1.0f);
+                        outFill.colour[2] = std::clamp(float(cv[3]), 0.0f, 1.0f);
+                    } else if (cv.size() == 2) {
+                        const float g = std::clamp(float(cv[1]), 0.0f, 1.0f);
+                        outFill.colour[0] = outFill.colour[1] = outFill.colour[2] = g;
+                    } else if (cv.size() == 5) {
+                        const float c = std::clamp(float(cv[1]), 0.0f, 1.0f);
+                        const float mg = std::clamp(float(cv[2]), 0.0f, 1.0f);
+                        const float y = std::clamp(float(cv[3]), 0.0f, 1.0f);
+                        const float k = std::clamp(float(cv[4]), 0.0f, 1.0f);
+                        outFill.colour[0] = (1.0f - c) * (1.0f - k);
+                        outFill.colour[1] = (1.0f - mg) * (1.0f - k);
+                        outFill.colour[2] = (1.0f - y) * (1.0f - k);
                     }
                 }
             }
         }
     }
+
+    // Txt2 frame lookup (for area/box fallback, type-on-path, and frame matrix #1317 / #7962)
+    const EdVal* txt2FrameNamed = haveTxt2 ? findTxt2Frame(txt2Root, td, outText.str, true) : nullptr;
+    const EdVal* txt2FrameStrict = haveTxt2 ? findTxt2Frame(txt2Root, td, outText.str, false) : nullptr;
+    const int64_t fKind = txt2FrameKind(txt2FrameNamed);
+
+    // Area (paragraph) type fallback when EngineData is partial or missing BoxBounds:
+    if (!isBox && (declaredBox || fKind == 1)) {
+        double fb[4] = {0, 0, 0, 0};
+        bool found = false;
+        if (txt2FrameNamed && txt2FrameBounds(*txt2FrameNamed, fb)) found = true;
+        else if (descRect(td, "bounds", fb)) found = true;
+        else if (descRect(td, "boundingBox", fb)) found = true;
+        else if (hasTrailBounds) { for (int k = 0; k < 4; ++k) fb[k] = trailBounds[k]; found = true; }
+        if (found) {
+            isBox = true;
+            for (int k = 0; k < 4; ++k) boxRect[k] = fb[k];
+        }
+    }
+
+    // Type on a path from Txt2 frame (/2 /0 == 2, after PhotoCraft psd_path.rs & psd_import.rs:568-574)
+    bool gotPath = false;
+    if (txt2FrameNamed && fKind == 2) {
+        BezierPath p; float startArc = 0.0f; bool flip = false; std::string pathErr;
+        if (txt2ReadPathShape(*txt2FrameNamed, p, startArc, flip, pathErr)) {
+            outText.path = std::move(p);
+            outText.pathText = true;
+            outText.pathStart = startArc;
+            outText.pathFlip = flip;
+            outText.boxWidth = 0.0f;
+            outText.boxHeight = 0.0f;
+            gotPath = true;
+        } else {
+            if (!isBox) {
+                double fb[4] = {0, 0, 0, 0};
+                if (descRect(td, "bounds", fb) || descRect(td, "boundingBox", fb)) {
+                    isBox = true;
+                    for (int k = 0; k < 4; ++k) boxRect[k] = fb[k];
+                }
+            }
+            if (warningOut) {
+                *warningOut = std::string("its type path could not be read (") + pathErr +
+                              "); it opens as " + (isBox ? "paragraph" : "point") + " text";
+            }
+        }
+    }
+
+    // Apply Txt2 frame transform (#1317, after PhotoCraft import.rs apply_txt2_frame)
+    double curM[6] = {m[0], m[1], m[2], m[3], m[4], m[5]};
+    if (!gotPath && txt2FrameStrict) {
+        double fm[6] = {1, 0, 0, 1, 0, 0};
+        if (const EdVal* mvVal = txt2FrameStrict->path({"2", "2"})) {
+            auto mv = edArrF64(mvVal, 8);
+            if (mv.size() == 6) for (int k = 0; k < 6; ++k) fm[k] = mv[k];
+        }
+        double at[6] = {1, 0, 0, 1, 0, 0};
+        if (!isBox) {
+            auto pv = edArrF64(txt2FrameStrict->get("0"), 4);
+            if (pv.size() == 2) { at[4] = pv[0]; at[5] = pv[1]; }
+        }
+        double toText[6] = {};
+        mulAffine(fm, at, toText);
+        const bool isIdent = std::fabs(toText[0] - 1.0) < 1e-12 && std::fabs(toText[1]) < 1e-12 &&
+                             std::fabs(toText[2]) < 1e-12 && std::fabs(toText[3] - 1.0) < 1e-12 &&
+                             std::fabs(toText[4]) < 1e-12 && std::fabs(toText[5]) < 1e-12;
+        const double det = toText[0] * toText[3] - toText[1] * toText[2];
+        double tb[4] = {};
+        if (!isIdent && std::fabs(det) > 1e-9 && descRect(td, "bounds", tb)) {
+            const double ox = isBox ? boxRect[0] : 0.0;
+            const double oy = isBox ? boxRect[1] : 0.0;
+            const double tx = toText[0] * ox + toText[2] * oy + toText[4];
+            const double ty = toText[1] * ox + toText[3] * oy + toText[5];
+            auto inside = [&](double px, double py) {
+                return px >= tb[0] - 1.0 && px <= tb[2] + 1.0 && py >= tb[1] - 1.0 && py <= tb[3] + 1.0;
+            };
+            if (!inside(ox, oy) && inside(tx, ty)) {
+                double combined[6] = {};
+                mulAffine(m, toText, combined);
+                if (std::all_of(combined, combined + 6, [](double v) { return std::isfinite(v); })) {
+                    for (int k = 0; k < 6; ++k) curM[k] = combined[k];
+                }
+            }
+        }
+    }
+
+    // Legacy point-text origin fallback (#1469, after PhotoCraft import.rs legacy_point_origin)
+    if (!gotPath && !isBox && hasPointBaseZero) {
+        double bb[4] = {};
+        if (descRect(td, "boundingBox", bb)) {
+            const double shiftedX = curM[0] * bb[0] + curM[2] * bb[1] + curM[4];
+            const double shiftedY = curM[1] * bb[0] + curM[3] * bb[1] + curM[5];
+            const double origDist = std::max(std::fabs(curM[4]), std::fabs(curM[5]));
+            const double shiftDist = std::max(std::fabs(shiftedX), std::fabs(shiftedY));
+            if (std::max(std::fabs(bb[0]), std::fabs(bb[1])) > 1024.0 && origDist > 4096.0 && shiftDist < origDist &&
+                std::isfinite(shiftedX) && std::isfinite(shiftedY)) {
+                curM[4] = shiftedX;
+                curM[5] = shiftedY;
+            }
+        }
+    }
+
+    applyAffineToText(curM, outText);
+    if (!gotPath && isBox) {
+        outText.x = float(curM[0] * boxRect[0] + curM[2] * boxRect[1] + curM[4]);
+        outText.y = float(curM[1] * boxRect[0] + curM[3] * boxRect[1] + curM[5]);
+        outText.boxWidth = float(boxRect[2] - boxRect[0]);
+        outText.boxHeight = float(boxRect[3] - boxRect[1]);
+    }
     return true;
+}
+
+bool parseTyshText(const uint8_t* data, size_t len, float dpi, Text& outText, Fill& outFill) {
+    return parseTyshText(data, len, dpi, nullptr, 0, outText, outFill, nullptr);
 }
 
 // after PhotoCraft (crates/text/src/psd.rs write_tysh & build.rs)
@@ -2534,8 +3018,27 @@ std::vector<uint8_t> writeTyshBlock(const Text& text, const Fill& fill, float dp
     std::string edText = psText + "\r";
     const size_t u16Len = utf8ToUtf16(edText).size();
 
-    const int psJust = (text.align == 1) ? 2 : (text.align == 2 ? 1 : 0);
-    const bool isBox = (text.boxWidth > 0.0f && text.boxHeight > 0.0f);
+    const int psJust = (text.align == 1) ? 2 : (text.align == 2 ? 1 : (text.align >= 3 && text.align <= 6 ? text.align : 0));
+    bool isBox = (text.boxWidth > 0.0f && text.boxHeight > 0.0f && std::isfinite(text.boxWidth) && std::isfinite(text.boxHeight));
+    float bx0 = 0.0f, by0 = 0.0f, bx1 = text.boxWidth, by1 = text.boxHeight;
+    if (!isBox && text.areaText && !text.path.empty()) {
+        double ax0 = 1e300, ay0 = 1e300, ax1 = -1e300, ay1 = -1e300;
+        bool finiteOk = true;
+        for (const Subpath& sp : text.path) {
+            for (const Knot& k : sp.knots) {
+                const float pts[6] = {k.ax, k.ay, k.ix, k.iy, k.ox, k.oy};
+                for (float v : pts) if (!std::isfinite(v)) finiteOk = false;
+                if (!finiteOk) break;
+                ax0 = std::min(ax0, double(k.ax)); ax1 = std::max(ax1, double(k.ax));
+                ay0 = std::min(ay0, double(k.ay)); ay1 = std::max(ay1, double(k.ay));
+            }
+            if (!finiteOk) break;
+        }
+        if (finiteOk && ax1 > ax0 && ay1 > ay0) {
+            isBox = true;
+            bx0 = float(ax0); by0 = float(ay0); bx1 = float(ax1); by1 = float(ay1);
+        }
+    }
     char numBuf[512];
     std::string ed;
     ed += "<< /EngineDict << /Editor << /Text " + escapeEdUtf16(edText) + " >> ";
@@ -2552,8 +3055,8 @@ std::vector<uint8_t> writeTyshBlock(const Text& text, const Fill& fill, float dp
     std::snprintf(numBuf, sizeof(numBuf), "/RunLengthArray [ %zu ] >> ", u16Len);
     ed += numBuf;
     if (isBox) {
-        std::snprintf(numBuf, sizeof(numBuf), "/Rendered << /Shapes << /WritingDirection %d /Children [ << /ShapeType 1 /Cookie << /Photoshop << /ShapeType 1 /BoxBounds [ 0.0 0.0 %.4f %.4f ] >> >> >> ] >> >> ",
-                      text.vertical ? 2 : 0, text.boxWidth, text.boxHeight);
+        std::snprintf(numBuf, sizeof(numBuf), "/Rendered << /Shapes << /WritingDirection %d /Children [ << /ShapeType 1 /Cookie << /Photoshop << /ShapeType 1 /BoxBounds [ %.4f %.4f %.4f %.4f ] >> >> >> ] >> >> ",
+                      text.vertical ? 2 : 0, bx0, by0, bx1, by1);
     } else {
         std::snprintf(numBuf, sizeof(numBuf), "/Rendered << /Shapes << /WritingDirection %d /Children [ << /ShapeType 0 /Cookie << /Photoshop << /ShapeType 0 /PointBase [ 0.0 0.0 ] >> >> >> ] >> >> ",
                       text.vertical ? 2 : 0);
@@ -2567,6 +3070,14 @@ std::vector<uint8_t> writeTyshBlock(const Text& text, const Fill& fill, float dp
       .with("Ornt", Value::makeEnum("Ornt", text.vertical ? "Vrtc" : "Hrzn"))
       .with("AntA", Value::makeEnum("Annt", text.antiAlias == TextAntiAlias::None ? "Anno" : "AnSm"))
       .with("EngineData", Value::makeRawData(std::vector<uint8_t>(ed.begin(), ed.end())));
+    if (isBox) {
+        Descriptor bdesc = Descriptor::make("Rctn");
+        bdesc.with("Left", Value::makeUnitFloat("#Pxl", bx0))
+             .with("Top ", Value::makeUnitFloat("#Pxl", by0))
+             .with("Rght", Value::makeUnitFloat("#Pxl", bx1))
+             .with("Btom", Value::makeUnitFloat("#Pxl", by1));
+        td.with("bounds", Value::makeDesc(bdesc));
+    }
 
     Descriptor wd = Descriptor::make("warp");
     wd.with("warpStyle", Value::makeEnum("warpStyle", text.warpStyle.empty() ? "warpNone" : text.warpStyle))

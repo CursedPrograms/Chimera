@@ -1023,8 +1023,11 @@ void importCompsFromPsd(const PsdFile& file, const std::vector<std::pair<uint32_
 std::optional<std::vector<uint8_t>> writeCompsResource(const Doc& doc);
 std::optional<std::vector<uint8_t>> writeCmlsBlock(const Doc& doc, uint32_t key, bool isGroup, int curX, int curY, uint32_t psdLayerId);
 
-// Text TySh (after PhotoCraft crates/io/src/blocks.rs parse_tysh, crates/text/src/psd.rs & engine_data.rs)
+// Text TySh & Txt2 (after PhotoCraft crates/io/src/blocks.rs parse_tysh, crates/text/src/psd/{import,build}.rs & psd_path.rs)
 bool parseTyshText(const uint8_t* data, size_t len, float dpi, Text& outText, Fill& outFill);
+bool parseTyshText(const uint8_t* data, size_t len, float dpi,
+                   const uint8_t* txt2Data, size_t txt2Len,
+                   Text& outText, Fill& outFill, std::string* warningOut = nullptr);
 std::vector<uint8_t> writeTyshBlock(const Text& text, const Fill& fill, float dpi);
 
 // Slices resource 1050 (after PhotoCraft crates/psd/src/slices.rs, crates/io/src/slices_map.rs)

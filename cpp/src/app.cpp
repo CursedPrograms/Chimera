@@ -23,6 +23,7 @@
 #include "crop.h"
 #include "lutfile.h"
 #include "icc_lut.h"
+#include "psd.h"
 #include "vector_trace.h"
 #include "merge.h"
 #include "stylepresets.h"
@@ -21666,6 +21667,108 @@ void script(const std::string& what) {
         fprintf(stderr, "color-lookup-icc: abstOk=%d(%d,%s) linkOk=%d(%d,%s)\n",
                 okA ? 1 : 0, abstLut.size, abstLut.title.c_str(),
                 okL ? 1 : 0, linkLut.size, linkLut.title.c_str());
+    }
+    if (what == "psd-area-type") {
+        // PSD import area (paragraph) type fallback showcase:
+        // Build a real PSD in memory with a partial EngineData paragraph text layer (missing BoxBounds,
+        // falling back to descriptor `bounds` + TheNormalStyleSheet style cascade) and a Txt2 type-on-path
+        // layer, import it via Psd::importPsdBytes, and render both cleanly on the canvas.
+        Psd::PsdFile pf;
+        pf.header = Psd::Header::make(Psd::Version::Psd, 720, 420, 3, 8, Psd::ColorMode::Rgb);
+        // Dark slate background layer
+        {
+            Psd::LayerRecord bg;
+            bg.name = Psd::encodeLegacyName("Background");
+            bg.rect = Psd::PsdRect::fromXYWH(0, 0, 720, 420);
+            for (int c = 0; c < 3; ++c) {
+                std::vector<uint8_t> pl(720 * 420, c == 0 ? 34 : (c == 1 ? 38 : 44));
+                Psd::ChannelData cd;
+                Psd::ChannelData::encode(int16_t(c), Psd::Compression::Rle, pl.data(), pl.size(), 720, 420, 8, Psd::Version::Psd, cd);
+                bg.channels.push_back(std::move(cd));
+            }
+            pf.layersMut().push_back(std::move(bg));
+        }
+        auto makeTyshBytes = [](double tx, double ty, const std::string& txt, const std::string& ed, const double b[4], int textIdx) {
+            Psd::Descriptor td = Psd::Descriptor::make("TxLr");
+            td.with("Txt ", Psd::Value::makeText(Psd::UnicodeString::fromUtf8Nul(txt)))
+              .with("Ornt", Psd::Value::makeEnum("Ornt", "Hrzn"))
+              .with("AntA", Psd::Value::makeEnum("Annt", "AnSm"))
+              .with("EngineData", Psd::Value::makeRawData(std::vector<uint8_t>(ed.begin(), ed.end())));
+            if (textIdx >= 0) td.with("TextIndex", Psd::Value::makeInt(textIdx));
+            if (b) {
+                Psd::Descriptor bd = Psd::Descriptor::make("Rctn");
+                bd.with("Left", Psd::Value::makeUnitFloat("#Pxl", b[0]))
+                  .with("Top ", Psd::Value::makeUnitFloat("#Pxl", b[1]))
+                  .with("Rght", Psd::Value::makeUnitFloat("#Pxl", b[2]))
+                  .with("Btom", Psd::Value::makeUnitFloat("#Pxl", b[3]));
+                td.with("bounds", Psd::Value::makeDesc(bd));
+            }
+            Psd::Descriptor wd = Psd::Descriptor::make("warp");
+            wd.with("warpStyle", Psd::Value::makeEnum("warpStyle", "warpNone"));
+            std::vector<uint8_t> out;
+            Psd::putU16(out, 1);
+            const double m[6] = {1, 0, 0, 1, tx, ty};
+            for (double v : m) Psd::putF64(out, v);
+            Psd::putU16(out, 50);
+            Psd::VersionedDescriptor::make(std::move(td)).write(out);
+            Psd::putU16(out, 1);
+            Psd::VersionedDescriptor::make(std::move(wd)).write(out);
+            for (int i = 0; i < 4; ++i) Psd::putU32(out, 0);
+            return out;
+        };
+        // Layer 1: partial EngineData (ShapeType 1 without BoxBounds -> descriptor `bounds` fallback + style sheet cascade)
+        {
+            const std::string pTxt = "PSD Paragraph Type Fallback: partial EngineData without BoxBounds wraps cleanly inside descriptor bounds.";
+            const std::string pEd =
+                "<< /EngineDict << /Editor << /Text (" + pTxt + "\\r) >> "
+                "/ParagraphRun << /RunArray [ << /ParagraphSheet << /Properties << >> >> >> ] >> "
+                "/StyleRun << /RunArray [ << /StyleSheet << /StyleSheetData << >> >> >> ] >> "
+                "/Rendered << /Shapes << /Children [ << /ShapeType 1 /Cookie << /Photoshop << /ShapeType 1 >> >> >> ] >> >> >> "
+                "/DocumentResources << /TheNormalParagraphSheet 0 /ParagraphSheetSet [ << /Properties << /Justification 0 >> >> ] "
+                "/TheNormalStyleSheet 0 /StyleSheetSet [ << /StyleSheetData << /FontSize 28.0 /FillColor << /Type 1 /Values [ 1.0 0.95 0.96 0.98 ] >> >> >> ] >> >>";
+            const double b[4] = {0, 0, 560, 180};
+            Psd::LayerRecord lr;
+            lr.name = Psd::encodeLegacyName("Area Fallback");
+            lr.blocks.push_back(Psd::TaggedBlock::unicodeName("Area Fallback"));
+            lr.blocks.push_back(Psd::TaggedBlock::make("TySh", makeTyshBytes(80, 60, pTxt, pEd, b, -1)));
+            pf.layersMut().push_back(std::move(lr));
+        }
+        // Layer 2: Txt2 corrupt path frame -> falls back to paragraph box with warning
+        {
+            const std::string fTxt = "Corrupt Txt2 Path Frame -> falls back safely to a wrapped paragraph box in Atelier Blue.";
+            const std::string fEd =
+                "<< /EngineDict << /Editor << /Text (" + fTxt + "\\r) >> "
+                "/StyleRun << /RunArray [ << /StyleSheet << /StyleSheetData << /FontSize 24.0 /FillColor << /Type 1 /Values [ 1.0 0.20 0.72 0.96 ] >> >> >> ] >> "
+                "/Rendered << /Shapes << /Children [ << /ShapeType 1 /Cookie << /Photoshop << /BoxBounds [ 0.0 0.0 540.0 120.0 ] >> >> >> ] >> >> >> >>";
+            Psd::LayerRecord lr;
+            lr.name = Psd::encodeLegacyName("Path Fallback Box");
+            lr.blocks.push_back(Psd::TaggedBlock::unicodeName("Path Fallback Box"));
+            lr.blocks.push_back(Psd::TaggedBlock::make("TySh", makeTyshBytes(80, 250, fTxt, fEd, nullptr, 0)));
+            pf.layersMut().push_back(std::move(lr));
+        }
+        const std::string badTxt2 =
+            "/0 << /8 << /0 [ << /0 << /1 << /0 [ 10.0 20.0 30.0 ] >> /2 << /0 2 >> >> >> ] >> >> "
+            "/1 << /1 [ << /0 << /0 (Corrupt Txt2 Path Frame -> falls back safely to a wrapped paragraph box in Atelier Blue.\\r) >> /1 << /0 [ << /0 0 >> ] >> >> ] >>";
+        pf.globalBlocks.push_back(Psd::TaggedBlock::make("Txt2", std::vector<uint8_t>(badTxt2.begin(), badTxt2.end())));
+
+        std::vector<uint8_t> psdBytes;
+        pf.toBytes(psdBytes);
+        Doc imported; std::string err; std::vector<std::string> warns;
+        const bool ok = Psd::importPsdBytes(psdBytes, imported, err, &warns);
+        if (ok) {
+            doc = std::move(imported);
+            doc.active = (int)doc.layers.size() - 1;
+            fresh();
+            Toolbar::select(Toolbar::TYPE_H); syncTool();
+            changed(); fitNext = true;
+        }
+        fprintf(stderr, "psd-area-type: ok=%d layers=%zu box1=(%.0fx%.0f) box2=(%.0fx%.0f) warns=%zu\n",
+                ok ? 1 : 0, doc.layers.size(),
+                doc.layers.size() > 1 ? doc.layers[1].text.boxWidth : 0.0f,
+                doc.layers.size() > 1 ? doc.layers[1].text.boxHeight : 0.0f,
+                doc.layers.size() > 2 ? doc.layers[2].text.boxWidth : 0.0f,
+                doc.layers.size() > 2 ? doc.layers[2].text.boxHeight : 0.0f,
+                warns.size());
     }
 }
 

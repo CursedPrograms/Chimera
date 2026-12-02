@@ -354,13 +354,18 @@ struct ImportCtx {
             }
         }
 
-        // 2. Text layer (TySh): preserve Photoshop's rendered pixels on a canvas-sized image AND
-        // keep the editable Chimera Text fields so the user can edit it later.
+        // 2. Text layer (TySh + optional global Txt2): preserve Photoshop's rendered pixels on a canvas-sized image AND
+        // keep the editable Chimera Text fields (including area/paragraph fallback & type-on-path).
         if (!contentHandled) {
             if (const TaggedBlock* tysh = rec.block("TySh")) {
+                const TaggedBlock* txt2Blk = file.globalBlock("Txt2");
+                const uint8_t* txt2Ptr = txt2Blk ? txt2Blk->data.data() : nullptr;
+                const size_t txt2Len = txt2Blk ? txt2Blk->data.size() : 0;
                 Text txt;
                 Fill fl;
-                if (parseTyshText(tysh->data.data(), tysh->data.size(), doc.dpi, txt, fl)) {
+                std::string tyshWarn;
+                if (parseTyshText(tysh->data.data(), tysh->data.size(), doc.dpi, txt2Ptr, txt2Len, txt, fl, &tyshWarn)) {
+                    if (!tyshWarn.empty()) warn("layer \"" + l.name + "\": " + tyshWarn);
                     l.hasText = true;
                     l.text = std::move(txt);
                     l.fill = fl;

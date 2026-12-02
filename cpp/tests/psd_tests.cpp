@@ -1795,6 +1795,198 @@ bool testPsdExportFullRoundTrip() {
     return true;
 }
 
+// Helper to synthesize a TySh block with custom transform, EngineData, optional bounds/boundingBox/TextIndex and trailing f32 bounds.
+static std::vector<uint8_t> makeCustomTysh(const double m[6], const std::string& txt, const std::string& ed,
+                                           const double* boundsRect = nullptr, const double* bboxRect = nullptr,
+                                           int textIndex = -1, const float* trailF32 = nullptr) {
+    Descriptor td = Descriptor::make("TxLr");
+    td.with("Txt ", Value::makeText(UnicodeString::fromUtf8Nul(txt)))
+      .with("Ornt", Value::makeEnum("Ornt", "Hrzn"))
+      .with("AntA", Value::makeEnum("Annt", "AnSm"));
+    if (!ed.empty())
+        td.with("EngineData", Value::makeRawData(std::vector<uint8_t>(ed.begin(), ed.end())));
+    if (textIndex >= 0) td.with("TextIndex", Value::makeInt(textIndex));
+    auto addRect = [&](const char* key, const double r[4]) {
+        Descriptor d = Descriptor::make("Rctn");
+        d.with("Left", Value::makeUnitFloat("#Pxl", r[0]))
+         .with("Top ", Value::makeUnitFloat("#Pxl", r[1]))
+         .with("Rght", Value::makeUnitFloat("#Pxl", r[2]))
+         .with("Btom", Value::makeUnitFloat("#Pxl", r[3]));
+        td.with(key, Value::makeDesc(d));
+    };
+    if (boundsRect) addRect("bounds", boundsRect);
+    if (bboxRect) addRect("boundingBox", bboxRect);
+
+    Descriptor wd = Descriptor::make("warp");
+    wd.with("warpStyle", Value::makeEnum("warpStyle", "warpNone"))
+      .with("warpValue", Value::makeDouble(0.0))
+      .with("warpPerspective", Value::makeDouble(0.0))
+      .with("warpPerspectiveOther", Value::makeDouble(0.0))
+      .with("warpRotate", Value::makeEnum("Ornt", "Hrzn"));
+
+    std::vector<uint8_t> out;
+    putU16(out, 1);
+    for (int i = 0; i < 6; ++i) putF64(out, m[i]);
+    putU16(out, 50);
+    VersionedDescriptor::make(std::move(td)).write(out);
+    putU16(out, 1);
+    VersionedDescriptor::make(std::move(wd)).write(out);
+    for (int i = 0; i < 4; ++i) {
+        const float v = trailF32 ? trailF32[i] : 0.0f;
+        uint32_t bits = 0; memcpy(&bits, &v, 4);
+        putU32(out, bits);
+    }
+    return out;
+}
+
+// ---- 18. PSD partial EngineData area (paragraph) type fallback & sheet cascade ----
+bool testPsdPartialEngineDataAreaTypeFallback() {
+    const double ident[6] = {1, 0, 0, 1, 40, 60};
+
+    // A. Partial EngineData declares ShapeType 1 (box) WITHOUT BoxBounds -> falls back to descriptor `bounds`
+    {
+        const std::string partialEd =
+            "<< /EngineDict << /Editor << /Text (Paragraph text here\\r) >> "
+            "/Rendered << /Shapes << /Children [ << /ShapeType 1 /Cookie << /Photoshop << /ShapeType 1 >> >> >> ] >> >> >> >>";
+        const double descBounds[4] = {10.0, 20.0, 210.0, 140.0};
+        auto tysh = makeCustomTysh(ident, "Paragraph text here", partialEd, descBounds);
+        Text t; Fill fl;
+        if (!parseTyshText(tysh.data(), tysh.size(), 72.0f, t, fl)) return false;
+        if (std::fabs(t.boxWidth - 200.0f) > 0.1f || std::fabs(t.boxHeight - 120.0f) > 0.1f) return false;
+        if (std::fabs(t.x - 50.0f) > 0.1f || std::fabs(t.y - 80.0f) > 0.1f) return false;
+    }
+
+    // B. Partial EngineData declares ShapeType 1 without BoxBounds or `bounds` -> falls back to trailing 4 x f32 bounds
+    {
+        const std::string partialEd =
+            "<< /EngineDict << /Rendered << /Shapes << /Children [ << /Cookie << /Photoshop << /ShapeType 1 >> >> >> ] >> >> >> >>";
+        const float trail[4] = {0.0f, 0.0f, 180.0f, 95.0f};
+        auto tysh = makeCustomTysh(ident, "Trailing box", partialEd, nullptr, nullptr, -1, trail);
+        Text t; Fill fl;
+        if (!parseTyshText(tysh.data(), tysh.size(), 72.0f, t, fl)) return false;
+        if (std::fabs(t.boxWidth - 180.0f) > 0.1f || std::fabs(t.boxHeight - 95.0f) > 0.1f) return false;
+    }
+
+    // C. Truncated EngineData (missing closing >>) still recovers BoxBounds (even when ShapeType omitted)
+    {
+        const std::string truncEd =
+            "<< /EngineDict << /Editor << /Text (Truncated\\r) >> "
+            "/Rendered << /Shapes << /Children [ << /Cookie << /Photoshop << /BoxBounds [ 5.0 10.0 155.0 90.0 ] >>";
+        auto tysh = makeCustomTysh(ident, "Truncated", truncEd);
+        Text t; Fill fl;
+        if (!parseTyshText(tysh.data(), tysh.size(), 72.0f, t, fl)) return false;
+        if (std::fabs(t.boxWidth - 150.0f) > 0.1f || std::fabs(t.boxHeight - 80.0f) > 0.1f) return false;
+        if (std::fabs(t.x - 45.0f) > 0.1f || std::fabs(t.y - 70.0f) > 0.1f) return false;
+    }
+
+    // D. Style sheet cascade (DocumentResources / TheNormalStyleSheet / TheNormalParagraphSheet, #3795)
+    //    + non-finite style numbers safely ignored (PhotoCraft nonfinite_tests)
+    {
+        const std::string cascadeEd =
+            "<< /EngineDict << /Editor << /Text (Cascaded\\r) >> "
+            "/ParagraphRun << /RunArray [ << /ParagraphSheet << /Properties << >> >> >> ] >> "
+            "/StyleRun << /RunArray [ << /StyleSheet << /StyleSheetData << /Tracking nan >> >> >> ] >> >> "
+            "/DocumentResources << "
+            "/TheNormalParagraphSheet 0 /ParagraphSheetSet [ << /Properties << /Justification 2 >> >> ] "
+            "/TheNormalStyleSheet 0 /StyleSheetSet [ << /StyleSheetData << /FontSize 34.0 /FillColor << /Type 1 /Values [ 1.0 0.2 0.6 0.9 ] >> >> >> ] >> >>";
+        auto tysh = makeCustomTysh(ident, "Cascaded", cascadeEd);
+        Text t; Fill fl;
+        if (!parseTyshText(tysh.data(), tysh.size(), 72.0f, t, fl)) return false;
+        if (t.align != 1) return false; // Center (PS Justification 2)
+        if (std::fabs(t.size - 34.0f) > 0.1f || std::fabs(t.tracking) > 0.01f) return false;
+        if (std::fabs(fl.colour[0] - 0.2f) > 0.01f || std::fabs(fl.colour[2] - 0.9f) > 0.01f) return false;
+    }
+    return true;
+}
+
+// ---- 19. PSD Txt2 box frame fallback, frame matrix (#1317), path frame (#7962) & area export ----
+bool testPsdTxt2FramePathAndAreaExportFallback() {
+    // A. Txt2 frame kind 1 (BOX_FRAME) supplies paragraph box when EngineData lacks Rendered/Shapes
+    {
+        const double ident[6] = {1, 0, 0, 1, 20, 30};
+        const std::string minimalEd = "<< /EngineDict << /Editor << /Text (From Txt2 Box\\r) >> >> >>";
+        auto tysh = makeCustomTysh(ident, "From Txt2 Box", minimalEd, nullptr, nullptr, 0);
+        // 4 straight cubic segments of a 220x110 box at (0,0)
+        const std::string txt2 =
+            "/0 << /8 << /0 [ << /0 << "
+            "/1 << /0 [ 0.0 0.0 0.0 0.0 220.0 0.0 220.0 0.0  220.0 0.0 220.0 0.0 220.0 110.0 220.0 110.0  "
+            "220.0 110.0 220.0 110.0 0.0 110.0 0.0 110.0  0.0 110.0 0.0 110.0 0.0 0.0 0.0 0.0 ] >> "
+            "/2 << /0 1 >> >> >> ] >> >> "
+            "/1 << /1 [ << /0 << /0 (From Txt2 Box\\r) >> /1 << /0 [ << /0 0 >> ] >> >> ] >>";
+        Text t; Fill fl;
+        if (!parseTyshText(tysh.data(), tysh.size(), 72.0f, (const uint8_t*)txt2.data(), txt2.size(), t, fl)) return false;
+        if (std::fabs(t.boxWidth - 220.0f) > 0.1f || std::fabs(t.boxHeight - 110.0f) > 0.1f) return false;
+    }
+
+    // B. Txt2 frame matrix moves box text onto TySh `bounds` (after PhotoCraft txt2_frame_moves_box_text_onto_its_bounds #1317)
+    {
+        const double m[6] = {1, 0, 0, 1, -700.0, -300.0};
+        const std::string boxEd =
+            "<< /EngineDict << /Editor << /Text (Casemiro 45\\r) >> "
+            "/Rendered << /Shapes << /Children [ << /ShapeType 1 /Cookie << /Photoshop << /BoxBounds [ 500.0 600.0 800.0 690.0 ] >> >> >> ] >> >> >> >>";
+        const double psBounds[4] = {960.0, 300.0, 1260.0, 390.0};
+        auto tysh = makeCustomTysh(m, "Casemiro 45", boxEd, psBounds, nullptr, 0);
+        const std::string txt2 =
+            "/0 << /8 << /0 [ << /0 << /2 << /2 [ 1.0 0.0 0.0 1.0 460.0 -300.0 ] >> >> >> ] >> >> "
+            "/1 << /1 [ << /0 << /0 (Casemiro 45\\r) >> /1 << /2 [ << /6 [ << /10 0 >> ] >> ] >> >> ] >>";
+        Text t; Fill fl;
+        if (!parseTyshText(tysh.data(), tysh.size(), 72.0f, (const uint8_t*)txt2.data(), txt2.size(), t, fl)) return false;
+        // Box top-left lands at (260, 0) instead of (-200, 300)
+        if (std::fabs(t.x - 260.0f) > 0.2f || std::fabs(t.y - 0.0f) > 0.2f) return false;
+        if (std::fabs(t.boxWidth - 300.0f) > 0.2f || std::fabs(t.boxHeight - 90.0f) > 0.2f) return false;
+    }
+
+    // C. Txt2 path frame: valid wave loads as pathText; corrupt path falls back to paragraph box with warning (#7962)
+    {
+        const double ident[6] = {1, 0, 0, 1, 50, 50};
+        const std::string boxEd =
+            "<< /EngineDict << /Editor << /Text (Wave\\r) >> "
+            "/Rendered << /Shapes << /Children [ << /ShapeType 1 /Cookie << /Photoshop << /BoxBounds [ 0.0 0.0 240.0 80.0 ] >> >> >> ] >> >> >> >>";
+        auto tysh = makeCustomTysh(ident, "Wave", boxEd, nullptr, nullptr, 0);
+        const std::string goodTxt2 =
+            "/0 << /8 << /0 [ << /0 << "
+            "/1 << /0 [ 16.0 100.0 46.0 40.0 120.0 40.0 160.0 80.0  160.0 80.0 200.0 120.0 274.0 100.0 304.0 60.0 ] >> "
+            "/2 << /0 2 /2 [ 1.0 0.0 0.0 1.0 -16.0 -52.12246 ] /6 [ -1.0 -1.0 ] >> >> >> ] >> >> "
+            "/1 << /1 [ << /0 << /0 (Wave\\r) >> /1 << /0 [ << /0 0 >> ] >> >> ] >>";
+        Text t; Fill fl; std::string warn;
+        if (!parseTyshText(tysh.data(), tysh.size(), 72.0f, (const uint8_t*)goodTxt2.data(), goodTxt2.size(), t, fl, &warn)) return false;
+        if (!t.pathText || t.path.size() != 1 || t.path[0].knots.size() != 3 || !warn.empty()) return false;
+
+        // Corrupt path (odd coordinate count) -> falls back to paragraph box + emits warning
+        const std::string badTxt2 =
+            "/0 << /8 << /0 [ << /0 << /1 << /0 [ 10.0 20.0 30.0 ] >> /2 << /0 2 >> >> >> ] >> >> "
+            "/1 << /1 [ << /0 << /0 (Wave\\r) >> /1 << /0 [ << /0 0 >> ] >> >> ] >>";
+        Text fb; Fill fbFl; std::string fbWarn;
+        if (!parseTyshText(tysh.data(), tysh.size(), 72.0f, (const uint8_t*)badTxt2.data(), badTxt2.size(), fb, fbFl, &fbWarn)) return false;
+        if (fb.pathText || std::fabs(fb.boxWidth - 240.0f) > 0.1f || fbWarn.find("paragraph") == std::string::npos) return false;
+    }
+
+    // D. Area text PSD export: finite path saves as paragraph BoxBounds; non-finite path saves as point text (PhotoCraft psd.rs)
+    {
+        Text areaT;
+        areaT.str = "Area"; areaT.size = 24.0f; areaT.areaText = true;
+        Subpath sp; sp.closed = true;
+        sp.knots.push_back(Knot{10, 20, 10, 20, 10, 20, false});
+        sp.knots.push_back(Knot{170, 20, 170, 20, 170, 20, false});
+        sp.knots.push_back(Knot{170, 120, 170, 120, 170, 120, false});
+        sp.knots.push_back(Knot{10, 120, 10, 120, 10, 120, false});
+        areaT.path = {sp};
+        Fill fl; fl.kind = FILL_SOLID;
+        auto blk = writeTyshBlock(areaT, fl, 72.0f);
+        Text back; Fill backFl;
+        if (!parseTyshText(blk.data(), blk.size(), 72.0f, back, backFl)) return false;
+        if (std::fabs(back.boxWidth - 160.0f) > 0.2f || std::fabs(back.boxHeight - 100.0f) > 0.2f) return false;
+
+        // Non-finite path coordinate falls back to point text
+        areaT.path[0].knots[1].ax = std::numeric_limits<float>::quiet_NaN();
+        auto badBlk = writeTyshBlock(areaT, fl, 72.0f);
+        Text backPt; Fill backPtFl;
+        if (!parseTyshText(badBlk.data(), badBlk.size(), 72.0f, backPt, backPtFl)) return false;
+        if (backPt.boxWidth > 0.0f || backPt.boxHeight > 0.0f) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runPsdSelfTests(int& totalOut) {
@@ -1817,6 +2009,8 @@ int runPsdSelfTests(int& totalOut) {
         {"PSD artboards (artb), shmd/cmls metadata and Layer Comps resource 1065", testArtboardsAndLayerComps},
         {"PSD text TySh (EngineData, warp, rendered pixels preserved) and slices resource 1050", testTextTyshAndSlices},
         {"PSD/PSB export full round-trip (layers, groups, masks, styles, Blend If, adj, fill, shape, text, paths, slices, comps, PSB promotion)", testPsdExportFullRoundTrip},
+        {"PSD partial EngineData area (paragraph) type fallback, truncated recovery & sheet cascade (#3795)", testPsdPartialEngineDataAreaTypeFallback},
+        {"PSD Txt2 box frame fallback, frame matrix (#1317), path frame (#7962) & area export", testPsdTxt2FramePathAndAreaExportFallback},
     };
     int failed = 0;
     for (const Test& test : tests) {
