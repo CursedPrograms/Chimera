@@ -3,6 +3,7 @@
 #include "blend.h"
 #include "refine.h"
 #include "psd.h"
+#include "codecs_ext.h"
 #include "util.h"
 #include <cstring>
 #include <algorithm>
@@ -1550,6 +1551,9 @@ bool loadImage(const std::string& path, Image& out, std::string& err) {
     if (endsWith(path, ".psd") || endsWith(path, ".psb")) {
         return Psd::loadPsdFlatImage(path, out, err);
     }
+    if (Codecs::isTiffPath(path)) {
+        return Codecs::loadTiffFlatImage(path, out, err);
+    }
     int w, h, n;
     FILE* f = openFile(path, "rb");
     if (!f) { err = "Can't open " + path; return false; }
@@ -1635,6 +1639,9 @@ static bool writeFile(const std::string& path, const std::vector<uint8_t>& data)
 bool openDoc(const std::string& path, Doc& d, std::string& err) {
     if (endsWith(path, ".psd") || endsWith(path, ".psb")) {
         return Psd::loadPsdDoc(path, d, err);
+    }
+    if (Codecs::isTiffPath(path)) {
+        return Codecs::loadTiffDoc(path, d, err);
     }
     if (endsWith(path, ".chimera") || endsWith(path, ".ltk")) {
         std::vector<uint8_t> b;
@@ -1964,6 +1971,9 @@ static bool iconData(const Image& img, std::vector<uint8_t>& out) {
 bool saveImage(const Doc& d, const std::string& path, std::string& err) {
     if (endsWith(path, ".psd") || endsWith(path, ".psb")) {
         return Psd::savePsdDoc(d, path, err);
+    }
+    if (Codecs::isTiffPath(path)) {
+        return Codecs::saveTiffDoc(d, path, err);
     }
     Image out;
     composite(d, out, {0, 0, d.w, d.h}, false);

@@ -1,0 +1,60 @@
+// Chimera - Additional image codecs ported from PhotoCraft (MIT OR Apache-2.0):
+// TIFF with Photoshop layers (crates/psd/src/tiff.rs, crates/io/src/tiff_layers.rs, crates/codecs/src/codecs/tiff.rs),
+// OpenEXR (crates/io/src/exr_native.rs, crates/codecs/src/codecs/exr.rs), Radiance HDR, and extra flat codecs.
+#pragma once
+
+#include "doc.h"
+#include "psd.h"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace Codecs {
+
+// ---- TIFF + Layered TIFF (after PhotoCraft crates/psd/src/tiff.rs, crates/io/src/tiff_layers.rs) ----
+
+enum class TiffByteOrder { Big, Little };
+
+enum class TiffCompression : uint16_t {
+    None = 1,
+    Lzw = 5,
+    Deflate = 8,
+    PackBits = 32773,
+    OldDeflate = 32946,
+};
+
+struct TiffExportOptions {
+    bool layered = true;
+    TiffByteOrder byteOrder = TiffByteOrder::Big; // Big-endian keeps 37724/34377 lossless; Little-endian transcodes
+    TiffCompression compression = TiffCompression::Deflate;
+    bool predictor = true;
+};
+
+// Photoshop Tag 37724 (ImageSourceData) & Tag 34377 (ImageResources) byte-order transcoding
+// after PhotoCraft (crates/psd/src/tiff.rs & crates/psd/src/tiff/transcode.rs)
+struct ImageSourceData {
+    Psd::Version version = Psd::Version::Psd;
+    TiffByteOrder byteOrder = TiffByteOrder::Big;
+    std::optional<Psd::LayerInfo> layerInfo;
+    std::array<uint8_t, 4> layerInfoKey = {'L', 'a', 'y', 'r'};
+    std::optional<Psd::GlobalLayerMask> globalLayerMask;
+    std::vector<Psd::TaggedBlock> globalBlocks;
+    std::vector<uint8_t> trailing;
+
+    static Psd::Error fromBytes(const uint8_t* data, size_t len, ImageSourceData& out, std::vector<std::string>* warnings = nullptr);
+    Psd::Error toBytes(TiffByteOrder order, std::vector<uint8_t>& out, std::vector<std::string>* warnings = nullptr) const;
+    static ImageSourceData fromPsd(const Psd::PsdFile& file);
+    Psd::PsdFile intoPsd(const Psd::Header& header, std::vector<Psd::ImageResource> resources, Psd::ImageData imageData) const;
+};
+
+Psd::Error tiffResourcesFromBytes(const uint8_t* data, size_t len, std::vector<Psd::ImageResource>& out, std::vector<std::string>* warnings = nullptr);
+Psd::Error tiffResourcesToBytes(const std::vector<Psd::ImageResource>& resources, TiffByteOrder order, std::vector<uint8_t>& out, std::vector<std::string>* warnings = nullptr);
+
+bool isTiffPath(const std::string& path);
+bool importTiffBytes(const std::vector<uint8_t>& bytes, Doc& out, std::string& err, std::vector<std::string>* warnings = nullptr);
+bool loadTiffDoc(const std::string& path, Doc& out, std::string& err, std::vector<std::string>* warnings = nullptr);
+bool loadTiffFlatImage(const std::string& path, Image& out, std::string& err);
+bool exportTiffBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err, const TiffExportOptions& opts = {}, std::vector<std::string>* warnings = nullptr);
+bool saveTiffDoc(const Doc& doc, const std::string& path, std::string& err, const TiffExportOptions& opts = {}, std::vector<std::string>* warnings = nullptr);
+
+} // namespace Codecs
