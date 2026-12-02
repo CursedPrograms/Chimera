@@ -1105,15 +1105,39 @@ static void compositeFlat(const Doc& d, Image& out, Rect r, bool showMask, bool 
 // after PhotoCraft (crates/compose/src/tests.rs isolated_group_differs_from_pass_through): flatten pass-through stacks and isolate groups with group-level settings.
 static void appendTreeLayers(const Doc& source, int parent, std::vector<Layer>& output, Rect r);
 
+bool groupHasStyle(const LayerGroup& g) {
+    if (g.fillOpacity < 1.0f) return true;
+    for (const auto& ch : g.blendIf) for (const auto& r : ch) if (r[0] || r[1] || r[2] != 255 || r[3] != 255) return true;
+    if (!g.effectsOn) return false;
+    for (const LayerEffect& e : g.effects) if (e.enabled) return true;
+    return false;
+}
+void groupStyleToLayer(const LayerGroup& g, Layer& l) {
+    l.blend = g.blend; l.opacity = g.opacity;
+    l.effects = g.effects; l.effectsOn = g.effectsOn; l.fillOpacity = g.fillOpacity;
+    l.blendInterior = g.blendInterior; l.transparencyShapes = g.transparencyShapes;
+    memcpy(&l.blendIf[0][0][0], &g.blendIf[0][0][0], 32);
+}
+void layerStyleToGroup(const Layer& l, LayerGroup& g) {
+    if (l.blend != g.blend) g.passThrough = false;   // a blend mode picked for it isolates it
+    g.blend = l.blend; g.opacity = l.opacity;
+    g.effects = l.effects; g.effectsOn = l.effectsOn; g.fillOpacity = std::clamp(l.fillOpacity, 0.0f, 1.0f);
+    g.blendInterior = l.blendInterior; g.transparencyShapes = l.transparencyShapes;
+    memcpy(&g.blendIf[0][0][0], &l.blendIf[0][0][0], 32);
+}
+
 static Layer renderGroupLayer(const Doc& source, const LayerGroup& group, Rect r) {
     Doc children; children.w = source.w; children.h = source.h; children.active = 0; children.light = source.light;
-    appendTreeLayers(source, group.id, children.layers, r);
+    // a styled group's effects reach past the region drawn (a shadow, a glow): render all of its contents
+    const bool styled = groupHasStyle(group);
+    const Rect area = styled ? Rect{0, 0, source.w, source.h} : r;
+    appendTreeLayers(source, group.id, children.layers, area);
     if (children.layers.empty()) children.layers.push_back(emptyLayer(source, group.name));
     children.layers.front().clip = false;
     Image pixels(source.w, source.h);
-    compositeFlat(children, pixels, r, false, true);
+    compositeFlat(children, pixels, area, false, true);
     Layer merged; merged.name = group.name; merged.img = std::move(pixels); merged.visible = group.visible;
-    merged.opacity = group.opacity; merged.blend = group.blend;
+    groupStyleToLayer(group, merged);
     merged.knockout = group.knockout;
     merged.hasMask = group.hasMask; merged.maskOn = group.maskOn; merged.mask = group.mask;
     return merged;
@@ -1138,7 +1162,7 @@ static void appendTreeLayers(const Doc& source, int parent, std::vector<Layer>& 
         auto it = std::find_if(source.groups.begin(), source.groups.end(), [&](const LayerGroup& g) { return g.id == entry.id; });
         if (it == source.groups.end() || !it->visible) continue;
         const bool clipBase = i + 1 < direct.size() && !direct[i + 1]->group && source.layers[direct[i + 1]->layerIndex].clip;
-        if (it->passThrough && !clipBase && it->opacity >= 1.0f && !it->hasMask && it->blend == BM_Normal && it->knockout == 0) {
+        if (it->passThrough && !clipBase && it->opacity >= 1.0f && !it->hasMask && it->blend == BM_Normal && it->knockout == 0 && !groupHasStyle(*it)) {
             appendTreeLayers(source, it->id, output, r);
         } else {
             output.push_back(renderGroupLayer(source, *it, r));
@@ -2018,6 +2042,30 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                 if (lnkCount != n.layers.size()) r.ok = false;
                 for (uint32_t i = 0; i < lnkCount && r.ok; ++i) rdStr(n.layers[i].smartLinkedPath, 8192);
             }
+            // group layer styles follow FIN1: per group its Fill, flags, effects and Blend If
+            if (r.ok && r.i + 4 <= b.size() && memcmp(b.data() + r.i, "GFX1", 4) == 0) {
+                r.i += 4;
+                const uint32_t count = r.u32();
+                if (count != n.groups.size()) r.ok = false;
+                for (uint32_t i = 0; i < count && r.ok; ++i) {
+                    LayerGroup& g = n.groups[i];
+                    g.fillOpacity = r.f();
+                    if (!std::isfinite(g.fillOpacity)) r.ok = false;
+                    g.fillOpacity = std::clamp(g.fillOpacity, 0.0f, 1.0f);
+                    const uint32_t flags = r.u32();
+                    g.effectsOn = flags & 1; g.blendInterior = flags & 2; g.transparencyShapes = flags & 4;
+                    const uint32_t effects = r.u32();
+                    if (effects > 1000) { r.ok = false; break; }
+                    for (uint32_t k = 0; k < effects && r.ok; ++k) {
+                        const std::vector<uint8_t> t = r.bytes();
+                        LayerEffect e;
+                        if (!e.load(std::string(t.begin(), t.end()))) r.ok = false;
+                        else g.effects.push_back(e);
+                    }
+                    if (!r.ok || r.i + 32 > b.size()) { r.ok = false; break; }
+                    memcpy(&g.blendIf[0][0][0], b.data() + r.i, 32); r.i += 32;
+                }
+            }
             if (r.ok && r.i < b.size()) { err = "The project has an unknown extension"; return false; }
             for (const LayerGroup& g : n.groups) {
                 if (g.stackIndex < 0 || g.stackIndex > (int)n.layers.size()) { r.ok = false; break; }
@@ -2327,6 +2375,24 @@ bool saveProject(const Doc& d, const std::string& path, std::string& err) {
         for (const auto& kw : d.fileInfo.keywords) wrStr(kw);
         putU32(o, (uint32_t)d.layers.size());
         for (const Layer& layer : d.layers) wrStr(layer.smartLinkedPath);
+    }
+    if (std::any_of(d.groups.begin(), d.groups.end(), [](const LayerGroup& g) { return groupHasStyle(g) || !g.effects.empty(); })) {
+        if (!d.fileInfo.hasAny() && !anyLinked) {   // GFX1 follows FIN1: an empty one keeps the order
+            o.insert(o.end(), {'F', 'I', 'N', '1'});
+            for (int k = 0; k < 6; ++k) putU32(o, 0);
+            putU32(o, 0); putU32(o, 0);
+            putU32(o, (uint32_t)d.layers.size());
+            for (size_t k = 0; k < d.layers.size(); ++k) putU32(o, 0);
+        }
+        o.insert(o.end(), {'G', 'F', 'X', '1'});
+        putU32(o, (uint32_t)d.groups.size());
+        for (const LayerGroup& g : d.groups) {
+            putF(o, g.fillOpacity);
+            putU32(o, (g.effectsOn ? 1u : 0u) | (g.blendInterior ? 2u : 0u) | (g.transparencyShapes ? 4u : 0u));
+            putU32(o, (uint32_t)g.effects.size());
+            for (const LayerEffect& e : g.effects) { const std::string t = e.save(); putBytes(o, (const uint8_t*)t.data(), t.size()); }
+            o.insert(o.end(), &g.blendIf[0][0][0], &g.blendIf[0][0][0] + 32);
+        }
     }
     if (!writeFile(path, o)) { err = "Can't write " + path; return false; }
     return true;

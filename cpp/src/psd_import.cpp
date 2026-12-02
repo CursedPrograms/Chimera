@@ -522,6 +522,15 @@ struct ImportCtx {
             if (const auto* b = rec.block("knko")) {
                 if (auto v = b->parseFlagByte()) grp.knockout = std::clamp(int(*v), 0, 2);
             }
+            {   // the group's layer style, Fill and Blend If, read as a layer's
+                Layer styleOf; groupStyleToLayer(grp, styleOf);
+                applyLayerEffects(rec, styleOf);
+                applyBlendIfFromRanges(rec.blendingRanges, styleOf);
+                styleOf.fillOpacity = float(rec.fillOpacity()) / 255.0f;
+                grp.effects = std::move(styleOf.effects); grp.effectsOn = styleOf.effectsOn;
+                grp.fillOpacity = styleOf.fillOpacity;
+                memcpy(&grp.blendIf[0][0][0], &styleOf.blendIf[0][0][0], 32);
+            }
             std::vector<uint8_t> gmask;
             bool gmaskOn = true;
             if (extractMask(rec, grp.name, 0, 0, doc.w, doc.h, gmask, gmaskOn)) {

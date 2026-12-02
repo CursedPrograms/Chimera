@@ -12305,6 +12305,17 @@ static bool sliderI(const char* label, int* v, int lo, int hi) {
 static bool lsAsk = false, lsOpen = false;
 static int lsLayer = -1, lsSel = -1;          // lsSel: -1 Blending Options, else an index into the layer's effects
 static int lsPickKind = -1;                   // a kind to pick when the dialog opens (Layer > Layer Style > Drop Shadow...)
+static int lsGroup = 0;                       // a group's id when the dialog styles a group (edited through lsProxy)
+static Layer lsProxy;
+static LayerGroup* lsGroupPtr() {
+    for (LayerGroup& g : doc.groups) if (g.id == lsGroup) return &g;
+    return nullptr;
+}
+static Layer* lsTarget() {
+    if (lsGroup) { LayerGroup* g = lsGroupPtr(); return g ? &lsProxy : nullptr; }
+    return lsLayer >= 0 && lsLayer < (int)doc.layers.size() ? &doc.layers[lsLayer] : nullptr;
+}
+static void lsWriteBack() { if (lsGroup) if (LayerGroup* g = lsGroupPtr()) layerStyleToGroup(lsProxy, *g); }
 static std::string lsBefore;                  // the style as it was, to tell whether anything changed
 // Photoshop's list order, top to bottom
 static const int LS_ORDER[FX_KIND_COUNT] = {FX_BEVEL, FX_STROKE, FX_INNER_SHADOW, FX_INNER_GLOW, FX_SATIN, FX_COLOR_OVERLAY,
@@ -12339,6 +12350,8 @@ static void syncFxPatterns() {
 }
 // Layer > Layer Style > ...: open the dialog on the active layer (kind >= 0: that effect, switched on)
 static void openLayerStyle(int kind) {
+    if (!noDoc && activeGroupId) { lsGroup = activeGroupId; lsAsk = true; lsLayer = -1; lsPickKind = kind; return; }
+    lsGroup = 0;
     if (noDoc || doc.layers.empty() || doc.cur().isAdjust()) { say("Layer styles go on pixel, fill, shape and text layers"); return; }
     lsAsk = true; lsLayer = doc.active; lsPickKind = kind;
 }
@@ -13183,8 +13196,9 @@ static void drawLayerStyle() {
     syncFxPatterns();
     if (lsAsk) {
         lsAsk = false;
-        if (lsLayer >= 0 && lsLayer < (int)doc.layers.size()) {
-            Layer& l = doc.layers[lsLayer];
+        if (lsGroup) if (LayerGroup* g = lsGroupPtr()) { lsProxy = Layer(); lsProxy.name = g->name; groupStyleToLayer(*g, lsProxy); }
+        if (Layer* target = lsTarget()) {
+            Layer& l = *target;
             lsBefore = layerStyleText(l);
             remember("Layer Style");
             lsSel = -1;
@@ -13192,6 +13206,7 @@ static void drawLayerStyle() {
                 int i = lsFind(l, lsPickKind);
                 if (i < 0) { l.effects.push_back(defaultEffect(lsPickKind)); i = (int)l.effects.size() - 1; }
                 l.effects[i].enabled = true; l.effectsOn = true; lsSel = i;
+                lsWriteBack();
                 changed();
             }
             lsOpen = true;
@@ -13201,9 +13216,10 @@ static void drawLayerStyle() {
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(820, 600), ImGuiCond_Appearing);
     if (!ImGui::BeginPopupModal("Layer Style", nullptr, 0)) { lsOpen = false; return; }
-    if (lsLayer < 0 || lsLayer >= (int)doc.layers.size()) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); lsOpen = false; return; }
-    Layer& l = doc.layers[lsLayer];
+    if (!lsTarget()) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); lsOpen = false; return; }
+    Layer& l = *lsTarget();
     bool ed = false;
+    if (lsGroup) { ImGui::TextDisabled("Group: %s", l.name.c_str()); }
     // the list
     ImGui::BeginChild("styles", ImVec2(210, -40), true);
     if (ImGui::Selectable("Blending Options", lsSel == -1)) lsSel = -1;
@@ -13271,7 +13287,7 @@ static void drawLayerStyle() {
         if (ImGui::Button("Delete Effect")) { l.effects.erase(l.effects.begin() + lsSel); lsSel = -1; ed = true; }
     }
     ImGui::EndChild();
-    if (ed) changed();
+    if (ed) { lsWriteBack(); changed(); }
     auto close = [&](bool keep) {
         if (!keep || layerStyleText(l) == lsBefore) { forgetLastStep(); changed(); }   // nothing to keep: no undo step either
         ImGui::CloseCurrentPopup(); lsOpen = false;
@@ -15345,7 +15361,7 @@ static void layersPanel(float height) {
             dl->AddText(ImVec2(ga.x + 30 + indent, ga.y + 12), g->visible ? C_TEXT : C_DIM, g->name.c_str());
             ImGui::SetCursorScreenPos(ImVec2(ga.x + indent, ga.y));
             ImGui::PushID(g->id + 90000);
-            if (ImGui::InvisibleButton("group_row", ImVec2(gw - indent - 80, gh))) {
+            if (ImGui::InvisibleButton("group_row", ImVec2(gw - indent - 110, gh))) {
                 activeGroupId = g->id; doc.editMask = false; layerSelection.clear();
                 for (int j = 0; j < (int)doc.layers.size(); ++j) {
                     int parent = doc.layers[j].groupId;
@@ -15353,6 +15369,7 @@ static void layersPanel(float height) {
                     if (parent == g->id) { doc.active = j; layerSelection.push_back(j); }
                 }
             }
+            if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { activeGroupId = g->id; openLayerStyle(-1); }
             ImGui::SetCursorScreenPos(ImVec2(ga.x + gw - 24, ga.y + 7));
             if (ImGui::SmallButton(g->expanded ? "-" : "+")) g->expanded = !g->expanded;
             ImGui::SetCursorScreenPos(ImVec2(ga.x + gw - 50, ga.y + 7));
@@ -15360,6 +15377,11 @@ static void layersPanel(float height) {
             ImGui::SetCursorScreenPos(ImVec2(ga.x + gw - 76, ga.y + 7));
             if (ImGui::SmallButton(g->locked ? "L" : "U")) { remember(g->locked ? "Unlock Group" : "Lock Group"); g->locked = !g->locked; changed(); }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip(g->locked ? "Unlock this group and its contents" : "Lock this group and its contents");
+            if (!g->effects.empty()) {
+                ImGui::SetCursorScreenPos(ImVec2(ga.x + gw - 104, ga.y + 7));
+                if (ImGui::SmallButton(g->effectsOn ? "fx" : "fx-")) { remember(g->effectsOn ? "Hide Effects" : "Show Effects"); g->effectsOn = !g->effectsOn; changed(); }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The group's effects: click to switch them %s; double-click the group for Layer Style", g->effectsOn ? "off" : "on");
+            }
             ImGui::PopID();
             ImGui::SetCursorScreenPos(ImVec2(ga.x, ga.y + gh + 1));
             continue;
@@ -18760,7 +18782,7 @@ void script(const std::string& what) {
         changed();
         return;
     }
-    if (what == "layer-style" || what == "layer-style-dialog" || what == "contour-editor" || what == "layer-style-blending" || what == "layer-comps") {
+    if (what == "layer-style" || what == "layer-style-dialog" || what == "contour-editor" || what == "layer-style-blending" || what == "layer-comps" || what == "group-style") {
         // after PhotoCraft's layer style dialog: four shapes over a mid grey, each with a different stack (drop shadow +
         // inner bevel, outer glow + stroke, gradient overlay + satin + inner shadow, emboss + pattern overlay), saved and
         // read back; -dialog opens Layer Style on the first with Bevel & Emboss picked
@@ -18821,6 +18843,18 @@ void script(const std::string& what) {
             applyCompById(doc, doc.comps[0].id);
             showLayerComps = true;
             fprintf(stderr, "layer-comps: %s; %d comps, star shown=%d\n", doc.layers[2].visible && doc.lastAppliedComp == doc.comps[0].id ? "passed" : "failed", (int)doc.comps.size(), (int)doc.layers[2].visible);
+        }
+        if (what == "group-style") {   // the ellipse and the box grouped; the group gets a drop shadow and a stroke
+            doc.layers[3].effects.clear(); doc.layers[4].effects.clear();
+            groupLayers(doc, {3, 4});
+            LayerGroup& g = doc.groups.back();
+            g.name = "Styled Group"; g.expanded = true;
+            LayerEffect gs = defaultEffect(FX_DROP_SHADOW); gs.enabled = true; gs.distance = 30; gs.size = 30; g.effects.push_back(gs);
+            LayerEffect gk = defaultEffect(FX_STROKE); gk.enabled = true; gk.size = 10; gk.position = STROKE_OUTSIDE; gk.color[0] = 0; gk.color[1] = 0.48f; gk.color[2] = 0.72f; g.effects.push_back(gk);
+            activeGroupId = g.id;
+            changed();
+            openLayerStyle(FX_STROKE);
+            fprintf(stderr, "group-style: %s; %d effects on \"%s\"\n", groupHasStyle(g) ? "styled" : "failed", (int)g.effects.size(), g.name.c_str());
         }
         if (what == "layer-style-blending") { doc.active = 1; doc.layers[1].blendIf[0][1][2] = 150; doc.layers[1].blendIf[0][1][3] = 220; changed(); openLayerStyle(-1); }
         changed();

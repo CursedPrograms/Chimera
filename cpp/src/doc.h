@@ -47,6 +47,14 @@ struct LayerGroup {
     bool visible = true, expanded = false, hasMask = false, maskOn = true, passThrough = true, locked = false;
     int knockout = 0;
     std::vector<uint8_t> mask;
+    // a group's layer style and Blending Options, as a layer's (Photoshop styles groups too): the group renders
+    // isolated, then its effects and Blend If apply to the merged result
+    std::vector<LayerEffect> effects;
+    bool effectsOn = true;
+    float fillOpacity = 1.0f;
+    bool blendInterior = false, transparencyShapes = true;
+    uint8_t blendIf[4][2][4] = {{{0, 0, 255, 255}, {0, 0, 255, 255}}, {{0, 0, 255, 255}, {0, 0, 255, 255}},
+                                {{0, 0, 255, 255}, {0, 0, 255, 255}}, {{0, 0, 255, 255}, {0, 0, 255, 255}}};
 };
 
 struct LayerTreeEntry { bool group = false; int id = 0, layerIndex = -1, depth = 0; std::vector<int> path; };
@@ -318,6 +326,10 @@ void clearClippingPath(Doc& d);
 // ---- layer styles (layerfx.cpp)
 struct FxPatternRef { std::string name; Image img; };   // a copy: the app's list may move
 void setEffectPatterns(const std::vector<FxPatternRef>& patterns);   // the patterns Pattern Overlay & co. can use
+// a group's style: effects, Fill below 100 % or Blend If (any of them makes the group render isolated)
+bool groupHasStyle(const LayerGroup& g);
+void groupStyleToLayer(const LayerGroup& g, Layer& l);     // its blend, opacity, Fill, effects and Blend If onto a layer
+void layerStyleToGroup(const Layer& l, LayerGroup& g);     // and back (the Layer Style dialog edits a group this way)
 bool layerHasEffects(const Layer& l);            // an enabled effect, and the layer's effects switched on
 int effectsMargin(const Layer& l);               // how far its effects reach past its pixels
 // the layer and its effects composited onto buf (float RGBA, straight alpha, over r); cov: a clipped layer's base

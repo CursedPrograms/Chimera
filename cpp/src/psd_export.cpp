@@ -354,7 +354,8 @@ struct ExportCtx {
         folder.opacity = q255(grp.opacity);
         folder.flags = LayerFlags{uint8_t(LayerFlags::BIT4_USEFUL | LayerFlags::PIXEL_DATA_IRRELEVANT)};
         folder.flags.setHidden(!grp.visible);
-        folder.blendingRanges = BlendingRanges::full(3);
+        Layer styleOf; groupStyleToLayer(grp, styleOf);
+        folder.blendingRanges = rangesFromLayerBlendIf(styleOf, 3);
         folder.name = legacyName(grp.name);
 
         if (grp.hasMask && doc.w > 0 && doc.h > 0 && grp.mask.size() >= size_t(doc.w) * size_t(doc.h)) {
@@ -369,6 +370,8 @@ struct ExportCtx {
         folder.blocks.push_back(TaggedBlock::sectionDivider(divKind, grpBm));
         if (grp.locked) folder.blocks.push_back(TaggedBlock::protection(0x80000000u)); // all locked
         if (grp.knockout != KNOCKOUT_NONE) folder.blocks.push_back(TaggedBlock::flagBlock("knko", uint8_t(grp.knockout)));
+        if (grp.fillOpacity < 1.0f) folder.blocks.push_back(TaggedBlock::fillOpacity(q255(grp.fillOpacity)));
+        if (!grp.effects.empty()) folder.blocks.push_back(TaggedBlock::make("lfx2", writeLfx2(grp.effectsOn, grp.effects)));
 
         // Artboard block if this group owns an artboard
         const Artboard* board = nullptr;

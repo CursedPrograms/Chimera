@@ -8,6 +8,7 @@
 #include "vector_trace.h"
 #include "stylepresets.h"
 #include "contours.h"
+#include "psd.h"
 #include <cmath>
 #include "imgui_internal.h"
 
@@ -3616,6 +3617,63 @@ static bool scaleEffectsSizesDistancesAndPatterns() {
     Contours::scaleEffects(fx, 10);
     return fx[2].patternScale == 10 && fx[0].distance == 12.5f;
 }
+// ---------- layer styles and Blend If on groups (Photoshop styles groups too: the group renders isolated, its effects
+// and Blend If apply to the merged result)
+static Doc styledGroupDoc() {
+    Doc d = newDoc(40, 40, false);
+    d.layers[0] = solidLayer(d, "bg", 255, 255, 255);
+    d.layers.push_back(solidLayer(d, "square", 0, 0, 0));
+    for (int y = 0; y < 40; ++y) for (int x = 0; x < 40; ++x) if (x < 10 || x >= 20 || y < 10 || y >= 20) d.layers[1].img.at(x, y)[3] = 0;
+    d.layers.push_back(solidLayer(d, "none", 0, 0, 0, 0));
+    groupLayers(d, {1, 2});
+    return d;
+}
+static bool groupDropShadowRendersEvenInAFarTile() {
+    Doc d = styledGroupDoc();
+    Image plain; composite(d, plain, {0, 0, 40, 40}, false);
+    if (plain.at(17, 22)[0] != 255) return false;
+    d.groups[0].effects.push_back(defaultEffect(FX_DROP_SHADOW));
+    d.groups[0].effects.back().enabled = true;
+    if (!groupHasStyle(d.groups[0])) return false;
+    Image full; composite(d, full, {0, 0, 40, 40}, false);
+    Image tile; composite(d, tile, {15, 21, 20, 25}, false);   // a region away from the group's pixels sees the shadow
+    if (full.at(17, 22)[0] > 200 || tile.at(17, 22)[0] != full.at(17, 22)[0] || full.at(5, 5)[0] != 255) return false;
+    d.groups[0].effectsOn = false;
+    Image off; composite(d, off, {0, 0, 40, 40}, false);
+    return off.at(17, 22)[0] == 255 && !groupHasStyle(d.groups[0]);
+}
+static bool groupBlendIfAndFillApplyToTheMergedGroup() {
+    Doc d = styledGroupDoc();
+    d.groups[0].blendIf[0][0][0] = d.groups[0].blendIf[0][0][1] = 128;   // This Layer: hide below mid grey
+    Image out; composite(d, out, {0, 0, 40, 40}, false);
+    if (out.at(15, 15)[0] != 255) return false;   // the black square is hidden
+    Doc f = styledGroupDoc();
+    f.groups[0].fillOpacity = 0;   // Fill 0: the group's pixels go, its stroke stays
+    LayerEffect st = defaultEffect(FX_STROKE); st.enabled = true; st.size = 2; st.color[0] = 1; st.color[1] = st.color[2] = 0;
+    f.groups[0].effects.push_back(st);
+    composite(f, out, {0, 0, 40, 40}, false);
+    return out.at(15, 15)[0] == 255 && out.at(15, 15)[1] == 255 && out.at(10, 15)[0] > 200 && out.at(10, 15)[1] < 60;   // the stroke (inside by default)
+}
+static bool groupStyleSurvivesProjectAndPsd() {
+    Doc d = styledGroupDoc();
+    LayerGroup& g = d.groups[0];
+    g.effects.push_back(defaultEffect(FX_OUTER_GLOW)); g.effects.back().enabled = true; g.effects.back().size = 7;
+    g.fillOpacity = 0.5f; g.blendIf[1][1][3] = 200;
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / "chimera-group-style-selftest.chimera";
+    std::string error; Doc loaded;
+    const bool ok = saveProject(d, file.u8string(), error) && openDoc(file.u8string(), loaded, error);
+    std::error_code ec; std::filesystem::remove(file, ec);
+    if (!ok || loaded.groups.size() != 1) return false;
+    const LayerGroup& lg = loaded.groups[0];
+    if (lg.effects.size() != 1 || lg.effects[0].kind != FX_OUTER_GLOW || lg.effects[0].size != 7 || lg.fillOpacity != 0.5f || lg.blendIf[1][1][3] != 200) return false;
+    // and through Photoshop's format: the folder record carries lfx2, Fill and the blending ranges
+    std::vector<uint8_t> bytes;
+    if (Psd::exportPsdBytes(d, bytes)) return false;
+    Doc back;
+    if (!Psd::importPsdBytes(bytes, back, error) || back.groups.size() != 1) return false;
+    const LayerGroup& pg = back.groups[0];
+    return pg.effects.size() == 1 && pg.effects[0].kind == FX_OUTER_GLOW && std::fabs(pg.fillOpacity - 0.5f) < 0.01f && pg.blendIf[1][1][3] == 200;
+}
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -3802,6 +3860,9 @@ int runSelfTests() {
         {"contour .shc files round trip, version 1, hostile input, long names", contourShcRoundTripsAndRejectsHostileInput},
         {"user contours: unique names, Linear as a curve, the library file", contourLibraryNamesAndFile},
         {"Scale Effects: sizes, distances, pattern scales kept in range", scaleEffectsSizesDistancesAndPatterns},
+        {"a group's drop shadow, even in a tile away from its pixels; Show Effects off", groupDropShadowRendersEvenInAFarTile},
+        {"a group's Blend If and Fill apply to the merged group", groupBlendIfAndFillApplyToTheMergedGroup},
+        {"a group's style survives a project and a PSD round trip", groupStyleSurvivesProjectAndPsd},
     };
     int total = (int)(sizeof(tests) / sizeof(tests[0]));
     int failed = 0;
