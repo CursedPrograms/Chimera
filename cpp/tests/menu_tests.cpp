@@ -11,6 +11,7 @@
 #include "menu_layer.h"
 #include "menu_type.h"
 #include "menu_select.h"
+#include "menu_view.h"
 #include "util.h"
 #include <algorithm>
 #include <cmath>
@@ -888,6 +889,93 @@ static bool testSelectGrowSimilarTransformShapeAndChannels() {
     return true;
 }
 
+// 17. Filter extras: Relight (Retinex Lambertian) & Color to Alpha (exact unmix round-trip)
+// after PhotoCraft (crates/algo/src/relight.rs, color_to_alpha.rs)
+static bool testFilterRelightAndColorToAlpha() {
+    // Color to Alpha: key color becomes fully transparent; 50% red over white unmixes to pure red @ 50% alpha
+    float white[3] = {1.0f, 1.0f, 1.0f};
+    float pKey[3] = {1.0f, 1.0f, 1.0f};
+    if (MenuView::c2aUnmixPixel(pKey, white, 0.0f, 1.0f) != 0.0f) return false;
+    float pPink[3] = {1.0f, 0.5f, 0.5f};
+    float a = MenuView::c2aUnmixPixel(pPink, white, 0.0f, 1.0f);
+    if (std::abs(a - 0.5f) > 1e-4f || pPink[0] < 0.99f || pPink[1] > 0.01f || pPink[2] > 0.01f) return false;
+
+    Image im(16, 16);
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x) {
+            uint8_t* p = im.at(x, y);
+            p[0] = 255; p[1] = (x < 8) ? 255 : 128; p[2] = (x < 8) ? 255 : 128; p[3] = 255;
+        }
+    MenuView::ColorToAlphaOpts co;
+    MenuView::applyColorToAlpha(im, co);
+    if (im.at(2, 8)[3] != 0 || im.at(12, 8)[3] < 120 || im.at(12, 8)[3] > 135) return false;
+
+    // Relight: intensity=0 is identity; positive intensity with left vs right lamp shifts shading direction
+    Image hill(32, 32);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x) {
+            float dx = (x - 16.0f) / 14.0f, dy = (y - 16.0f) / 14.0f;
+            float h = std::max(0.15f, 0.9f - 0.5f * (dx * dx + dy * dy));
+            uint8_t* p = hill.at(x, y);
+            p[0] = p[1] = p[2] = to8(h); p[3] = 255;
+        }
+    Image id = hill;
+    MenuView::RelightOpts ro0; ro0.intensity = 0.0f;
+    MenuView::applyRelight(id, ro0);
+    if (id.px != hill.px) return false;
+
+    Image litRight = hill, litLeft = hill;
+    MenuView::RelightOpts roR; roR.angle = 0.0f; roR.elevation = 30.0f; roR.intensity = 90.0f; roR.ambient = 20.0f; roR.softness = 30.0f;
+    MenuView::RelightOpts roL = roR; roL.angle = 180.0f;
+    MenuView::applyRelight(litRight, roR);
+    MenuView::applyRelight(litLeft, roL);
+    if (!(litRight.at(22, 16)[0] > litRight.at(10, 16)[0] && litLeft.at(10, 16)[0] > litLeft.at(22, 16)[0])) return false;
+    return true;
+}
+
+// 18. View: Proof Setup (Viénot 1999 Protanopia/Deuteranopia, CMYK Plates), Gamut Warning, 32-bit Preview & Guides
+// after PhotoCraft (crates/engine/src/proof_sim.rs, guide_layout.rs)
+static bool testViewProofGamutHdrAndGuides() {
+    // Viénot dichromat: neutral gray stays neutral; pure red loses redness under Protanopia
+    float gray[3] = {0.5f, 0.5f, 0.5f}, gOut[3];
+    MenuView::simulateDichromatLinear(gray, true, gOut);
+    if (std::abs(gOut[0] - gOut[1]) > 0.02f || std::abs(gOut[1] - gOut[2]) > 0.02f) return false;
+    float red[3] = {1.0f, 0.0f, 0.0f}, rOut[3];
+    MenuView::simulateDichromatLinear(red, true, rOut);
+    if (!(rOut[0] < 0.35f && rOut[1] > 0.1f)) return false;
+
+    // Cyan plate of pure cyan (0, 1, 1) -> full ink (gray = 0); pure white -> no ink (gray = 1)
+    float cyan[3] = {0.0f, 1.0f, 1.0f};
+    MenuView::applyProofPixel(cyan, MenuView::PROOF_CYAN_PLATE);
+    if (cyan[0] > 0.02f || cyan[1] > 0.02f || cyan[2] > 0.02f) return false;
+
+    // Gamut Warning: pure neon green (0, 1, 0) is out of CMYK gamut; neutral gray (0.5, 0.5, 0.5) is in gamut
+    if (!MenuView::isOutOfCmykGamut(0.0f, 1.0f, 0.0f)) return false;
+    if (MenuView::isOutOfCmykGamut(0.5f, 0.5f, 0.5f)) return false;
+
+    // 32-bit preview Exposure +1 stop brightens mid-gray
+    Image hdr(4, 4);
+    for (int i = 0; i < 16; ++i) { hdr.px[i * 4 + 0] = hdr.px[i * 4 + 1] = hdr.px[i * 4 + 2] = 100; hdr.px[i * 4 + 3] = 255; }
+    MenuView::ViewDisplayOpts vd; vd.hdrPreview = true; vd.hdrExposure = 1.0f; vd.hdrGamma = 1.0f;
+    MenuView::applyViewDisplayTransform(hdr, {0, 0, 4, 4}, vd);
+    if (!(hdr.px[0] > 130)) return false;
+
+    // Guide Layout (2 cols, 2 rows, 10px margins, 10px gutter) + Guides From Shape + Clear Canvas Guides
+    Doc d = newDoc(200, 100, true);
+    MenuView::GuideLayoutOpts gl;
+    gl.columns = 2; gl.rows = 2; gl.colGutter = 10; gl.rowGutter = 10;
+    gl.marginTop = gl.marginBottom = gl.marginLeft = gl.marginRight = 10;
+    gl.clearExisting = true;
+    int added = MenuView::applyGuideLayout(d, gl);
+    if (added < 8 || d.guides.size() != (size_t)added) return false;
+    Shape sh; sh.kind = SHAPE_RECT; sh.x0 = 30; sh.y0 = 20; sh.x1 = 90; sh.y1 = 80; sh.fillOn = true;
+    Fill fl; fl.kind = FILL_SOLID;
+    addShapeLayer(d, sh, fl);
+    if (MenuView::addGuidesFromShape(d, d.active) != 6) return false;
+    if (MenuView::clearCanvasGuides(d) <= 0 || !d.guides.empty()) return false;
+    return true;
+}
+
 } // namespace
 
 int runMenuSelfTests(int& totalOut) {
@@ -909,6 +997,8 @@ int runMenuSelfTests(int& totalOut) {
         {"Type: Work Path, Convert to Shape, Point<->Paragraph, Lorem Ipsum, Missing Fonts & Defaults", testTypeWorkPathShapeParagraphLoremAndFonts},
         {"Select: Color Range (Sampled/Hue/Tonal), Focus Area (Modified Laplacian) & Sky Segmentation", testSelectColorRangeFocusAndSky},
         {"Select: Grow, Similar, Transform Selection, Convert to Shape, Save/Load Channel & Find Layers", testSelectGrowSimilarTransformShapeAndChannels},
+        {"Filter extras: Relight (Retinex Lambertian) & Color to Alpha (exact unmix round-trip)", testFilterRelightAndColorToAlpha},
+        {"View: Proof Setup (Viénot Protanopia/CMYK Plates), Gamut Warning, 32-bit Preview & Guide Layout", testViewProofGamutHdrAndGuides},
     };
     int failed = 0;
     for (const Test& t : tests) {

@@ -32,6 +32,7 @@
 #include "menu_layer.h"
 #include "menu_type.h"
 #include "menu_select.h"
+#include "menu_view.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -641,6 +642,8 @@ static void uploadView() {
     }
     if (dirty.empty()) return;
     composite(doc, view, dirty, showMask && (doc.cur().hasMask || doc.cur().hasVectorMask));
+    extern MenuView::ViewDisplayOpts gViewDisplay;
+    MenuView::applyViewDisplayTransform(view, dirty, gViewDisplay);
     // Select > Edit in Quick Mask Mode: 50% red rubylith over unselected pixels
     extern bool gQuickMaskMode;
     if (gQuickMaskMode) {
@@ -5123,6 +5126,183 @@ static void drawSelectDialogs() {
         ImGui::SameLine();
         if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
+    }
+}
+
+// ---------- Filter extras (Relight, Color to Alpha) & View menu state/dialogs ----------
+MenuView::ViewDisplayOpts gViewDisplay;
+static bool gViewFlipH = false;
+static bool gParCorrection = false;
+static float gPixelAspectRatio = 1.0f;
+static int gScreenMode = 0;                      // 0 Standard, 1 Full With Menu, 2 Full Screen
+static bool gShowExtras = true;
+static bool gShowLayerEdges = false;
+static bool gShowSelEdges = true;
+static bool gShowTargetPath = true;
+static bool gShowGrid = false;
+static int gGridSpacing = 64;
+static bool gShowGuides = true;
+static bool gShowCanvasGuides = true;
+static bool gShowBoardGuides = true;
+static bool gShowCount = true;
+static bool gShowSmartGuides = true;
+static bool gShowSlices = true;
+static bool gShowNotes = true;
+static bool gShowPixelGrid = true;
+static bool gShowBrushPreview = true;
+static bool gShowRulers = false;
+static bool gSnapOn = true;
+static bool gSnapGuides = true, gSnapGrid = true, gSnapLayers = true, gSnapSlices = true, gSnapBounds = true;
+static bool gSlicesLocked = false;
+static bool gPatternPreview = false;
+static bool gPixelArtPreview = false;
+static float gPixelArtZoom = 1.0f;
+
+static bool relightDlgAsk = false;
+static MenuView::RelightOpts relightOpts;
+static bool c2aDlgAsk = false;
+static MenuView::ColorToAlphaOpts c2aOpts;
+static bool hdrPrevDlgAsk = false;
+static bool newGuideDlgAsk = false;
+static bool newGuideVert = true;
+static float newGuidePos = 100.0f;
+static bool guideLayoutDlgAsk = false;
+static MenuView::GuideLayoutOpts guideLayoutOpts;
+static bool customParDlgAsk = false;
+
+static void drawViewDialogs() {
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+
+    // 1. Filter > Render > Relight...
+    if (relightDlgAsk) { ImGui::OpenPopup("Relight"); relightDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Relight", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderFloat("Angle", &relightOpts.angle, -180.0f, 180.0f, "%.0f deg");
+        ImGui::SliderFloat("Elevation", &relightOpts.elevation, 0.0f, 90.0f, "%.0f deg");
+        ImGui::SliderFloat("Intensity", &relightOpts.intensity, 0.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Ambient", &relightOpts.ambient, 0.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Warmth", &relightOpts.warmth, -100.0f, 100.0f, "%.0f");
+        ImGui::SliderFloat("Softness", &relightOpts.softness, 1.0f, 100.0f, "%.0f%%");
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            if (pixelLayer()) {
+                remember("Relight");
+                MenuView::applyRelight(doc.cur().img, relightOpts);
+                changed();
+            } else say("Relight requires a pixel layer");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 2. Filter > Other > Color to Alpha...
+    if (c2aDlgAsk) { ImGui::OpenPopup("Color to Alpha"); c2aDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Color to Alpha", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::ColorEdit3("Color", c2aOpts.color);
+        ImGui::SliderFloat("Transparency Threshold", &c2aOpts.transparencyThreshold, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Opacity Threshold", &c2aOpts.opacityThreshold, 0.0f, 1.0f, "%.2f");
+        if (c2aOpts.opacityThreshold < c2aOpts.transparencyThreshold)
+            c2aOpts.opacityThreshold = c2aOpts.transparencyThreshold;
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            if (pixelLayer()) {
+                remember("Color to Alpha");
+                if (doc.layers[doc.active].name == "Background") doc.layers[doc.active].name = "Layer 0";
+                MenuView::applyColorToAlpha(doc.cur().img, c2aOpts);
+                changed();
+            } else say("Color to Alpha requires a pixel layer");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 3. View > 32-bit Preview Options...
+    if (hdrPrevDlgAsk) { ImGui::OpenPopup("32-bit Preview Options"); hdrPrevDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("32-bit Preview Options", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::Checkbox("Enable 32-bit Preview", &gViewDisplay.hdrPreview)) changed();
+        if (ImGui::SliderFloat("Exposure", &gViewDisplay.hdrExposure, -10.0f, 10.0f, "%.2f stops")) { gViewDisplay.hdrPreview = true; changed(); }
+        if (ImGui::SliderFloat("Gamma", &gViewDisplay.hdrGamma, 0.1f, 5.0f, "%.2f")) { gViewDisplay.hdrPreview = true; changed(); }
+        if (ImGui::Button("Reset")) { gViewDisplay.hdrExposure = 0.0f; gViewDisplay.hdrGamma = 1.0f; gViewDisplay.hdrPreview = false; changed(); }
+        ImGui::SameLine();
+        if (ImGui::Button("OK", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 4. View > Guides > New Guide...
+    if (newGuideDlgAsk) { ImGui::OpenPopup("New Guide"); newGuideDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("New Guide", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::RadioButton("Vertical", newGuideVert)) newGuideVert = true;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Horizontal", !newGuideVert)) newGuideVert = false;
+        ImGui::SliderFloat("Position (px)", &newGuidePos, 0.0f, (float)std::max(doc.w, doc.h), "%.1f px");
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("New Guide");
+            MenuView::addGuideUnique(doc, newGuideVert, newGuidePos);
+            gShowExtras = true; gShowGuides = true;
+            changed();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 5. View > Guides > New Guide Layout...
+    if (guideLayoutDlgAsk) { ImGui::OpenPopup("New Guide Layout"); guideLayoutDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("New Guide Layout", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderInt("Columns", &guideLayoutOpts.columns, 0, 24);
+        ImGui::SliderFloat("Column Gutter", &guideLayoutOpts.colGutter, 0.0f, 200.0f, "%.0f px");
+        ImGui::SliderInt("Rows", &guideLayoutOpts.rows, 0, 24);
+        ImGui::SliderFloat("Row Gutter", &guideLayoutOpts.rowGutter, 0.0f, 200.0f, "%.0f px");
+        ImGui::SliderFloat("Margin Top", &guideLayoutOpts.marginTop, 0.0f, 200.0f, "%.0f px");
+        ImGui::SliderFloat("Margin Left", &guideLayoutOpts.marginLeft, 0.0f, 200.0f, "%.0f px");
+        ImGui::SliderFloat("Margin Bottom", &guideLayoutOpts.marginBottom, 0.0f, 200.0f, "%.0f px");
+        ImGui::SliderFloat("Margin Right", &guideLayoutOpts.marginRight, 0.0f, 200.0f, "%.0f px");
+        ImGui::Checkbox("Clear Existing Guides", &guideLayoutOpts.clearExisting);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("New Guide Layout");
+            MenuView::applyGuideLayout(doc, guideLayoutOpts);
+            gShowExtras = true; gShowGuides = true;
+            changed();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 6. Custom Pixel Aspect Ratio...
+    if (customParDlgAsk) { ImGui::OpenPopup("Custom Pixel Aspect Ratio"); customParDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Custom Pixel Aspect Ratio", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderFloat("Factor", &gPixelAspectRatio, 0.25f, 4.0f, "%.3f");
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) { gParCorrection = true; ImGui::CloseCurrentPopup(); }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 7. Pixel Art Preview floating window (nearest-neighbor crisp 1:1 / 2x / 4x preview)
+    if (gPixelArtPreview && !noDoc && viewTex) {
+        ImGui::SetNextWindowSize(ImVec2(260, 260), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Pixel Art Preview", &gPixelArtPreview)) {
+            ImGui::SliderFloat("Scale", &gPixelArtZoom, 0.25f, 8.0f, "%.2fx");
+            glBindTexture(GL_TEXTURE_2D, viewTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            ImGui::Image((ImTextureID)(intptr_t)viewTex, ImVec2(doc.w * gPixelArtZoom, doc.h * gPixelArtZoom));
+        }
+        ImGui::End();
     }
 }
 
@@ -10320,8 +10500,100 @@ static void drawCanvas() {
     if (!cropHasBeyond) dl->AddImageQuad((ImTextureID)(intptr_t)checkerTex, a, b, c, d, uv0, uv1, uv2, uv3);
     glBindTexture(GL_TEXTURE_2D, viewTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, zoom >= 2 ? GL_NEAREST : GL_LINEAR);
-    dl->AddImageQuad((ImTextureID)(intptr_t)viewTex, a, b, c, d, uv0, ImVec2(1, 0), ImVec2(1, 1), ImVec2(0, 1));
+    const ImVec2 tUv0 = gViewFlipH ? ImVec2(1, 0) : ImVec2(0, 0);
+    const ImVec2 tUv1 = gViewFlipH ? ImVec2(0, 0) : ImVec2(1, 0);
+    const ImVec2 tUv2 = gViewFlipH ? ImVec2(0, 1) : ImVec2(1, 1);
+    const ImVec2 tUv3 = gViewFlipH ? ImVec2(1, 1) : ImVec2(0, 1);
+    if (gPatternPreview) {
+        for (int ty = -1; ty <= 1; ++ty) {
+            for (int tx = -1; tx <= 1; ++tx) {
+                if (tx == 0 && ty == 0) continue;
+                const float ox = (float)(tx * doc.w), oy = (float)(ty * doc.h);
+                dl->AddImageQuad((ImTextureID)(intptr_t)viewTex,
+                                 toScreen(ox, oy), toScreen(ox + doc.w, oy),
+                                 toScreen(ox + doc.w, oy + doc.h), toScreen(ox, oy + doc.h),
+                                 tUv0, tUv1, tUv2, tUv3, IM_COL32(255, 255, 255, 190));
+            }
+        }
+    }
+    if (gParCorrection && std::fabs(gPixelAspectRatio - 1.0f) > 1e-3f) {
+        const float cx = (a.x + b.x) * 0.5f;
+        auto parX = [&](ImVec2 p) { return ImVec2(cx + (p.x - cx) * gPixelAspectRatio, p.y); };
+        dl->AddImageQuad((ImTextureID)(intptr_t)viewTex, parX(a), parX(b), parX(c), parX(d), tUv0, tUv1, tUv2, tUv3);
+    } else {
+        dl->AddImageQuad((ImTextureID)(intptr_t)viewTex, a, b, c, d, tUv0, tUv1, tUv2, tUv3);
+    }
     dl->AddQuad(a, b, c, d, C_LINE);
+    // View > Show > Grid, Pixel Grid, Guides, Layer Edges & Rulers
+    if (gShowExtras) {
+        if (gShowGrid && gGridSpacing >= 4) {
+            const ImU32 gCol = IM_COL32(140, 160, 190, 90);
+            for (int x = gGridSpacing; x < doc.w; x += gGridSpacing)
+                dl->AddLine(toScreen((float)x, 0.0f), toScreen((float)x, (float)doc.h), gCol, 1.0f);
+            for (int y = gGridSpacing; y < doc.h; y += gGridSpacing)
+                dl->AddLine(toScreen(0.0f, (float)y), toScreen((float)doc.w, (float)y), gCol, 1.0f);
+        }
+        if (gShowPixelGrid && zoom >= 8.0f && doc.w <= 512 && doc.h <= 512) {
+            const ImU32 pgCol = IM_COL32(180, 180, 190, 55);
+            for (int x = 1; x < doc.w; ++x)
+                dl->AddLine(toScreen((float)x, 0.0f), toScreen((float)x, (float)doc.h), pgCol, 1.0f);
+            for (int y = 1; y < doc.h; ++y)
+                dl->AddLine(toScreen(0.0f, (float)y), toScreen((float)doc.w, (float)y), pgCol, 1.0f);
+        }
+        if (gShowGuides && !doc.guides.empty()) {
+            const ImU32 guideCol = IM_COL32(60, 210, 255, 220);
+            for (const auto& g : doc.guides) {
+                if (g.vertical) {
+                    ImVec2 p0 = toScreen(g.pos, -10000.0f), p1 = toScreen(g.pos, (float)doc.h + 10000.0f);
+                    dl->AddLine(p0, p1, guideCol, 1.0f);
+                } else {
+                    ImVec2 p0 = toScreen(-10000.0f, g.pos), p1 = toScreen((float)doc.w + 10000.0f, g.pos);
+                    dl->AddLine(p0, p1, guideCol, 1.0f);
+                }
+            }
+        }
+        if (gShowLayerEdges && !doc.layers.empty()) {
+            Rect lb = MenuLayer::layerContentBounds(doc, doc.cur());
+            if (!lb.empty()) {
+                ImVec2 q[4] = {toScreen((float)lb.x0, (float)lb.y0), toScreen((float)lb.x1, (float)lb.y0),
+                               toScreen((float)lb.x1, (float)lb.y1), toScreen((float)lb.x0, (float)lb.y1)};
+                dl->AddPolyline(q, 4, IM_COL32(0, 123, 183, 220), ImDrawFlags_Closed, 1.25f);
+            }
+        }
+    }
+    if (gShowRulers) {
+        const float rSz = 20.0f;
+        const ImVec2 c0 = canvasPos, c1(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y);
+        dl->AddRectFilled(c0, ImVec2(c1.x, c0.y + rSz), IM_COL32(36, 38, 42, 245));
+        dl->AddRectFilled(c0, ImVec2(c0.x + rSz, c1.y), IM_COL32(36, 38, 42, 245));
+        dl->AddLine(ImVec2(c0.x, c0.y + rSz), ImVec2(c1.x, c0.y + rSz), IM_COL32(72, 75, 82, 255));
+        dl->AddLine(ImVec2(c0.x + rSz, c0.y), ImVec2(c0.x + rSz, c1.y), IM_COL32(72, 75, 82, 255));
+        int step = 100;
+        if (zoom >= 2.0f) step = 25;
+        else if (zoom >= 0.8f) step = 50;
+        else if (zoom < 0.35f) step = 200;
+        char lbl[16];
+        for (int x = 0; x <= doc.w; x += step) {
+            float sx = toScreen((float)x, 0.0f).x;
+            if (sx < c0.x + rSz || sx > c1.x) continue;
+            dl->AddLine(ImVec2(sx, c0.y + rSz - 7), ImVec2(sx, c0.y + rSz), IM_COL32(170, 175, 185, 255));
+            snprintf(lbl, sizeof lbl, "%d", x);
+            dl->AddText(ImVec2(sx + 2, c0.y + 2), IM_COL32(185, 190, 200, 255), lbl);
+        }
+        for (int y = 0; y <= doc.h; y += step) {
+            float sy = toScreen(0.0f, (float)y).y;
+            if (sy < c0.y + rSz || sy > c1.y) continue;
+            dl->AddLine(ImVec2(c0.x + rSz - 7, sy), ImVec2(c0.x + rSz, sy), IM_COL32(170, 175, 185, 255));
+            snprintf(lbl, sizeof lbl, "%d", y);
+            dl->AddText(ImVec2(c0.x + 2, sy + 2), IM_COL32(185, 190, 200, 255), lbl);
+        }
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        if (mp.x >= c0.x + rSz && mp.x <= c1.x)
+            dl->AddLine(ImVec2(mp.x, c0.y), ImVec2(mp.x, c0.y + rSz), IM_COL32(0, 123, 183, 255), 1.5f);
+        if (mp.y >= c0.y + rSz && mp.y <= c1.y)
+            dl->AddLine(ImVec2(c0.x, mp.y), ImVec2(c0.x + rSz, mp.y), IM_COL32(0, 123, 183, 255), 1.5f);
+        dl->AddRectFilled(c0, ImVec2(c0.x + rSz, c0.y + rSz), IM_COL32(44, 47, 52, 255));
+    }
     if (std::fabs(viewRotation) > 0.05f && !(tool == T_CROP && cropPending && !cropClassicMode)) {
         const ImVec2 q(canvasPos.x + canvasSize.x - 24, canvasPos.y + 24);
         dl->AddCircleFilled(q, 14, C_WELL, 24);
@@ -15792,6 +16064,7 @@ static void menus() {
             if (item("Fibers...")) openFilterDlg("filter.render.fibers");
             if (item("Lens Flare...")) openFilterDlg("filter.render.lensFlare");
             if (item("Lighting Effects...")) openFilterDlg("filter.render.lightingEffects");
+            if (item("Relight...")) relightDlgAsk = true;
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Sharpen")) {
@@ -15826,6 +16099,7 @@ static void menus() {
             if (item("Maximum...")) openFilterDlg("filter.other.maximum");
             if (item("Minimum...")) openFilterDlg("filter.other.minimum");
             if (item("Offset...")) openFilterDlg("filter.other.offset");
+            if (item("Color to Alpha...")) c2aDlgAsk = true;
             ImGui::EndMenu();
         }
         ImGui::Separator();
@@ -15837,10 +16111,141 @@ static void menus() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("View")) {
-        if (item("Fit on Screen", "Ctrl+0")) fit();
-        if (item("100%", "Ctrl+1")) zoomAt(1, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
-        if (item("Zoom In", "Ctrl++")) zoomAt(zoom * 1.25f, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
-        if (item("Zoom Out", "Ctrl+-")) zoomAt(zoom / 1.25f, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
+        if (ImGui::BeginMenu("Proof Setup", !noDoc)) {
+            for (int k = 0; k < MenuView::PROOF_COUNT; ++k) {
+                if (k == MenuView::PROOF_CYAN_PLATE || k == MenuView::PROOF_LEGACY_MAC_18 || k == MenuView::PROOF_PROTANOPIA)
+                    ImGui::Separator();
+                if (ImGui::MenuItem(MenuView::proofKindName(k), nullptr, gViewDisplay.proofKind == k)) {
+                    gViewDisplay.proofKind = k;
+                    gViewDisplay.proofColors = true;
+                    changed();
+                }
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Proof Colors", "Ctrl+Y", gViewDisplay.proofColors, !noDoc)) {
+            gViewDisplay.proofColors = !gViewDisplay.proofColors;
+            changed();
+        }
+        if (ImGui::MenuItem("Gamut Warning", "Ctrl+Shift+Y", gViewDisplay.gamutWarning, !noDoc)) {
+            gViewDisplay.gamutWarning = !gViewDisplay.gamutWarning;
+            changed();
+        }
+        if (ImGui::BeginMenu("Pixel Aspect Ratio", !noDoc)) {
+            struct ParPreset { const char* name; float par; };
+            static const ParPreset kPars[] = {
+                {"Square", 1.0f}, {"D1/DV NTSC (0.91)", 0.9091f}, {"D1/DV PAL (1.09)", 1.0940f},
+                {"D1/DV NTSC Widescreen (1.21)", 1.2121f}, {"HDV 1080 / DVCPRO HD 720 (1.33)", 1.3333f},
+                {"D1/DV PAL Widescreen (1.46)", 1.4587f}, {"Anamorphic 2:1 (2.0)", 2.0f}
+            };
+            for (const auto& pp : kPars) {
+                if (ImGui::MenuItem(pp.name, nullptr, std::fabs(gPixelAspectRatio - pp.par) < 0.005f)) {
+                    gPixelAspectRatio = pp.par;
+                    gParCorrection = (std::fabs(pp.par - 1.0f) > 0.005f);
+                }
+            }
+            ImGui::Separator();
+            if (item("Custom Pixel Aspect Ratio...")) customParDlgAsk = true;
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Pixel Aspect Ratio Correction", nullptr, gParCorrection, !noDoc)) gParCorrection = !gParCorrection;
+        if (item("32-bit Preview Options...", nullptr, !noDoc)) hdrPrevDlgAsk = true;
+        ImGui::Separator();
+        if (item("Zoom In", "Ctrl++", !noDoc)) zoomAt(zoom * 1.25f, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
+        if (item("Zoom Out", "Ctrl+-", !noDoc)) zoomAt(zoom / 1.25f, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
+        if (item("Fit on Screen", "Ctrl+0", !noDoc)) fit();
+        if (item("Fit Layer(s) on Screen", nullptr, !noDoc)) {
+            Rect b = MenuLayer::layerContentBounds(doc, doc.cur());
+            if (!b.empty()) {
+                float zw = (canvasSize.x - 60.0f) / std::max(1, b.x1 - b.x0);
+                float zh = (canvasSize.y - 60.0f) / std::max(1, b.y1 - b.y0);
+                zoom = std::clamp(std::min(zw, zh), 0.05f, 32.0f);
+                origin.x = canvasSize.x * 0.5f - (b.x0 + b.x1) * 0.5f * zoom;
+                origin.y = canvasSize.y * 0.5f - (b.y0 + b.y1) * 0.5f * zoom;
+            } else fit();
+        }
+        if (item("Fit Artboard on Screen", nullptr, !noDoc && !doc.artboards.empty())) {
+            int bi = artboardOfLayer(doc, doc.active);
+            const Rect& b = doc.artboards[bi >= 0 ? bi : 0].rect;
+            float zw = (canvasSize.x - 60.0f) / std::max(1, b.x1 - b.x0);
+            float zh = (canvasSize.y - 60.0f) / std::max(1, b.y1 - b.y0);
+            zoom = std::clamp(std::min(zw, zh), 0.05f, 32.0f);
+            origin.x = canvasSize.x * 0.5f - (b.x0 + b.x1) * 0.5f * zoom;
+            origin.y = canvasSize.y * 0.5f - (b.y0 + b.y1) * 0.5f * zoom;
+        }
+        if (item("100%", "Ctrl+1", !noDoc)) zoomAt(1, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
+        if (item("200%", nullptr, !noDoc)) zoomAt(2, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
+        if (item("Print Size", nullptr, !noDoc)) {
+            float scale = 96.0f / std::max(1.0f, doc.dpi);
+            zoomAt(scale, ImVec2(canvasPos.x + canvasSize.x / 2, canvasPos.y + canvasSize.y / 2));
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Flip Horizontal", nullptr, gViewFlipH, !noDoc)) gViewFlipH = !gViewFlipH;
+        if (item("Reset View", nullptr, !noDoc)) { viewRotation = 0.0f; gViewFlipH = false; gParCorrection = false; fit(); }
+        if (ImGui::BeginMenu("Screen Mode")) {
+            const char* smNames[] = {"Standard Screen Mode", "Full Screen Mode With Menu Bar", "Full Screen Mode"};
+            for (int i = 0; i < 3; ++i) {
+                if (ImGui::MenuItem(smNames[i], i == 0 ? "F" : nullptr, gScreenMode == i)) {
+                    gScreenMode = i;
+                    if (window) SDL_SetWindowFullscreen(window, i == 0 ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+                }
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Extras", "Ctrl+H", gShowExtras)) gShowExtras = !gShowExtras;
+        if (ImGui::BeginMenu("Show")) {
+            if (ImGui::MenuItem("Layer Edges", nullptr, gShowLayerEdges)) gShowLayerEdges = !gShowLayerEdges;
+            if (ImGui::MenuItem("Selection Edges", nullptr, gShowSelEdges)) gShowSelEdges = !gShowSelEdges;
+            if (ImGui::MenuItem("Target Path", nullptr, gShowTargetPath)) gShowTargetPath = !gShowTargetPath;
+            if (ImGui::MenuItem("Grid", "Ctrl+'", gShowGrid)) gShowGrid = !gShowGrid;
+            if (ImGui::MenuItem("Guides", "Ctrl+;", gShowGuides)) gShowGuides = !gShowGuides;
+            if (ImGui::MenuItem("Canvas Guides", nullptr, gShowCanvasGuides)) gShowCanvasGuides = !gShowCanvasGuides;
+            if (ImGui::MenuItem("Artboard Guides", nullptr, gShowBoardGuides)) gShowBoardGuides = !gShowBoardGuides;
+            if (ImGui::MenuItem("Count", nullptr, gShowCount)) gShowCount = !gShowCount;
+            if (ImGui::MenuItem("Smart Guides", nullptr, gShowSmartGuides)) gShowSmartGuides = !gShowSmartGuides;
+            if (ImGui::MenuItem("Slices", nullptr, gShowSlices)) gShowSlices = !gShowSlices;
+            if (ImGui::MenuItem("Notes", nullptr, gShowNotes)) gShowNotes = !gShowNotes;
+            if (ImGui::MenuItem("Pixel Grid", nullptr, gShowPixelGrid)) gShowPixelGrid = !gShowPixelGrid;
+            if (ImGui::MenuItem("Brush Preview", nullptr, gShowBrushPreview)) gShowBrushPreview = !gShowBrushPreview;
+            ImGui::Separator();
+            if (item("All")) { gShowExtras = gShowLayerEdges = gShowSelEdges = gShowTargetPath = gShowGrid = gShowGuides = gShowSlices = gShowNotes = gShowPixelGrid = true; }
+            if (item("None")) { gShowLayerEdges = gShowGrid = gShowGuides = gShowSlices = gShowNotes = gShowPixelGrid = false; }
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Rulers", "Ctrl+R", gShowRulers)) gShowRulers = !gShowRulers;
+        ImGui::Separator();
+        if (ImGui::MenuItem("Snap", "Ctrl+Shift+;", gSnapOn)) gSnapOn = !gSnapOn;
+        if (ImGui::BeginMenu("Snap To")) {
+            if (ImGui::MenuItem("Guides", nullptr, gSnapGuides)) gSnapGuides = !gSnapGuides;
+            if (ImGui::MenuItem("Grid", nullptr, gSnapGrid)) gSnapGrid = !gSnapGrid;
+            if (ImGui::MenuItem("Layers", nullptr, gSnapLayers)) gSnapLayers = !gSnapLayers;
+            if (ImGui::MenuItem("Slices", nullptr, gSnapSlices)) gSnapSlices = !gSnapSlices;
+            if (ImGui::MenuItem("Document Bounds", nullptr, gSnapBounds)) gSnapBounds = !gSnapBounds;
+            ImGui::Separator();
+            if (item("All")) gSnapGuides = gSnapGrid = gSnapLayers = gSnapSlices = gSnapBounds = true;
+            if (item("None")) gSnapGuides = gSnapGrid = gSnapLayers = gSnapSlices = gSnapBounds = false;
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Guides", !noDoc)) {
+            if (ImGui::MenuItem("Lock Guides", "Alt+Ctrl+;", doc.guidesLocked)) doc.guidesLocked = !doc.guidesLocked;
+            if (item("Clear Guides", nullptr, !doc.guides.empty())) { remember("Clear Guides"); doc.guides.clear(); changed(); }
+            if (item("Clear Canvas Guides", nullptr, !doc.guides.empty())) { remember("Clear Canvas Guides"); MenuView::clearCanvasGuides(doc); changed(); }
+            ImGui::Separator();
+            if (item("New Guide...")) newGuideDlgAsk = true;
+            if (item("New Guide Layout...")) guideLayoutDlgAsk = true;
+            if (item("New Guides From Shape")) {
+                remember("New Guides From Shape");
+                if (MenuView::addGuidesFromShape(doc, doc.active) > 0) { gShowExtras = gShowGuides = true; changed(); }
+                else hist.doUndo(doc);
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Lock Slices", nullptr, gSlicesLocked, !noDoc)) gSlicesLocked = !gSlicesLocked;
+        if (item("Clear Slices", nullptr, !noDoc && !doc.slices.empty())) { remember("Clear Slices"); doc.slices.clear(); changed(); }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Pattern Preview", nullptr, gPatternPreview, !noDoc)) gPatternPreview = !gPatternPreview;
+        if (ImGui::MenuItem("Pixel Art Preview", nullptr, gPixelArtPreview, !noDoc)) gPixelArtPreview = !gPixelArtPreview;
         ImGui::Separator();
         if (ImGui::MenuItem("Contextual Task Bar", nullptr, showContextualTaskBar)) showContextualTaskBar = !showContextualTaskBar;
         if (ImGui::MenuItem("Layer Comps", nullptr, showLayerComps)) showLayerComps = !showLayerComps;
@@ -16228,6 +16633,7 @@ void frame() {
     drawLayerDialogs();
     drawTypeDialogs();
     drawSelectDialogs();
+    drawViewDialogs();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -18583,6 +18989,68 @@ void script(const std::string& what) {
         crOpts.preset = MenuSelect::CR_SKIN_TONES; crOpts.fuzziness = 45.0f;
         crDlgAsk = true;
         fprintf(stderr, "select: showcase=%dx%d skinPx=%zu skyPx=%zu\n", doc.w, doc.h, mSkin.size(), mSky.size());
+    }
+    if (what == "view") {
+        // View + Filter extras verification: 2x2 showcase of Relight (warm studio lamp), Color to Alpha (sky removed
+        // over Atelier blue backdrop), Viénot Protanopia Proof, and Cyan Plate Proof + Rulers + 3x2 Guide Layout + Grid.
+        Image base(doc.w, doc.h);
+        composite(doc, base, {0, 0, doc.w, doc.h}, false);
+        const int tile = 260;
+        Image src(tile, tile);
+        for (int y = 0; y < tile; ++y)
+            for (int x = 0; x < tile; ++x)
+                memcpy(src.at(x, y), base.at((x * base.w) / tile, (y * base.h) / tile), 4);
+        Doc sheet = newDoc(tile * 2, tile * 2, false);
+        sheet.layers[0].name = "View & Filter Showcase";
+        auto blitTile = [&](const Image& im, int gx, int gy) {
+            for (int y = 0; y < tile; ++y)
+                for (int x = 0; x < tile; ++x)
+                    memcpy(sheet.layers[0].img.at(gx + x, gy + y), im.at(x, y), 4);
+        };
+        // Tile 0: Filter > Render > Relight (warm side light)
+        Image t0 = src;
+        MenuView::RelightOpts ro; ro.angle = 30; ro.elevation = 35; ro.intensity = 75; ro.ambient = 35; ro.warmth = 45; ro.softness = 40;
+        MenuView::applyRelight(t0, ro);
+        blitTile(t0, 0, 0);
+
+        // Tile 1: Filter > Other > Color to Alpha (remove bright background, composite over Atelier blue)
+        Image t1 = src;
+        MenuView::ColorToAlphaOpts co; co.color[0] = 0.85f; co.color[1] = 0.80f; co.color[2] = 0.65f; co.transparencyThreshold = 0.08f; co.opacityThreshold = 0.85f;
+        MenuView::applyColorToAlpha(t1, co);
+        for (int y = 0; y < tile; ++y)
+            for (int x = 0; x < tile; ++x) {
+                uint8_t* p = t1.at(x, y);
+                float a = p[3] / 255.0f;
+                p[0] = to8((p[0] / 255.0f) * a + 0.0f * (1 - a));
+                p[1] = to8((p[1] / 255.0f) * a + 0.482f * (1 - a));
+                p[2] = to8((p[2] / 255.0f) * a + 0.718f * (1 - a));
+                p[3] = 255;
+            }
+        blitTile(t1, tile, 0);
+
+        // Tile 2: Proof Setup > Protanopia (Viénot 1999)
+        Image t2 = src;
+        MenuView::ViewDisplayOpts vd2; vd2.proofColors = true; vd2.proofKind = MenuView::PROOF_PROTANOPIA;
+        MenuView::applyViewDisplayTransform(t2, {0, 0, tile, tile}, vd2);
+        blitTile(t2, 0, tile);
+
+        // Tile 3: Proof Setup > Working Cyan Plate
+        Image t3 = src;
+        MenuView::ViewDisplayOpts vd3; vd3.proofColors = true; vd3.proofKind = MenuView::PROOF_CYAN_PLATE;
+        MenuView::applyViewDisplayTransform(t3, {0, 0, tile, tile}, vd3);
+        blitTile(t3, tile, tile);
+
+        MenuView::GuideLayoutOpts gl; gl.columns = 2; gl.rows = 2; gl.colGutter = 0; gl.rowGutter = 0;
+        gl.marginTop = gl.marginBottom = gl.marginLeft = gl.marginRight = 16.0f;
+        MenuView::applyGuideLayout(sheet, gl);
+        doc = std::move(sheet);
+        fresh(); changed(); fitNext = true;
+        gShowRulers = true;
+        gShowExtras = true;
+        gShowGuides = true;
+        gShowGrid = true;
+        gGridSpacing = 65;
+        fprintf(stderr, "view: showcase=%dx%d guides=%zu rulers=%d\n", doc.w, doc.h, doc.guides.size(), gShowRulers ? 1 : 0);
     }
 }
 
