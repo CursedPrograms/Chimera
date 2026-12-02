@@ -1557,6 +1557,9 @@ bool loadImage(const std::string& path, Image& out, std::string& err) {
     if (Codecs::isExrPath(path)) {
         return Codecs::loadExrFlatImage(path, out, err);
     }
+    if (Codecs::isHdrPath(path)) {
+        return Codecs::loadHdrFlatImage(path, out, err);
+    }
     int w, h, n;
     FILE* f = openFile(path, "rb");
     if (!f) { err = "Can't open " + path; return false; }
@@ -1648,6 +1651,9 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
     }
     if (Codecs::isExrPath(path)) {
         return Codecs::loadExrDoc(path, d, err);
+    }
+    if (Codecs::isHdrPath(path)) {
+        return Codecs::loadHdrDoc(path, d, err);
     }
     if (endsWith(path, ".chimera") || endsWith(path, ".ltk")) {
         std::vector<uint8_t> b;
@@ -1983,6 +1989,9 @@ bool saveImage(const Doc& d, const std::string& path, std::string& err) {
     }
     if (Codecs::isExrPath(path)) {
         return Codecs::saveExrDoc(d, path, err);
+    }
+    if (Codecs::isHdrPath(path)) {
+        return Codecs::saveHdrDoc(d, path, err);
     }
     Image out;
     composite(d, out, {0, 0, d.w, d.h}, false);

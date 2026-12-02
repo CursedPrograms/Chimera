@@ -78,4 +78,13 @@ bool loadExrFlatImage(const std::string& path, Image& out, std::string& err);
 bool exportExrBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err, const ExrExportOptions& opts = {});
 bool saveExrDoc(const Doc& doc, const std::string& path, std::string& err, const ExrExportOptions& opts = {});
 
+// ---- Radiance HDR (.hdr / .rgbe) (after PhotoCraft crates/codecs/src/codecs/via_image.rs & Radiance RGBE spec) ----
+
+bool isHdrPath(const std::string& path);
+bool importHdrBytes(const std::vector<uint8_t>& bytes, Doc& out, std::string& err);
+bool loadHdrDoc(const std::string& path, Doc& out, std::string& err);
+bool loadHdrFlatImage(const std::string& path, Image& out, std::string& err);
+bool exportHdrBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err);
+bool saveHdrDoc(const Doc& doc, const std::string& path, std::string& err);
+
 } // namespace Codecs

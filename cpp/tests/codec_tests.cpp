@@ -362,6 +362,64 @@ bool testOpenExrCodecsAndSecurityGuards() {
     return true;
 }
 
+// ---- 4. Radiance HDR (.hdr / .rgbe) adaptive RLE, narrow uncompressed, old RLE & EXPOSURE ----
+bool testRadianceHdrCodec() {
+    // Adaptive RLE round-trip (width >= 8)
+    {
+        Doc src = newDoc(24, 16, true);
+        for (int y = 0; y < src.h; ++y) {
+            for (int x = 0; x < src.w; ++x) {
+                uint8_t* p = src.layers[0].img.at(x, y);
+                p[0] = uint8_t(80 + x * 7);
+                p[1] = uint8_t(80 + y * 10);
+                p[2] = uint8_t(180);
+                p[3] = 255;
+            }
+        }
+        std::vector<uint8_t> bytes;
+        std::string err;
+        if (!exportHdrBytes(src, bytes, err)) return false;
+        Doc back;
+        if (!importHdrBytes(bytes, back, err)) return false;
+        if (back.w != src.w || back.h != src.h) return false;
+        int maxDiff = 0;
+        for (size_t i = 0; i < src.layers[0].img.px.size(); ++i) {
+            maxDiff = (std::max)(maxDiff, std::abs(int(src.layers[0].img.px[i]) - int(back.layers[0].img.px[i])));
+        }
+        if (maxDiff > 3) return false;
+    }
+
+    // Narrow uncompressed round-trip (width < 8)
+    {
+        Doc src = newDoc(4, 3, true);
+        src.layers[0].img.at(0, 0)[0] = 255; src.layers[0].img.at(0, 0)[1] = 0; src.layers[0].img.at(0, 0)[2] = 0;
+        src.layers[0].img.at(1, 0)[0] = 0; src.layers[0].img.at(1, 0)[1] = 255; src.layers[0].img.at(1, 0)[2] = 0;
+        std::vector<uint8_t> bytes;
+        std::string err;
+        if (!exportHdrBytes(src, bytes, err)) return false;
+        Doc back;
+        if (!importHdrBytes(bytes, back, err)) return false;
+        if (back.layers[0].img.at(0, 0)[0] < 250 || back.layers[0].img.at(0, 0)[1] > 5) return false;
+        if (back.layers[0].img.at(1, 0)[1] < 250 || back.layers[0].img.at(1, 0)[0] > 5) return false;
+    }
+
+    // Old-style RLE + EXPOSURE=2.0 + flipped orientation (+Y 1 +X 10)
+    {
+        std::string hdr = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=2.0\n\n+Y 1 +X 10\n";
+        std::vector<uint8_t> bytes(hdr.begin(), hdr.end());
+        // Pixel (0.5 linear * 2.0 exposure = 1.0 stored -> RGBE 128,128,128,129), repeated 9 more times via old RLE (1,1,1,9)
+        bytes.insert(bytes.end(), {128, 128, 128, 129, 1, 1, 1, 9});
+        Doc back; std::string err;
+        if (!importHdrBytes(bytes, back, err)) return false;
+        if (back.w != 10 || back.h != 1) return false;
+        // 0.5 linear -> sRGB ~0.735 -> ~187
+        for (int x = 0; x < 10; ++x) {
+            if (std::abs(int(back.layers[0].img.at(x, 0)[0]) - 187) > 3) return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int runCodecSelfTests(int& totalOut) {
@@ -370,6 +428,7 @@ int runCodecSelfTests(int& totalOut) {
         {"TIFF flat codecs (MM/II, None/PackBits/Deflate+Pred2/LZW, 32f+Pred3, DPI)", testTiffFlatFormatsAndCompressions},
         {"TIFF layered (Tag 37724/34377) round-trip in both Big-Endian MM and Little-Endian II + flat fallback", testLayeredTiffRoundTripBothByteOrders},
         {"OpenEXR scanline (NONE/RLE/ZIPS/ZIP, HALF/FLOAT, linear<->sRGB, preview guard, AOV layers)", testOpenExrCodecsAndSecurityGuards},
+        {"Radiance HDR (.hdr/.rgbe) adaptive RLE, narrow uncompressed, old RLE and EXPOSURE", testRadianceHdrCodec},
     };
     int failed = 0;
     for (const Test& test : tests) {
