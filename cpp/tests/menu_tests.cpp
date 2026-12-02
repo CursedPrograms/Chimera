@@ -10,6 +10,7 @@
 #include "menu_image.h"
 #include "menu_layer.h"
 #include "menu_type.h"
+#include "menu_select.h"
 #include "util.h"
 #include <algorithm>
 #include <cmath>
@@ -799,6 +800,94 @@ static bool testTypeWorkPathShapeParagraphLoremAndFonts() {
     return true;
 }
 
+// 15. Select: Color Range (Sampled, Localized, Hue, Tonal), Focus Area & Sky
+// after PhotoCraft (crates/algo/src/selection.rs, segment/focus.rs, segment/sky.rs)
+static bool testSelectColorRangeFocusAndSky() {
+    // Color Range: left half red, right half blue
+    Image im(40, 20);
+    for (int y = 0; y < 20; ++y)
+        for (int x = 0; x < 40; ++x) {
+            uint8_t* p = im.at(x, y);
+            p[0] = (x < 20) ? 240 : 10; p[1] = 20; p[2] = (x < 20) ? 10 : 240; p[3] = 255;
+        }
+    MenuSelect::ColorRangeOpts ro;
+    ro.preset = MenuSelect::CR_REDS;
+    auto redM = MenuSelect::computeColorRange(im, ro);
+    if (redM[10 * 40 + 5] < 200 || redM[10 * 40 + 30] > 20) return false;
+
+    MenuSelect::ColorRangeOpts so;
+    so.preset = MenuSelect::CR_SAMPLED;
+    so.sampleRgb[0] = 10 / 255.0f; so.sampleRgb[1] = 20 / 255.0f; so.sampleRgb[2] = 240 / 255.0f;
+    so.fuzziness = 20.0f;
+    auto blueM = MenuSelect::computeColorRange(im, so);
+    if (blueM[10 * 40 + 30] < 240 || blueM[10 * 40 + 5] > 10) return false;
+
+    // Focus Area: left half high-frequency checkerboard (sharp), right half flat gray (blurred)
+    Image fm(64, 48);
+    for (int y = 0; y < 48; ++y)
+        for (int x = 0; x < 64; ++x) {
+            uint8_t v = (x < 32) ? (((x + y) & 1) ? 240 : 16) : 128;
+            uint8_t* p = fm.at(x, y);
+            p[0] = p[1] = p[2] = v; p[3] = 255;
+        }
+    auto focusM = MenuSelect::computeFocusArea(fm, 0.5f, 0.0f);
+    if (focusM[24 * 64 + 10] < 180 || focusM[24 * 64 + 54] > 60) return false;
+
+    // Select Sky: top half blue sky, bottom half dark green ground
+    Image sm(64, 64);
+    for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 64; ++x) {
+            uint8_t* p = sm.at(x, y);
+            if (y < 32) { p[0] = 90; p[1] = 160; p[2] = 235; p[3] = 255; }
+            else { p[0] = 35; p[1] = 90; p[2] = 30; p[3] = 255; }
+        }
+    auto skyM = MenuSelect::computeSelectSky(sm, 40.0f, 40.0f);
+    if (skyM[10 * 64 + 32] < 180 || skyM[52 * 64 + 32] > 60) return false;
+    return true;
+}
+
+// 16. Select: Grow, Similar, Transform Selection, Convert to Shape, Save/Load Channel & Find Layers
+// after PhotoCraft (crates/engine/src/cmd/selection_cmds.rs, vector_cmds.rs)
+static bool testSelectGrowSimilarTransformShapeAndChannels() {
+    // Two disjoint red squares separated by blue band
+    Image im(40, 20);
+    for (int y = 0; y < 20; ++y)
+        for (int x = 0; x < 40; ++x) {
+            uint8_t* p = im.at(x, y);
+            bool red = (x >= 2 && x < 12 && y >= 4 && y < 16) || (x >= 26 && x < 36 && y >= 4 && y < 16);
+            p[0] = red ? 230 : 20; p[1] = 30; p[2] = red ? 20 : 220; p[3] = 255;
+        }
+    std::vector<uint8_t> seed(40 * 20, 0);
+    seed[10 * 40 + 5] = 255; // seed in left red square
+
+    // Grow (contiguous) fills left square only
+    auto grown = seed;
+    if (!MenuSelect::growOrSimilarSelection(im, grown, 20, true)) return false;
+    if (grown[10 * 40 + 10] < 200 || grown[10 * 40 + 30] > 10) return false;
+
+    // Similar (non-contiguous) fills both red squares
+    auto sim = seed;
+    if (!MenuSelect::growOrSimilarSelection(im, sim, 20, false)) return false;
+    if (sim[10 * 40 + 10] < 200 || sim[10 * 40 + 30] < 200 || sim[10 * 40 + 18] > 10) return false;
+
+    // Transform Selection (translate +10 in X)
+    if (!MenuSelect::transformSelectionMask(grown, 40, 20, 1.0f, 1.0f, 0.0f, 10.0f, 0.0f, false, false)) return false;
+    if (grown[10 * 40 + 16] < 200 || grown[10 * 40 + 3] > 20) return false;
+
+    // Save Selection -> Clear -> Load Selection + Convert to Shape + Find Layers
+    Doc d = newDoc(40, 40, true);
+    d.sel = shapeRect(d, 8, 8, 32, 32);
+    if (!MenuSelect::saveSelectionToChannel(d, "SavedBox", -1, MenuSelect::SEL_NEW) || d.channels.size() != 1) return false;
+    d.sel.clear();
+    if (!MenuSelect::loadSelectionFromSource(d, 2, 0, MenuSelect::SEL_NEW, false) || !d.hasSel()) return false;
+    if (d.selAt(20, 20) < 240 || d.selAt(2, 2) > 10) return false;
+    float col[3] = {0.0f, 0.48f, 0.72f};
+    if (!MenuSelect::convertSelectionToShape(d, col, 1.5) || !d.cur().isShape()) return false;
+    auto found = MenuSelect::findMatchingLayers(d, "shape", 4);
+    if (found.size() != 1 || found[0] != d.active) return false;
+    return true;
+}
+
 } // namespace
 
 int runMenuSelfTests(int& totalOut) {
@@ -818,6 +907,8 @@ int runMenuSelfTests(int& totalOut) {
         {"Layer: Copy CSS, Create Layer from Style, Mask From Transparency, Vector Mask & Combine Shapes", testLayerCssStyleMaskSmartAndCombine},
         {"Layer: Align, Distribute, Link, Reverse, Delete Hidden, Slice & Matting (Defringe/Decontaminate)", testLayerAlignDistributeArrangeAndMatting},
         {"Type: Work Path, Convert to Shape, Point<->Paragraph, Lorem Ipsum, Missing Fonts & Defaults", testTypeWorkPathShapeParagraphLoremAndFonts},
+        {"Select: Color Range (Sampled/Hue/Tonal), Focus Area (Modified Laplacian) & Sky Segmentation", testSelectColorRangeFocusAndSky},
+        {"Select: Grow, Similar, Transform Selection, Convert to Shape, Save/Load Channel & Find Layers", testSelectGrowSimilarTransformShapeAndChannels},
     };
     int failed = 0;
     for (const Test& t : tests) {

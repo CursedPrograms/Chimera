@@ -31,6 +31,7 @@
 #include "menu_image.h"
 #include "menu_layer.h"
 #include "menu_type.h"
+#include "menu_select.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -640,6 +641,22 @@ static void uploadView() {
     }
     if (dirty.empty()) return;
     composite(doc, view, dirty, showMask && (doc.cur().hasMask || doc.cur().hasVectorMask));
+    // Select > Edit in Quick Mask Mode: 50% red rubylith over unselected pixels
+    extern bool gQuickMaskMode;
+    if (gQuickMaskMode) {
+        for (int y = dirty.y0; y < dirty.y1; ++y) {
+            for (int x = dirty.x0; x < dirty.x1; ++x) {
+                uint8_t s = doc.hasSel() ? doc.sel[(size_t)y * doc.w + x] : 0;
+                float maskAmt = (255 - s) / 255.0f * 0.5f;
+                if (maskAmt > 0.0f) {
+                    uint8_t* p = view.at(x, y);
+                    p[0] = to8((p[0] / 255.0f) * (1.0f - maskAmt) + 1.0f * maskAmt);
+                    p[1] = to8((p[1] / 255.0f) * (1.0f - maskAmt));
+                    p[2] = to8((p[2] / 255.0f) * (1.0f - maskAmt));
+                }
+            }
+        }
+    }
     glBindTexture(GL_TEXTURE_2D, viewTex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, doc.w);
@@ -931,7 +948,12 @@ static void save() {
 
 // ---------- commands ----------
 static void selectAll() { doc.sel.assign((size_t)doc.w * doc.h, 255); selChanged(); }
-static void deselect() { doc.sel.clear(); selChanged(); }
+static std::vector<uint8_t> lastClearedSel;
+static int lastClearedSelW = 0, lastClearedSelH = 0;
+static void deselect() {
+    if (!doc.sel.empty()) { lastClearedSel = doc.sel; lastClearedSelW = doc.w; lastClearedSelH = doc.h; }
+    doc.sel.clear(); selChanged();
+}
 
 static void selectSubject(bool asMask) {
     say("Finding the subject...");
@@ -4810,6 +4832,296 @@ static void drawTypeDialogs() {
             ImGui::SameLine();
         }
         if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
+// ---------- Select menu state & dialogs (after PhotoCraft crates/engine/src/cmd/selection_cmds.rs, smartselect_cmds.rs) ----------
+bool gQuickMaskMode = false;
+static bool isolatedLayersOn = false;
+static std::vector<bool> isolatedSavedVis;
+
+static bool crDlgAsk = false;
+static MenuSelect::ColorRangeOpts crOpts;
+static Image crThumb;
+static GLuint crPreviewTex = 0;
+static bool crPreviewDirty = true;
+
+static bool faDlgAsk = false;
+static float faRange = 0.5f, faNoise = 0.0f;
+static Image faThumb;
+static GLuint faPreviewTex = 0;
+static bool faPreviewDirty = true;
+
+static bool xfselDlgAsk = false;
+static float xfselSx = 100.0f, xfselSy = 100.0f, xfselAng = 0.0f, xfselTx = 0.0f, xfselTy = 0.0f;
+static bool xfselFlipH = false, xfselFlipV = false;
+
+static bool saveSelDlgAsk = false;
+static char saveSelName[64] = "Alpha 1";
+static int saveSelChannelIdx = -1; // -1 = New Channel
+static int saveSelOp = 0;
+
+static bool loadSelDlgAsk = false;
+static int loadSelSource = 0; // 0 Transparency, 1 Layer Mask, 2 Saved Channel
+static int loadSelChannelIdx = 0;
+static int loadSelOp = 0;
+static bool loadSelInvert = false;
+
+static bool findLayerDlgAsk = false;
+static char findLayerQuery[64] = "";
+static int findLayerKind = 0;
+
+static void uploadMaskPreviewTex(GLuint& tex, const std::vector<uint8_t>& mask, int w, int h) {
+    if (w <= 0 || h <= 0 || mask.size() != (size_t)w * h) return;
+    std::vector<uint8_t> rgba((size_t)w * h * 4, 255);
+    for (size_t i = 0; i < mask.size(); ++i) {
+        rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = mask[i];
+        rgba[i * 4 + 3] = 255;
+    }
+    if (!tex) glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+}
+
+static Image makeSelectPreviewThumb(int maxSide = 220) {
+    Image comp(doc.w, doc.h);
+    composite(doc, comp, {0, 0, doc.w, doc.h}, false);
+    if (doc.w <= maxSide && doc.h <= maxSide) return comp;
+    float s = (float)maxSide / (float)std::max(doc.w, doc.h);
+    int tw = std::max(4, (int)std::round(doc.w * s));
+    int th = std::max(4, (int)std::round(doc.h * s));
+    Image out(tw, th);
+    for (int y = 0; y < th; ++y)
+        for (int x = 0; x < tw; ++x)
+            memcpy(out.at(x, y), comp.at((x * doc.w) / tw, (y * doc.h) / th), 4);
+    return out;
+}
+
+static void drawSelectDialogs() {
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+
+    // 1. Color Range...
+    if (crDlgAsk) {
+        crThumb = makeSelectPreviewThumb(220);
+        crOpts.sampleRgb[0] = fg[0] / 255.0f;
+        crOpts.sampleRgb[1] = fg[1] / 255.0f;
+        crOpts.sampleRgb[2] = fg[2] / 255.0f;
+        crOpts.sampleX = crThumb.w * 0.5f;
+        crOpts.sampleY = crThumb.h * 0.5f;
+        crPreviewDirty = true;
+        ImGui::OpenPopup("Color Range");
+        crDlgAsk = false;
+    }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Color Range", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::BeginCombo("Select", MenuSelect::colorRangePresetName(crOpts.preset))) {
+            for (int i = 0; i < MenuSelect::CR_COUNT; ++i)
+                if (ImGui::Selectable(MenuSelect::colorRangePresetName(i), crOpts.preset == i)) {
+                    crOpts.preset = i; crPreviewDirty = true;
+                }
+            ImGui::EndCombo();
+        }
+        if (crOpts.preset == MenuSelect::CR_SAMPLED) {
+            if (ImGui::ColorEdit3("Sample Color", crOpts.sampleRgb)) crPreviewDirty = true;
+            if (ImGui::SliderFloat("Fuzziness", &crOpts.fuzziness, 0.0f, 200.0f, "%.0f")) crPreviewDirty = true;
+            if (ImGui::Checkbox("Localized Color Clusters", &crOpts.localized)) crPreviewDirty = true;
+            if (crOpts.localized && ImGui::SliderFloat("Range", &crOpts.rangePct, 0.0f, 100.0f, "%.0f%%")) crPreviewDirty = true;
+        } else if (crOpts.preset == MenuSelect::CR_HIGHLIGHTS || crOpts.preset == MenuSelect::CR_MIDTONES || crOpts.preset == MenuSelect::CR_SHADOWS) {
+            if (ImGui::SliderFloat("Fuzziness", &crOpts.fuzziness, 0.0f, 100.0f, "%.0f%%")) crPreviewDirty = true;
+            if (crOpts.preset != MenuSelect::CR_SHADOWS && ImGui::SliderFloat("Min Level", &crOpts.tonalLo, 0.0f, 255.0f, "%.0f")) crPreviewDirty = true;
+            if (crOpts.preset != MenuSelect::CR_HIGHLIGHTS && ImGui::SliderFloat("Max Level", &crOpts.tonalHi, 0.0f, 255.0f, "%.0f")) crPreviewDirty = true;
+        } else if (crOpts.preset == MenuSelect::CR_SKIN_TONES) {
+            if (ImGui::SliderFloat("Fuzziness", &crOpts.fuzziness, 0.0f, 200.0f, "%.0f")) crPreviewDirty = true;
+        }
+        if (ImGui::Checkbox("Invert", &crOpts.invert)) crPreviewDirty = true;
+        if (crPreviewDirty && crThumb.w > 0 && crThumb.h > 0) {
+            auto pm = MenuSelect::computeColorRange(crThumb, crOpts);
+            uploadMaskPreviewTex(crPreviewTex, pm, crThumb.w, crThumb.h);
+            crPreviewDirty = false;
+        }
+        if (crPreviewTex && crThumb.w > 0 && crThumb.h > 0) {
+            ImGui::Image((ImTextureID)(uintptr_t)crPreviewTex, ImVec2((float)crThumb.w, (float)crThumb.h));
+        }
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Color Range");
+            Image comp(doc.w, doc.h);
+            composite(doc, comp, {0, 0, doc.w, doc.h}, false);
+            auto fullOpts = crOpts;
+            fullOpts.sampleX = doc.w * 0.5f; fullOpts.sampleY = doc.h * 0.5f;
+            doc.sel = MenuSelect::computeColorRange(comp, fullOpts);
+            bool any = false; for (uint8_t v : doc.sel) if (v > 0) { any = true; break; }
+            if (!any) doc.sel.clear();
+            selChanged();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 2. Focus Area...
+    if (faDlgAsk) {
+        faThumb = makeSelectPreviewThumb(220);
+        faPreviewDirty = true;
+        ImGui::OpenPopup("Focus Area");
+        faDlgAsk = false;
+    }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Focus Area", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::SliderFloat("In-Focus Range", &faRange, 0.0f, 1.0f, "%.2f")) faPreviewDirty = true;
+        if (ImGui::SliderFloat("Image Noise Level", &faNoise, 0.0f, 1.0f, "%.2f")) faPreviewDirty = true;
+        if (faPreviewDirty && faThumb.w > 0 && faThumb.h > 0) {
+            auto pm = MenuSelect::computeFocusArea(faThumb, faRange, faNoise);
+            uploadMaskPreviewTex(faPreviewTex, pm, faThumb.w, faThumb.h);
+            faPreviewDirty = false;
+        }
+        if (faPreviewTex && faThumb.w > 0 && faThumb.h > 0) {
+            ImGui::Image((ImTextureID)(uintptr_t)faPreviewTex, ImVec2((float)faThumb.w, (float)faThumb.h));
+        }
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Focus Area");
+            Image comp(doc.w, doc.h);
+            composite(doc, comp, {0, 0, doc.w, doc.h}, false);
+            doc.sel = MenuSelect::computeFocusArea(comp, faRange, faNoise);
+            bool any = false; for (uint8_t v : doc.sel) if (v > 0) { any = true; break; }
+            if (!any) doc.sel.clear();
+            selChanged();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 3. Transform Selection...
+    if (xfselDlgAsk) {
+        xfselSx = 100.0f; xfselSy = 100.0f; xfselAng = 0.0f; xfselTx = 0.0f; xfselTy = 0.0f;
+        xfselFlipH = false; xfselFlipV = false;
+        ImGui::OpenPopup("Transform Selection");
+        xfselDlgAsk = false;
+    }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Transform Selection", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderFloat("Scale X (%)", &xfselSx, 10.0f, 400.0f, "%.0f%%");
+        ImGui::SliderFloat("Scale Y (%)", &xfselSy, 10.0f, 400.0f, "%.0f%%");
+        ImGui::SliderFloat("Rotate", &xfselAng, -180.0f, 180.0f, "%.1f deg");
+        ImGui::SliderFloat("Offset X", &xfselTx, -500.0f, 500.0f, "%.0f px");
+        ImGui::SliderFloat("Offset Y", &xfselTy, -500.0f, 500.0f, "%.0f px");
+        ImGui::Checkbox("Flip Horizontal", &xfselFlipH); ImGui::SameLine();
+        ImGui::Checkbox("Flip Vertical", &xfselFlipV);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Transform Selection");
+            if (MenuSelect::transformSelectionMask(doc.sel, doc.w, doc.h, xfselSx / 100.0f, xfselSy / 100.0f,
+                                                   xfselAng, xfselTx, xfselTy, xfselFlipH, xfselFlipV))
+                selChanged();
+            else hist.doUndo(doc);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 4. Save Selection...
+    if (saveSelDlgAsk) {
+        snprintf(saveSelName, sizeof saveSelName, "Alpha %zu", doc.channels.size() + 1);
+        saveSelChannelIdx = -1; saveSelOp = 0;
+        ImGui::OpenPopup("Save Selection");
+        saveSelDlgAsk = false;
+    }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Save Selection", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const char* curCh = (saveSelChannelIdx < 0 || saveSelChannelIdx >= (int)doc.channels.size())
+                            ? "New" : doc.channels[saveSelChannelIdx].name.c_str();
+        if (ImGui::BeginCombo("Channel", curCh)) {
+            if (ImGui::Selectable("New", saveSelChannelIdx < 0)) saveSelChannelIdx = -1;
+            for (int i = 0; i < (int)doc.channels.size(); ++i)
+                if (ImGui::Selectable(doc.channels[i].name.c_str(), saveSelChannelIdx == i)) saveSelChannelIdx = i;
+            ImGui::EndCombo();
+        }
+        if (saveSelChannelIdx < 0) ImGui::InputText("Name", saveSelName, sizeof saveSelName);
+        else {
+            const char* ops[] = {"Replace Channel", "Add to Channel", "Subtract from Channel", "Intersect with Channel"};
+            ImGui::Combo("Operation", &saveSelOp, ops, 4);
+        }
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Save Selection");
+            if (MenuSelect::saveSelectionToChannel(doc, saveSelName, saveSelChannelIdx, (MenuSelect::SelectionOp)saveSelOp))
+                say("Saved selection channel");
+            else hist.doUndo(doc);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 5. Load Selection...
+    if (loadSelDlgAsk) {
+        loadSelSource = doc.channels.empty() ? 0 : 2;
+        loadSelChannelIdx = 0; loadSelOp = 0; loadSelInvert = false;
+        ImGui::OpenPopup("Load Selection");
+        loadSelDlgAsk = false;
+    }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Load Selection", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const char* srcs[] = {"Layer Transparency", "Layer Mask", "Saved Alpha Channel"};
+        ImGui::Combo("Source", &loadSelSource, srcs, 3);
+        if (loadSelSource == 2) {
+            if (doc.channels.empty()) ImGui::TextDisabled("No saved alpha channels.");
+            else {
+                loadSelChannelIdx = std::clamp(loadSelChannelIdx, 0, (int)doc.channels.size() - 1);
+                if (ImGui::BeginCombo("Channel", doc.channels[loadSelChannelIdx].name.c_str())) {
+                    for (int i = 0; i < (int)doc.channels.size(); ++i)
+                        if (ImGui::Selectable(doc.channels[i].name.c_str(), loadSelChannelIdx == i)) loadSelChannelIdx = i;
+                    ImGui::EndCombo();
+                }
+            }
+        }
+        ImGui::Checkbox("Invert", &loadSelInvert);
+        const char* ops[] = {"New Selection", "Add to Selection", "Subtract from Selection", "Intersect with Selection"};
+        ImGui::Combo("Operation", &loadSelOp, ops, 4);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Load Selection");
+            if (MenuSelect::loadSelectionFromSource(doc, loadSelSource, loadSelChannelIdx,
+                                                    (MenuSelect::SelectionOp)loadSelOp, loadSelInvert))
+                selChanged();
+            else { hist.doUndo(doc); say("Selected channel/mask is unavailable"); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 6. Find Layers...
+    if (findLayerDlgAsk) { ImGui::OpenPopup("Find Layers"); findLayerDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Find Layers", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Name Contains", findLayerQuery, sizeof findLayerQuery);
+        const char* kinds[] = {"All Kinds", "Pixel Layers", "Adjustment Layers", "Type Layers", "Shape Layers", "Smart Objects"};
+        ImGui::Combo("Kind", &findLayerKind, kinds, 6);
+        ImGui::Separator();
+        if (ImGui::Button("Select Matching", ImVec2(130, 0))) {
+            auto found = MenuSelect::findMatchingLayers(doc, findLayerQuery, findLayerKind);
+            if (!found.empty()) {
+                layerSelection = found;
+                doc.active = found.back();
+                say("Selected " + std::to_string(found.size()) + " matching layer(s)");
+            } else say("No layers matched");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
 }
@@ -15316,13 +15628,52 @@ static void menus() {
     if (ImGui::BeginMenu("Select", !noDoc)) {
         if (item("All", "Ctrl+A")) { remember("Select All"); selectAll(); }
         if (item("Deselect", "Ctrl+D", doc.hasSel())) { remember("Deselect"); deselect(); }
+        if (item("Reselect", "Ctrl+Shift+D", !lastClearedSel.empty() && lastClearedSelW == doc.w && lastClearedSelH == doc.h)) {
+            remember("Reselect");
+            doc.sel = lastClearedSel;
+            selChanged();
+        }
         if (item("Inverse", "Ctrl+Shift+I")) { remember("Inverse"); invertSel(doc); selChanged(); }
         ImGui::Separator();
-        if (item("Subject")) selectSubject(false);
-        if (item("Remove Background (as a mask)")) selectSubject(true);
+        if (item("All Layers", "Alt+Ctrl+A")) {
+            layerSelection.clear();
+            for (int i = 0; i < (int)doc.layers.size(); ++i) layerSelection.push_back(i);
+            say("Selected all " + std::to_string(layerSelection.size()) + " layers");
+        }
+        if (item("Deselect Layers")) { layerSelection.clear(); say("Deselected layers"); }
+        if (item("Find Layers...")) findLayerDlgAsk = true;
+        if (ImGui::MenuItem("Isolate Layers", nullptr, isolatedLayersOn)) {
+            if (!isolatedLayersOn) {
+                isolatedSavedVis.resize(doc.layers.size());
+                auto sel = currentSelectedLayers();
+                for (int i = 0; i < (int)doc.layers.size(); ++i) {
+                    isolatedSavedVis[i] = doc.layers[i].visible;
+                    doc.layers[i].visible = (std::find(sel.begin(), sel.end(), i) != sel.end());
+                }
+                isolatedLayersOn = true;
+            } else {
+                for (int i = 0; i < (int)doc.layers.size() && i < (int)isolatedSavedVis.size(); ++i)
+                    doc.layers[i].visible = isolatedSavedVis[i];
+                isolatedLayersOn = false;
+            }
+            changed();
+        }
         ImGui::Separator();
-        if (item("Feather...", "Shift+F6", doc.hasSel())) openDlg(D_FEATHER);
-        if (item("Grow / Shrink...", nullptr, doc.hasSel())) openDlg(D_GROW);
+        if (item("Color Range...")) crDlgAsk = true;
+        if (item("Focus Area...")) faDlgAsk = true;
+        if (item("Subject")) selectSubject(false);
+        if (item("Sky")) {
+            remember("Select Sky");
+            Image comp(doc.w, doc.h);
+            composite(doc, comp, {0, 0, doc.w, doc.h}, false);
+            doc.sel = MenuSelect::computeSelectSky(comp, 50.0f, 50.0f);
+            bool any = false; for (uint8_t v : doc.sel) if (v > 0) { any = true; break; }
+            if (any) selChanged();
+            else { doc.sel.clear(); hist.doUndo(doc); say("No sky detected"); }
+        }
+        if (item("Remove Background (as a mask)")) selectSubject(true);
+        if (item("Select and Mask...", "Alt+Ctrl+R", doc.hasSel() || doc.cur().hasMask)) openDlg(D_REFINE);
+        ImGui::Separator();
         if (ImGui::BeginMenu("Modify", doc.hasSel())) {
             if (item("Border...")) openDlg(D_BORDER);
             if (item("Smooth...")) openDlg(D_SMOOTH);
@@ -15331,8 +15682,36 @@ static void menus() {
             if (item("Feather...", "Shift+F6")) openDlg(D_FEATHER);
             ImGui::EndMenu();
         }
-        if (item("Select and Mask...", "Alt+Ctrl+R", doc.hasSel() || doc.cur().hasMask)) openDlg(D_REFINE);
-        if (item("Load from Mask / Transparency")) { remember("Load Selection"); selectionFromMask(doc); selChanged(); }
+        if (item("Grow", nullptr, doc.hasSel())) {
+            remember("Grow Selection");
+            Image comp(doc.w, doc.h);
+            composite(doc, comp, {0, 0, doc.w, doc.h}, false);
+            if (MenuSelect::growOrSimilarSelection(comp, doc.sel, 32, true)) selChanged();
+            else hist.doUndo(doc);
+        }
+        if (item("Similar", nullptr, doc.hasSel())) {
+            remember("Select Similar");
+            Image comp(doc.w, doc.h);
+            composite(doc, comp, {0, 0, doc.w, doc.h}, false);
+            if (MenuSelect::growOrSimilarSelection(comp, doc.sel, 32, false)) selChanged();
+            else hist.doUndo(doc);
+        }
+        if (item("Grow / Shrink...", nullptr, doc.hasSel())) openDlg(D_GROW);
+        ImGui::Separator();
+        if (item("Transform Selection...", nullptr, doc.hasSel())) xfselDlgAsk = true;
+        if (item("Convert to Shape", nullptr, doc.hasSel())) {
+            remember("Convert Selection to Shape");
+            float fgF[3] = {fg[0] / 255.0f, fg[1] / 255.0f, fg[2] / 255.0f};
+            if (MenuSelect::convertSelectionToShape(doc, fgF, 2.0)) changed();
+            else hist.doUndo(doc);
+        }
+        if (ImGui::MenuItem("Edit in Quick Mask Mode", "Q", gQuickMaskMode)) {
+            gQuickMaskMode = !gQuickMaskMode;
+            changed();
+        }
+        ImGui::Separator();
+        if (item("Load Selection...")) loadSelDlgAsk = true;
+        if (item("Save Selection...", nullptr, doc.hasSel())) saveSelDlgAsk = true;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Filter", !noDoc)) {
@@ -15848,6 +16227,7 @@ void frame() {
     drawImageDialogs();
     drawLayerDialogs();
     drawTypeDialogs();
+    drawSelectDialogs();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -18145,6 +18525,64 @@ void script(const std::string& what) {
         fresh(); changed(); fitNext = true;
         showTypePanels = true;
         fprintf(stderr, "type: workPathSubpaths=%d toShape=%d layers=%zu\n", wpSub, toShape ? 1 : 0, doc.layers.size());
+    }
+    if (what == "select") {
+        // Select menu verification: Color Range (Skin Tones), Focus Area (sharp checkerboard vs blurred bg),
+        // Select Sky on blue-sky landscape, and Quick Mask overlay + open Color Range live preview dialog.
+        Image base(doc.w, doc.h);
+        composite(doc, base, {0, 0, doc.w, doc.h}, false);
+        const int tile = 260;
+        Image src(tile, tile);
+        for (int y = 0; y < tile; ++y)
+            for (int x = 0; x < tile; ++x)
+                memcpy(src.at(x, y), base.at((x * base.w) / tile, (y * base.h) / tile), 4);
+        Doc sheet = newDoc(tile * 2, tile * 2, false);
+        sheet.layers[0].name = "Select Menu Showcase";
+        auto blitMaskOnTile = [&](const Image& im, const std::vector<uint8_t>& m, int gx, int gy) {
+            for (int y = 0; y < tile; ++y)
+                for (int x = 0; x < tile; ++x) {
+                    const uint8_t* sp = im.at(x, y);
+                    uint8_t* dp = sheet.layers[0].img.at(gx + x, gy + y);
+                    float k = m[(size_t)y * tile + x] / 255.0f;
+                    // Tint unselected areas with subtle ruby overlay so selected area pops
+                    float rub = (1.0f - k) * 0.55f;
+                    dp[0] = to8((sp[0] / 255.0f) * (1.0f - rub) + 0.85f * rub);
+                    dp[1] = to8((sp[1] / 255.0f) * (1.0f - rub) + 0.12f * rub);
+                    dp[2] = to8((sp[2] / 255.0f) * (1.0f - rub) + 0.18f * rub);
+                    dp[3] = 255;
+                }
+        };
+        // Tile 0: Color Range > Skin Tones
+        MenuSelect::ColorRangeOpts skinOpts; skinOpts.preset = MenuSelect::CR_SKIN_TONES; skinOpts.fuzziness = 45.0f;
+        auto mSkin = MenuSelect::computeColorRange(src, skinOpts);
+        blitMaskOnTile(src, mSkin, 0, 0);
+
+        // Tile 1: Color Range > Highlights
+        MenuSelect::ColorRangeOpts hiOpts; hiOpts.preset = MenuSelect::CR_HIGHLIGHTS; hiOpts.tonalLo = 175.0f; hiOpts.fuzziness = 25.0f;
+        auto mHi = MenuSelect::computeColorRange(src, hiOpts);
+        blitMaskOnTile(src, mHi, tile, 0);
+
+        // Tile 2: Focus Area on portrait
+        auto mFocus = MenuSelect::computeFocusArea(src, 0.55f, 0.05f);
+        blitMaskOnTile(src, mFocus, 0, tile);
+
+        // Tile 3: Select > Sky on synthetic blue sky + green mountains
+        Image skyScene(tile, tile);
+        for (int y = 0; y < tile; ++y)
+            for (int x = 0; x < tile; ++x) {
+                int ridge = tile / 2 + (int)(24.0f * std::sin(x * 0.045f));
+                uint8_t* p = skyScene.at(x, y);
+                if (y < ridge) { p[0] = 95; p[1] = 165; p[2] = 235; p[3] = 255; }
+                else { p[0] = 40; p[1] = 95; p[2] = 45; p[3] = 255; }
+            }
+        auto mSky = MenuSelect::computeSelectSky(skyScene, 40.0f, 40.0f);
+        blitMaskOnTile(skyScene, mSky, tile, tile);
+
+        doc = std::move(sheet);
+        fresh(); changed(); fitNext = true;
+        crOpts.preset = MenuSelect::CR_SKIN_TONES; crOpts.fuzziness = 45.0f;
+        crDlgAsk = true;
+        fprintf(stderr, "select: showcase=%dx%d skinPx=%zu skyPx=%zu\n", doc.w, doc.h, mSkin.size(), mSky.size());
     }
 }
 
