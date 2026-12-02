@@ -38,13 +38,22 @@ struct ClippingPath {
 };
 
 // An artboard is a named region owned by a layer group.
-struct Artboard { Rect rect; std::string name; int background = 0; int groupId = 0; };
+// after PhotoCraft (crates/doc/src/lib.rs Artboard / ArtboardBackground)
+struct Artboard {
+    Rect rect;
+    std::string name;
+    int background = 0;                          // ARTBOARD_WHITE..ARTBOARD_CUSTOM
+    int groupId = 0;
+    std::string preset;                          // preset name, "" = Custom
+    float customColor[3] = {1.0f, 1.0f, 1.0f};   // RGB for ARTBOARD_CUSTOM
+};
 struct LayerGroup {
     int id = 0, parentId = 0, stackIndex = 0;
     std::string name = "Group";
     float opacity = 1.0f;
     int blend = 0;
     bool visible = true, expanded = false, hasMask = false, maskOn = true, passThrough = true, locked = false;
+    bool preventAutoNest = false;                // Lock > Prevent Auto-Nesting (after PhotoCraft locks.artboard)
     int knockout = 0;
     std::vector<uint8_t> mask;
     // a group's layer style and Blending Options, as a layer's (Photoshop styles groups too): the group renders
@@ -125,6 +134,7 @@ struct Layer {
     float vectorMaskDensity = 1.0f, vectorMaskFeather = 0.0f;
     bool visible = true;
     bool locked = false;                         // Layer > Lock Layers
+    bool preventAutoNest = false;                // Lock > Prevent Auto-Nesting (after PhotoCraft locks.artboard)
     int linkGroup = 0;                           // Layer > Link Layers (0 = unlinked)
     float opacity = 1.0f;
     int blend = 0;                               // a BlendMode
@@ -351,14 +361,17 @@ extern const ArtboardPreset ARTBOARD_PRESETS[];
 extern const int ARTBOARD_PRESET_COUNT;
 constexpr int ARTBOARD_GAP = 100;          // between a board and the one a "+" button adds beside it
 constexpr int ARTBOARD_MAX_SIDE = 16384;   // the canvas never grows past this
-enum { ARTBOARD_WHITE, ARTBOARD_BLACK, ARTBOARD_BLUE, ARTBOARD_TRANSPARENT, ARTBOARD_BACKGROUND_COUNT };
+enum { ARTBOARD_WHITE, ARTBOARD_BLACK, ARTBOARD_BLUE, ARTBOARD_TRANSPARENT, ARTBOARD_CUSTOM, ARTBOARD_BACKGROUND_COUNT };
 enum { ARTBOARD_TOP, ARTBOARD_RIGHT, ARTBOARD_BOTTOM, ARTBOARD_LEFT };
+enum ArtboardRearrangeLayout { AB_LAYOUT_GRID_ROW, AB_LAYOUT_GRID_COL, AB_LAYOUT_ROW, AB_LAYOUT_COL };
 // r with handle (hx, hy) dragged by (dx, dy): -1 the left/top edge, 1 the right/bottom, 0 neither. An edge dragged
 // past the opposite one flips the board, which never gets narrower than a pixel. Keep: a corner keeps proportions.
 Rect artboardResized(Rect r, int hx, int hy, int dx, int dy);
 Rect artboardResizedKeep(Rect r, int hx, int hy, int dx, int dy);
+int findArtboardPreset(const std::string& name);            // preset index or -1
 std::string nextArtboardName(const Doc& d);                 // the first free "Artboard n"
 int artboardAt(const Doc& d, float x, float y);             // the topmost board under a point, -1 none
+int artboardByGroupId(const Doc& d, int groupId);           // board index owning groupId, -1 none
 int artboardOfLayer(const Doc& d, int layerIndex);          // the board a layer sits in (any depth), -1 none
 int artboardBackgroundLayer(const Doc& d, int board);       // its "Background" rectangle layer, -1 none
 // a bigger canvas (w x h) with everything (layers, masks, boards, slices, marks, the selection) moved by (dx, dy)
@@ -367,10 +380,31 @@ bool growCanvas(Doc& d, int w, int h, int dx, int dy);
 bool fitCanvasToArtboards(Doc& d, const Rect* extra, int& sx, int& sy);
 void setArtboardMask(Doc& d, int board);                    // the group's mask from the board's rect
 int newArtboard(Doc& d, Rect r, int background);            // its index (the canvas grows to hold it), -1 refused
-void setArtboardBackground(Doc& d, int board, int background);
+int newArtboardEx(Doc& d, Rect r, int background, const std::string& name = "", const std::string& preset = "",
+                  const float customRgb[3] = nullptr, bool takeBackground = false);
+void setArtboardBackground(Doc& d, int board, int background, const float customRgb[3] = nullptr);
+bool setArtboardBackgrounds(Doc& d, const std::vector<int>& boards, int background, const float customRgb[3] = nullptr);
+bool setArtboardPreset(Doc& d, int board, const std::string& presetName);
 bool setArtboardRect(Doc& d, int board, Rect r, bool moveContents);
 Rect artboardBesideRect(const Doc& d, int board, int side); // same size, a gap away, past any board in the way
 int addArtboardBeside(Doc& d, int board, int side, bool duplicate);   // the new board's index, -1 refused
+int duplicateArtboard(Doc& d, int board, bool inPlace = false);       // after artboard_cmds.rs place_copy
+bool deleteArtboard(Doc& d, int board, bool keepLayers = false);
+bool moveArtboardOrder(Doc& d, int fromIndex, int toIndex);
+int artboardFromGroup(Doc& d, int groupId, int background = ARTBOARD_WHITE, const float customRgb[3] = nullptr, const std::string& preset = "");
+void artboardFromLayersDefaults(const Doc& d, const std::vector<int>& layerIndices, std::string& outName, int& outW, int& outH);
+int artboardFromLayers(Doc& d, const std::vector<int>& layerIndices, const std::string& name = "", int width = 0, int height = 0,
+                       int background = ARTBOARD_WHITE, const float customRgb[3] = nullptr);
+// Align/Distribute artboards (edge: 0=Top, 1=VCenter, 2=Bottom, 3=Left, 4=HCenter, 5=Right)
+int alignArtboards(Doc& d, const std::vector<int>& boards, int edge);
+int distributeArtboards(Doc& d, const std::vector<int>& boards, bool vertical);
+bool rearrangeArtboards(Doc& d, int layout, int columns, int spacing);
+// Move-tool auto-nesting & Layers-panel relative position preservation
+std::vector<int> autoNestLayersToArtboards(Doc& d, const std::vector<int>& layerIndices);
+bool reparentLayerKeepRelative(Doc& d, int layerIndex, int targetGroupId, bool keepRelativePosition);
+int clearSelectedArtboardGuides(Doc& d, int board);
+bool shrinkwrapCanvasToArtboards(Doc& d);
+bool makeArtboardDocument(const Doc& d, int board, Doc& out);
 int duplicateGroupTree(Doc& d, int groupId);                // a copy of the group and everything in it, on top
 // layer comps (after PhotoCraft comps.rs / comps_cmds.rs)
 void ensureLayerUids(Doc& d);                    // every layer a uid, copies (duplicates) a new one

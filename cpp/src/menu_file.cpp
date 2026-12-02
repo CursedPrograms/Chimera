@@ -1021,11 +1021,80 @@ std::vector<uint8_t> rasterPdf(const std::vector<PdfPage>& pages) {
     return out;
 }
 
-bool exportArtboardsToPdf(const Doc& d, const std::string& path, int jpgQuality, int& pageCount, std::string& err) {
+// after PhotoCraft (crates/engine/src/cmd/artboard_cmds.rs chosen_artboards): top of Layers panel first
+static std::vector<int> chosenArtboardIndices(const Doc& d, const std::vector<int>& filter) {
+    std::vector<int> out;
+    for (int i = (int)d.artboards.size() - 1; i >= 0; --i) {
+        if (filter.empty() || std::find(filter.begin(), filter.end(), i) != filter.end()) out.push_back(i);
+    }
+    return out;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/artboard_cmds.rs artboards_to_files)
+bool exportArtboardsToFiles(const Doc& d, const ArtboardExportOpts& opts, std::vector<std::string>& outFiles, std::string& err) {
+    outFiles.clear();
+    if (d.artboards.empty()) { err = "The document has no artboards"; return false; }
+    if (opts.dir.empty()) { err = "Missing output directory"; return false; }
+    std::string fmt = toLowerAscii(opts.format.empty() ? "png" : opts.format);
+    if (!fmt.empty() && fmt[0] == '.') fmt.erase(fmt.begin());
+    const auto chosen = chosenArtboardIndices(d, opts.indices);
+    if (chosen.empty()) { err = "No matching artboards"; return false; }
+    // Build all single-artboard docs before writing so a failure leaves no partial set behind
+    std::vector<std::pair<int, Doc>> docs;
+    docs.reserve(chosen.size());
+    for (int bi : chosen) {
+        Doc one;
+        if (!makeArtboardDocument(d, bi, one)) {
+            err = "Could not build artboard document for " + d.artboards[bi].name;
+            return false;
+        }
+        docs.push_back({bi, std::move(one)});
+    }
+    std::error_code ec;
+    fs::create_directories(u8path(opts.dir), ec);
+    if (ec) { err = "Could not create output folder"; return false; }
+    std::string prefix = opts.prefix;
+    if (prefix.empty() && opts.useDocPrefix) {
+        prefix = d.path.empty() ? std::string("Untitled") : u8path(d.path).stem().u8string();
+    }
+    const std::string cleanPrefix = prefix.empty() ? std::string() : sanitizeFilename(prefix);
+    for (size_t i = 0; i < docs.size(); ++i) {
+        const int bi = docs[i].first;
+        const Doc& one = docs[i].second;
+        char numBuf[16];
+        snprintf(numBuf, sizeof numBuf, "%04zu", i);
+        const std::string cleanName = sanitizeFilename(d.artboards[bi].name);
+        const std::string fname = cleanPrefix.empty()
+            ? (std::string(numBuf) + "_" + cleanName + "." + fmt)
+            : (cleanPrefix + "_" + numBuf + "_" + cleanName + "." + fmt);
+        const std::string full = (u8path(opts.dir) / u8path(fname)).u8string();
+        if (fmt == "psd" || fmt == "psb") {
+            if (!saveImageFormat(one, full, fmt, opts.jpgQuality, err)) return false;
+        } else {
+            Image img;
+            if (!renderArtboard(d, d.artboards[bi].groupId, img) || img.w <= 0 || img.h <= 0) {
+                err = "Could not render artboard " + d.artboards[bi].name;
+                return false;
+            }
+            Doc flat = newDoc(img.w, img.h, false);
+            flat.dpi = d.dpi;
+            flat.layers[0].img = std::move(img);
+            if (!saveImageFormat(flat, full, fmt, opts.jpgQuality, err)) return false;
+        }
+        outFiles.push_back(full);
+    }
+    return true;
+}
+
+bool exportArtboardsToPdf(const Doc& d, const std::string& path, int jpgQuality, int& pageCount, std::string& err,
+                          const std::vector<int>& indices) {
     pageCount = 0;
     if (d.artboards.empty()) { err = "The document has no artboards"; return false; }
+    const auto chosen = chosenArtboardIndices(d, indices);
+    if (chosen.empty()) { err = "No matching artboards"; return false; }
     std::vector<PdfPage> pages;
-    for (const Artboard& ab : d.artboards) {
+    for (int bi : chosen) {
+        const Artboard& ab = d.artboards[bi];
         Image img;
         if (!renderArtboard(d, ab.groupId, img) || img.w <= 0 || img.h <= 0) continue;
         std::vector<uint8_t> rgb((size_t)img.w * img.h * 3);

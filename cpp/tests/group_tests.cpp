@@ -3906,6 +3906,8 @@ int runSelfTests() {
     failed += runFilterSelfTests(total);
     extern int runMenuSelfTests(int& totalOut);
     failed += runMenuSelfTests(total);
+    extern int runArtboardSelfTests(int& totalOut);
+    failed += runArtboardSelfTests(total);
     fprintf(stderr, "selftest: %d/%d passed\n", total - failed, total);
     return failed ? 1 : 0;
 }

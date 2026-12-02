@@ -225,7 +225,11 @@ static ImVec2 pcropMoveStart; static float pcropMoveQ[8] = {0};
 static PCrop::State pcropState;
 static std::string pcropAlertMsg;
 static int sliceActive = -1;
-static int artboardActive = -1, artboardWidth = 750, artboardHeight = 1334, artboardBackground = 0;
+static int artboardActive = -1, artboardWidth = 750, artboardHeight = 1334, artboardBackground = ARTBOARD_WHITE;
+static float artboardCustomColor[3] = {1.0f, 1.0f, 1.0f};
+// Gear menu options, after PhotoCraft (crates/ui-egui/src/tools/artboard_tool/bar.rs Gear)
+static bool artboardAutoNest = true, artboardAutoSizeCanvas = true, artboardKeepRelPos = true, artboardShrinkwrapOnSave = true;
+static std::vector<int> artboardSelection;   // multi-selected artboard indices for Align/Distribute/Background
 static std::vector<int> layerSelection;
 static int layerRangeAnchor = -1, activeGroupId = 0;
 // the Artboard tool's gesture (after PhotoCraft artboard_tool.rs ArtboardDrag): 0 none, 1 drawing a new board, 2 moving
@@ -234,6 +238,13 @@ enum { AB_NONE, AB_NEW, AB_MOVE, AB_RESIZE, AB_DONE };
 static int artboardDrag = AB_NONE, artboardHX = 0, artboardHY = 0, artboardPreset = 0;   // preset -1: Custom
 static Rect artboardDragRect;
 static bool artboardAdding = false;   // Add New Artboard's placing mode: a click on empty canvas puts a board there
+static void resetArtboardTool() {
+    artboardAdding = false; artboardDrag = AB_NONE;
+    artboardPreset = 0; artboardWidth = ARTBOARD_PRESETS[0].w; artboardHeight = ARTBOARD_PRESETS[0].h;
+    artboardBackground = ARTBOARD_WHITE;
+    artboardCustomColor[0] = artboardCustomColor[1] = artboardCustomColor[2] = 1.0f;
+    artboardAutoNest = artboardAutoSizeCanvas = artboardKeepRelPos = artboardShrinkwrapOnSave = true;
+}
 // Keep multi-selection contiguous when Shift-clicking because groups own a range in the flat stack.
 static void selectLayer(int index) {
     layerSelection.erase(std::remove_if(layerSelection.begin(), layerSelection.end(), [](int i) { return i < 0 || i >= (int)doc.layers.size(); }), layerSelection.end());
@@ -4589,7 +4600,19 @@ static int newGroupDlgBlend = 0;
 static bool newBoardDlgAsk = false;
 static int newBoardMode = 0; // 0 new, 1 from layers
 static char newBoardDlgName[128] = "Artboard 1";
-static int newBoardDlgW = 1080, newBoardDlgH = 1080, newBoardDlgBg = 0;
+static int newBoardDlgW = 1080, newBoardDlgH = 1080, newBoardDlgBg = 0, newBoardDlgPreset = -1;
+static float newBoardDlgColor[3] = {1.0f, 1.0f, 1.0f};
+static bool rearrangeBoardsDlgAsk = false;
+static int rearrangeBoardsLayout = AB_LAYOUT_GRID_ROW, rearrangeBoardsCols = 2, rearrangeBoardsSpacing = ARTBOARD_GAP;
+static bool exportBoardsFilesDlgAsk = false;
+static char exportBoardsDir[512] = "";
+static char exportBoardsPrefix[128] = "";
+static int exportBoardsFmt = 0, exportBoardsQuality = 90;
+static bool exportBoardsSelOnly = false;
+static bool exportBoardsPdfDlgAsk = false;
+static char exportBoardsPdfPath[512] = "";
+static int exportBoardsPdfQuality = 90;
+static bool exportBoardsPdfSelOnly = false;
 
 static bool copyCssDlgAsk = false;
 static std::string copyCssText;
@@ -4685,41 +4708,150 @@ static void drawLayerDialogs() {
         ImGui::EndPopup();
     }
 
-    // 3. New Artboard / Artboard from Layers
+    // 3. New Artboard / Artboard from Layers (after PhotoCraft artboard_cmds.rs)
     if (newBoardDlgAsk) { ImGui::OpenPopup("New Artboard"); newBoardDlgAsk = false; }
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("New Artboard", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted(newBoardMode == 1 ? "Artboard from Layers" : "New Artboard");
+        ImGui::Separator();
         ImGui::InputText("Name", newBoardDlgName, sizeof newBoardDlgName);
-        ImGui::SliderInt("Width", &newBoardDlgW, 16, 4096);
-        ImGui::SliderInt("Height", &newBoardDlgH, 16, 4096);
-        const char* bgs[] = {"White", "Black", "Blue", "Transparent"};
-        ImGui::Combo("Background", &newBoardDlgBg, bgs, 4);
+        if (ImGui::BeginCombo("Preset", newBoardDlgPreset >= 0 ? ARTBOARD_PRESETS[newBoardDlgPreset].name : "Custom")) {
+            if (ImGui::Selectable("Custom", newBoardDlgPreset < 0)) newBoardDlgPreset = -1;
+            for (int i = 0; i < ARTBOARD_PRESET_COUNT; ++i) {
+                if (ImGui::Selectable(ARTBOARD_PRESETS[i].name, newBoardDlgPreset == i)) {
+                    newBoardDlgPreset = i;
+                    newBoardDlgW = ARTBOARD_PRESETS[i].w;
+                    newBoardDlgH = ARTBOARD_PRESETS[i].h;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::SliderInt("Width", &newBoardDlgW, 1, ARTBOARD_MAX_SIDE)) newBoardDlgPreset = -1;
+        if (ImGui::SliderInt("Height", &newBoardDlgH, 1, ARTBOARD_MAX_SIDE)) newBoardDlgPreset = -1;
+        const char* bgs[] = {"White", "Black", "Atelier Blue", "Transparent", "Other..."};
+        ImGui::Combo("Background", &newBoardDlgBg, bgs, ARTBOARD_BACKGROUND_COUNT);
+        if (newBoardDlgBg == ARTBOARD_CUSTOM) ImGui::ColorEdit3("Custom Color", newBoardDlgColor);
         ImGui::Separator();
         if (ImGui::Button("OK", ImVec2(90, 0))) {
             remember(newBoardMode == 1 ? "Artboard from Layers" : "New Artboard");
-            Rect r{0, 0, newBoardDlgW, newBoardDlgH};
+            int bi = -1;
+            const std::string presetStr = newBoardDlgPreset >= 0 ? ARTBOARD_PRESETS[newBoardDlgPreset].name : "";
             if (newBoardMode == 1) {
-                Rect u{0, 0, 0, 0};
-                for (int idx : currentSelectedLayers()) {
-                    Rect b = MenuLayer::layerContentBounds(doc, doc.layers[idx]);
-                    if (!b.empty()) u = u.empty() ? b : u.unite(b);
+                bi = artboardFromLayers(doc, currentSelectedLayers(), newBoardDlgName, newBoardDlgW, newBoardDlgH, newBoardDlgBg, newBoardDlgColor);
+            } else {
+                // Default placement: right of rightmost artboard + 100px gap, or origin
+                Rect r{0, 0, newBoardDlgW, newBoardDlgH};
+                if (!doc.artboards.empty()) {
+                    int maxR = INT32_MIN, minT = INT32_MAX;
+                    for (const Artboard& a : doc.artboards) { maxR = std::max(maxR, a.rect.x1); minT = std::min(minT, a.rect.y0); }
+                    r = {maxR + ARTBOARD_GAP, minT, maxR + ARTBOARD_GAP + newBoardDlgW, minT + newBoardDlgH};
                 }
-                if (!u.empty()) r = u;
+                bi = newArtboardEx(doc, r, newBoardDlgBg, newBoardDlgName, presetStr, newBoardDlgColor, false);
             }
-            int bi = newArtboard(doc, r, newBoardDlgBg);
             if (bi >= 0) {
-                if (newBoardDlgName[0]) doc.artboards[bi].name = newBoardDlgName;
-                if (newBoardMode == 1) {
-                    int gid = doc.artboards[bi].groupId;
-                    for (int idx : currentSelectedLayers()) {
-                        if (idx >= 0 && idx < (int)doc.layers.size()) doc.layers[idx].groupId = gid;
-                    }
-                }
+                artboardActive = bi;
+                artboardSelection = {bi};
                 changed();
             } else {
                 hist.doUndo(doc);
                 say("Could not create artboard");
             }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 3b. Rearrange Artboards modal
+    if (rearrangeBoardsDlgAsk) { ImGui::OpenPopup("Rearrange Artboards"); rearrangeBoardsDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Rearrange Artboards", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const char* layouts[] = {"Grid by Row", "Grid by Column", "Arrange by Row", "Arrange by Column"};
+        ImGui::Combo("Layout", &rearrangeBoardsLayout, layouts, 4);
+        if (rearrangeBoardsLayout == AB_LAYOUT_GRID_ROW || rearrangeBoardsLayout == AB_LAYOUT_GRID_COL)
+            ImGui::SliderInt("Columns", &rearrangeBoardsCols, 1, std::max(1, (int)doc.artboards.size()));
+        ImGui::SliderInt("Spacing (px)", &rearrangeBoardsSpacing, 0, 500);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Rearrange Artboards");
+            if (rearrangeArtboards(doc, rearrangeBoardsLayout, rearrangeBoardsCols, rearrangeBoardsSpacing)) {
+                changed();
+                say("Rearranged " + std::to_string(doc.artboards.size()) + " artboards");
+            } else {
+                hist.doUndo(doc);
+                say("Could not rearrange artboards");
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 3c. Export Artboards to Files modal (after PhotoCraft artboard_cmds.rs artboards_to_files)
+    if (exportBoardsFilesDlgAsk) { ImGui::OpenPopup("Export Artboards to Files"); exportBoardsFilesDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Export Artboards to Files", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Destination Folder", exportBoardsDir, sizeof exportBoardsDir);
+        ImGui::SameLine();
+        if (ImGui::Button("Browse...##abdir")) {
+            const std::string chosen = fileDialog(true, "PNG|*.png|", "png", doc.path.empty() ? "artboards.png" : doc.path);
+            if (!chosen.empty()) {
+                const auto folder = std::filesystem::u8path(chosen).parent_path() / (std::filesystem::u8path(chosen).stem().string() + "_artboards");
+                snprintf(exportBoardsDir, sizeof exportBoardsDir, "%s", folder.u8string().c_str());
+            }
+        }
+        ImGui::InputText("File Name Prefix", exportBoardsPrefix, sizeof exportBoardsPrefix);
+        const char* fmts[] = {"png", "jpg", "bmp", "tga", "tif", "qoi", "psd"};
+        ImGui::Combo("File Type", &exportBoardsFmt, fmts, IM_ARRAYSIZE(fmts));
+        if (exportBoardsFmt == 1) ImGui::SliderInt("JPEG Quality", &exportBoardsQuality, 1, 100);
+        ImGui::Checkbox("Export Selected Artboards Only", &exportBoardsSelOnly);
+        ImGui::Separator();
+        if (ImGui::Button("Run", ImVec2(90, 0))) {
+            MenuFile::ArtboardExportOpts opts;
+            opts.dir = exportBoardsDir;
+            opts.prefix = exportBoardsPrefix;
+            opts.format = fmts[std::clamp(exportBoardsFmt, 0, (int)IM_ARRAYSIZE(fmts) - 1)];
+            opts.jpgQuality = exportBoardsQuality;
+            if (exportBoardsSelOnly) {
+                for (int bi : artboardSelection) if (bi >= 0 && bi < (int)doc.artboards.size()) opts.indices.push_back(bi);
+                if (opts.indices.empty() && artboardActive >= 0 && artboardActive < (int)doc.artboards.size()) opts.indices.push_back(artboardActive);
+            }
+            std::vector<std::string> files; std::string err;
+            if (MenuFile::exportArtboardsToFiles(doc, opts, files, err))
+                say("Exported " + std::to_string(files.size()) + " artboard(s) to " + opts.dir);
+            else say(err);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 3d. Export Artboards to PDF modal (after PhotoCraft artboard_cmds.rs artboards_to_pdf)
+    if (exportBoardsPdfDlgAsk) { ImGui::OpenPopup("Export Artboards to PDF"); exportBoardsPdfDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Export Artboards to PDF", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Destination PDF", exportBoardsPdfPath, sizeof exportBoardsPdfPath);
+        ImGui::SameLine();
+        if (ImGui::Button("Browse...##abpdf")) {
+            const std::string chosen = fileDialog(true, "PDF|*.pdf|", "pdf", "artboards.pdf");
+            if (!chosen.empty()) snprintf(exportBoardsPdfPath, sizeof exportBoardsPdfPath, "%s", chosen.c_str());
+        }
+        ImGui::SliderInt("JPEG Quality", &exportBoardsPdfQuality, 1, 100);
+        ImGui::Checkbox("Export Selected Artboards Only", &exportBoardsPdfSelOnly);
+        ImGui::Separator();
+        if (ImGui::Button("Run", ImVec2(90, 0))) {
+            std::vector<int> indices;
+            if (exportBoardsPdfSelOnly) {
+                for (int bi : artboardSelection) if (bi >= 0 && bi < (int)doc.artboards.size()) indices.push_back(bi);
+                if (indices.empty() && artboardActive >= 0 && artboardActive < (int)doc.artboards.size()) indices.push_back(artboardActive);
+            }
+            int pages = 0; std::string err;
+            if (MenuFile::exportArtboardsToPdf(doc, exportBoardsPdfPath, exportBoardsPdfQuality, pages, err, indices))
+                say("Exported " + std::to_string(pages) + " artboard page(s) to PDF");
+            else say(err);
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
@@ -5905,6 +6037,52 @@ static void drawWindowPanels() {
                 ImGui::Text("Smart Object (%dx%d)", L.smartSrc.w, L.smartSrc.h);
                 if (!L.smartLinkedPath.empty()) ImGui::TextWrapped("Linked: %s", L.smartLinkedPath.c_str());
             }
+            // Artboard Properties section, after PhotoCraft (crates/ui-egui/src/canvas/artboard_ui.rs properties)
+            const int abIdx = (artboardActive >= 0 && artboardActive < (int)doc.artboards.size())
+                ? artboardActive : artboardOfLayer(doc, doc.active);
+            if (abIdx >= 0 && abIdx < (int)doc.artboards.size()) {
+                Artboard& ab = doc.artboards[abIdx];
+                ImGui::Separator();
+                ImGui::Text("Artboard: %s", ab.name.c_str());
+                const int pi = findArtboardPreset(ab.preset);
+                if (ImGui::BeginCombo("Size##abPropPreset", pi >= 0 ? ARTBOARD_PRESETS[pi].name : "Custom")) {
+                    for (int i = 0; i < ARTBOARD_PRESET_COUNT; ++i) {
+                        if (ImGui::Selectable(ARTBOARD_PRESETS[i].name, i == pi)) {
+                            remember("Edit Artboard");
+                            if (setArtboardPreset(doc, abIdx, ARTBOARD_PRESETS[i].name)) changed();
+                            else hist.doUndo(doc);
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                int abW = ab.rect.x1 - ab.rect.x0, abH = ab.rect.y1 - ab.rect.y0;
+                int abX = ab.rect.x0, abY = ab.rect.y0;
+                bool chWH = ImGui::SliderInt("W##abPropW", &abW, 1, ARTBOARD_MAX_SIDE);
+                if (ImGui::IsItemActivated()) remember("Edit Artboard");
+                chWH |= ImGui::SliderInt("H##abPropH", &abH, 1, ARTBOARD_MAX_SIDE);
+                if (ImGui::IsItemActivated()) remember("Edit Artboard");
+                if (chWH && setArtboardRect(doc, abIdx, {ab.rect.x0, ab.rect.y0, ab.rect.x0 + std::max(1, abW), ab.rect.y0 + std::max(1, abH)}, false)) changed();
+                bool chXY = ImGui::SliderInt("X##abPropX", &abX, -4096, ARTBOARD_MAX_SIDE);
+                if (ImGui::IsItemActivated()) remember("Edit Artboard");
+                chXY |= ImGui::SliderInt("Y##abPropY", &abY, -4096, ARTBOARD_MAX_SIDE);
+                if (ImGui::IsItemActivated()) remember("Edit Artboard");
+                if (chXY && setArtboardRect(doc, abIdx, {abX, abY, abX + (ab.rect.x1 - ab.rect.x0), abY + (ab.rect.y1 - ab.rect.y0)}, true)) changed();
+                const char* abBgs[] = {"White", "Black", "Atelier Blue", "Transparent", "Other..."};
+                int bg = ab.background;
+                if (ImGui::Combo("Background##abPropBg", &bg, abBgs, ARTBOARD_BACKGROUND_COUNT)) {
+                    remember("Edit Artboard");
+                    setArtboardBackground(doc, abIdx, bg, ab.customColor);
+                    changed();
+                }
+                if (ab.background == ARTBOARD_CUSTOM) {
+                    float col[3] = {ab.customColor[0], ab.customColor[1], ab.customColor[2]};
+                    if (ImGui::ColorEdit3("Color##abPropCol", col)) {
+                        setArtboardBackground(doc, abIdx, ARTBOARD_CUSTOM, col);
+                        changed();
+                    }
+                    if (ImGui::IsItemActivated()) remember("Edit Artboard");
+                }
+            }
             ImGui::Separator();
             ImGui::Text("Document: %dx%d px  %.0f PPI", doc.w, doc.h, doc.dpi);
         }
@@ -6076,6 +6254,220 @@ static void drawWindowPanels() {
             ImGui::Checkbox("Shift", &gVirtShift); ImGui::SameLine();
             ImGui::Checkbox("Ctrl", &gVirtCtrl); ImGui::SameLine();
             ImGui::Checkbox("Alt", &gVirtAlt);
+        }
+        ImGui::End();
+    }
+
+    // 23. Artboards Panel + Gear Menu (after PhotoCraft artboard_cmds.rs, artboard_tool/bar.rs)
+    if (gPanels.artboards) {
+        ImGui::SetNextWindowSize(ImVec2(290, 340), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Artboards", &gPanels.artboards)) {
+            // Prune stale selection indices
+            artboardSelection.erase(std::remove_if(artboardSelection.begin(), artboardSelection.end(),
+                [](int i) { return i < 0 || i >= (int)doc.artboards.size(); }), artboardSelection.end());
+            if (artboardActive >= (int)doc.artboards.size()) artboardActive = (int)doc.artboards.size() - 1;
+            auto activeBoards = [&]() -> std::vector<int> {
+                if (!artboardSelection.empty()) return artboardSelection;
+                if (artboardActive >= 0 && artboardActive < (int)doc.artboards.size()) return {artboardActive};
+                const int b = artboardOfLayer(doc, doc.active);
+                if (b >= 0) return {b};
+                return {};
+            };
+            auto fitBoard = [&](int bi) {
+                if (bi < 0 || bi >= (int)doc.artboards.size()) return;
+                const Rect& b = doc.artboards[bi].rect;
+                const float zw = (canvasSize.x - 60.0f) / std::max(1, b.x1 - b.x0);
+                const float zh = (canvasSize.y - 80.0f) / std::max(1, b.y1 - b.y0);
+                zoom = std::clamp(std::min(zw, zh), 0.05f, 32.0f);
+                const float cx = (b.x0 + b.x1) * 0.5f, cy = (b.y0 + b.y1) * 0.5f;
+                origin.x = canvasSize.x * 0.5f - cx * zoom;
+                origin.y = canvasSize.y * 0.5f - cy * zoom;
+            };
+            if (ImGui::Button("+ New")) {
+                snprintf(newBoardDlgName, sizeof newBoardDlgName, "%s", nextArtboardName(doc).c_str());
+                newBoardMode = 0; newBoardDlgPreset = artboardPreset;
+                newBoardDlgW = artboardWidth; newBoardDlgH = artboardHeight;
+                newBoardDlgBg = artboardBackground;
+                for (int k = 0; k < 3; ++k) newBoardDlgColor[k] = artboardCustomColor[k];
+                newBoardDlgAsk = true;
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(doc.artboards.empty());
+            if (ImGui::Button("Rearrange...")) rearrangeBoardsDlgAsk = true;
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Gear...##abPanelGear")) ImGui::OpenPopup("ArtboardsPanelGear");
+            if (ImGui::BeginPopup("ArtboardsPanelGear")) {
+                ImGui::Checkbox("Auto-nest Layers", &artboardAutoNest);
+                ImGui::Checkbox("Auto-size Canvas", &artboardAutoSizeCanvas);
+                ImGui::Checkbox("Keep Relative Position During Layer Reordering", &artboardKeepRelPos);
+                ImGui::Checkbox("Shrinkwrap Canvas on Save", &artboardShrinkwrapOnSave);
+                ImGui::Separator();
+                if (ImGui::MenuItem("Shrinkwrap Canvas Now", nullptr, false, !doc.artboards.empty())) {
+                    remember("Shrinkwrap Canvas");
+                    if (shrinkwrapCanvasToArtboards(doc)) { changed(); fitNext = true; }
+                    else hist.doUndo(doc);
+                }
+                if (ImGui::MenuItem("Clear Selected Artboard Guides", nullptr, false, !activeBoards().empty())) {
+                    const int bi = activeBoards().front();
+                    remember("Clear Selected Artboard Guides");
+                    const int n = clearSelectedArtboardGuides(doc, bi);
+                    if (n > 0) { changed(); say("Cleared " + std::to_string(n) + " artboard guide(s)"); }
+                    else { hist.doUndo(doc); say("No guides inside selected artboard"); }
+                }
+                ImGui::Separator();
+                if (ImGui::BeginMenu("Align Artboards", !activeBoards().empty())) {
+                    static const char* kAlignNames[6] = {"Left Edges", "Horizontal Centers", "Right Edges", "Top Edges", "Vertical Centers", "Bottom Edges"};
+                    static const int kAlignEdges[6] = {3, 4, 5, 0, 1, 2};
+                    for (int k = 0; k < 6; ++k) {
+                        if (k == 3) ImGui::Separator();
+                        if (ImGui::MenuItem(kAlignNames[k])) {
+                            remember(std::string("Align Artboards ") + kAlignNames[k]);
+                            if (alignArtboards(doc, activeBoards(), kAlignEdges[k]) > 0) changed();
+                            else hist.doUndo(doc);
+                        }
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Distribute Horizontally", nullptr, false, activeBoards().size() >= 3)) {
+                        remember("Distribute Artboards Horizontally");
+                        if (distributeArtboards(doc, activeBoards(), false) > 0) changed();
+                        else hist.doUndo(doc);
+                    }
+                    if (ImGui::MenuItem("Distribute Vertically", nullptr, false, activeBoards().size() >= 3)) {
+                        remember("Distribute Artboards Vertically");
+                        if (distributeArtboards(doc, activeBoards(), true) > 0) changed();
+                        else hist.doUndo(doc);
+                    }
+                    ImGui::EndMenu();
+                }
+                if (ImGui::MenuItem("Rearrange Artboards...", nullptr, false, !doc.artboards.empty()))
+                    rearrangeBoardsDlgAsk = true;
+                ImGui::Separator();
+                if (ImGui::MenuItem("Artboard from Group", nullptr, false, !doc.layers.empty() && doc.cur().groupId != 0 && artboardByGroupId(doc, doc.cur().groupId) < 0)) {
+                    remember("Artboard from Group");
+                    const int bi = artboardFromGroup(doc, doc.cur().groupId, artboardBackground, artboardCustomColor);
+                    if (bi >= 0) { artboardActive = bi; artboardSelection = {bi}; changed(); }
+                    else { hist.doUndo(doc); say("Select a top-level layer group"); }
+                }
+                if (ImGui::MenuItem("Artboard from Layers...", nullptr, false, !doc.layers.empty())) {
+                    std::string defName; int defW = doc.w, defH = doc.h;
+                    artboardFromLayersDefaults(doc, currentSelectedLayers(), defName, defW, defH);
+                    snprintf(newBoardDlgName, sizeof newBoardDlgName, "%s", defName.c_str());
+                    newBoardMode = 1; newBoardDlgPreset = -1; newBoardDlgW = defW; newBoardDlgH = defH;
+                    newBoardDlgBg = artboardBackground;
+                    for (int k = 0; k < 3; ++k) newBoardDlgColor[k] = artboardCustomColor[k];
+                    newBoardDlgAsk = true;
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Export Artboards to Files...", nullptr, false, !doc.artboards.empty()))
+                    exportBoardsFilesDlgAsk = true;
+                if (ImGui::MenuItem("Export Artboards to PDF...", nullptr, false, !doc.artboards.empty()))
+                    exportBoardsPdfDlgAsk = true;
+                ImGui::EndPopup();
+            }
+            ImGui::Separator();
+            if (doc.artboards.empty()) {
+                ImGui::TextDisabled("No artboards in this document.");
+                ImGui::TextDisabled("Use + New or the Artboard tool (V).");
+            } else {
+                ImGui::BeginChild("##abList", ImVec2(0, 155), true);
+                for (int i = (int)doc.artboards.size() - 1; i >= 0; --i) {
+                    const Artboard& ab = doc.artboards[i];
+                    ImGui::PushID(i);
+                    const bool isSel = (i == artboardActive) ||
+                        std::find(artboardSelection.begin(), artboardSelection.end(), i) != artboardSelection.end();
+                    // Visibility toggle on board group
+                    bool vis = true;
+                    for (const LayerGroup& g : doc.groups) if (g.id == ab.groupId) { vis = g.visible; break; }
+                    if (ImGui::SmallButton(vis ? "O" : "-")) {
+                        remember("Toggle Artboard Visibility");
+                        for (LayerGroup& g : doc.groups) if (g.id == ab.groupId) g.visible = !g.visible;
+                        changed();
+                    }
+                    ImGui::SameLine(0, 4);
+                    // Background colour swatch
+                    ImVec4 sw(1, 1, 1, 1);
+                    if (ab.background == ARTBOARD_BLACK) sw = ImVec4(0, 0, 0, 1);
+                    else if (ab.background == ARTBOARD_BLUE) sw = ImVec4(0, 123.0f / 255.0f, 183.0f / 255.0f, 1);
+                    else if (ab.background == ARTBOARD_TRANSPARENT) sw = ImVec4(0.5f, 0.5f, 0.5f, 0.35f);
+                    else if (ab.background == ARTBOARD_CUSTOM) sw = ImVec4(ab.customColor[0], ab.customColor[1], ab.customColor[2], 1);
+                    ImGui::ColorButton("##sw", sw, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop, ImVec2(14, 14));
+                    ImGui::SameLine(0, 6);
+                    char rowLbl[192];
+                    snprintf(rowLbl, sizeof rowLbl, "%s  (%dx%d)", ab.name.c_str(), ab.rect.x1 - ab.rect.x0, ab.rect.y1 - ab.rect.y0);
+                    if (ImGui::Selectable(rowLbl, isSel, ImGuiSelectableFlags_AllowDoubleClick)) {
+                        const ImGuiIO& io = ImGui::GetIO();
+                        if (io.KeyCtrl) {
+                            auto it = std::find(artboardSelection.begin(), artboardSelection.end(), i);
+                            if (it == artboardSelection.end()) artboardSelection.push_back(i);
+                            else if (artboardSelection.size() > 1) artboardSelection.erase(it);
+                        } else {
+                            artboardSelection = {i};
+                        }
+                        artboardActive = i;
+                        for (int li = (int)doc.layers.size() - 1; li >= 0; --li)
+                            if (artboardOfLayer(doc, li) == i) { doc.active = li; break; }
+                        if (ImGui::IsMouseDoubleClicked(0)) fitBoard(i);
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndChild();
+                // Bottom action strip: Up, Down, Duplicate, Fit, Delete
+                const int sel = (artboardActive >= 0 && artboardActive < (int)doc.artboards.size()) ? artboardActive : -1;
+                ImGui::BeginDisabled(sel < 0);
+                if (ImGui::SmallButton("Up") && sel >= 0 && sel + 1 < (int)doc.artboards.size()) {
+                    remember("Reorder Artboard");
+                    if (moveArtboardOrder(doc, sel, sel + 1)) { artboardActive = sel + 1; artboardSelection = {artboardActive}; changed(); }
+                    else hist.doUndo(doc);
+                }
+                ImGui::SameLine(0, 4);
+                if (ImGui::SmallButton("Down") && sel > 0) {
+                    remember("Reorder Artboard");
+                    if (moveArtboardOrder(doc, sel, sel - 1)) { artboardActive = sel - 1; artboardSelection = {artboardActive}; changed(); }
+                    else hist.doUndo(doc);
+                }
+                ImGui::SameLine(0, 4);
+                if (ImGui::SmallButton("Dup") && sel >= 0) {
+                    remember("Duplicate Artboard");
+                    const int copy = duplicateArtboard(doc, sel, false);
+                    if (copy >= 0) { artboardActive = copy; artboardSelection = {copy}; changed(); }
+                    else { hist.doUndo(doc); say("No room for artboard copy"); }
+                }
+                ImGui::SameLine(0, 4);
+                if (ImGui::SmallButton("Fit") && sel >= 0) fitBoard(sel);
+                ImGui::SameLine(0, 4);
+                if (ImGui::SmallButton("Del") && sel >= 0) {
+                    remember("Delete Artboard");
+                    if (deleteArtboard(doc, sel, false)) {
+                        artboardActive = std::min(sel, (int)doc.artboards.size() - 1);
+                        artboardSelection.clear();
+                        if (artboardActive >= 0) artboardSelection.push_back(artboardActive);
+                        changed();
+                    } else hist.doUndo(doc);
+                }
+                ImGui::EndDisabled();
+                // Quick inline rename + bounds for active artboard
+                if (sel >= 0 && sel < (int)doc.artboards.size()) {
+                    Artboard& ab = doc.artboards[sel];
+                    ImGui::Separator();
+                    char nameBuf[128];
+                    snprintf(nameBuf, sizeof nameBuf, "%s", ab.name.c_str());
+                    if (ImGui::InputText("Name##abEditName", nameBuf, sizeof nameBuf, ImGuiInputTextFlags_EnterReturnsTrue)) {
+                        if (nameBuf[0] && ab.name != nameBuf) {
+                            remember("Rename Artboard");
+                            ab.name = nameBuf;
+                            for (LayerGroup& g : doc.groups) if (g.id == ab.groupId) g.name = ab.name;
+                            changed();
+                        }
+                    }
+                    int w = ab.rect.x1 - ab.rect.x0, h = ab.rect.y1 - ab.rect.y0;
+                    bool chW = ImGui::SliderInt("W##abPanelW", &w, 1, ARTBOARD_MAX_SIDE);
+                    if (ImGui::IsItemActivated()) remember("Edit Artboard");
+                    bool chH = ImGui::SliderInt("H##abPanelH", &h, 1, ARTBOARD_MAX_SIDE);
+                    if (ImGui::IsItemActivated()) remember("Edit Artboard");
+                    if ((chW || chH) && setArtboardRect(doc, sel, {ab.rect.x0, ab.rect.y0, ab.rect.x0 + std::max(1, w), ab.rect.y0 + std::max(1, h)}, false)) changed();
+                }
+            }
         }
         ImGui::End();
     }
@@ -7594,15 +7986,29 @@ static void forgetLastStep() {
     if (!hist.canUndo()) return;
     doc = std::move(hist.undo.back()); hist.undo.pop_back(); hist.undoNames.pop_back();
 }
-// Create an artboard: a group masked to the board with a "Background" rectangle at its base (doc.cpp newArtboard).
-static bool createArtboard(Rect rect) {
+// Create an artboard: a group masked to the board with a "Background" rectangle at its base (doc.cpp newArtboardEx).
+static bool createArtboard(Rect rect, const std::string& preset = "", bool takeBackground = false) {
     if (rect.empty()) return false;
     remember("New Artboard");
-    const int board = newArtboard(doc, rect, artboardBackground);
+    const int board = newArtboardEx(doc, rect, artboardBackground, "", preset, artboardCustomColor, takeBackground);
     if (board < 0) { forgetLastStep(); say("The canvas can't grow that far"); return false; }
     artboardActive = board;
+    artboardSelection = {board};
     changed();
     return true;
+}
+// All selected artboards (multi-select in Artboards panel, else selectedArtboard())
+static std::vector<int> selectedArtboards() {
+    std::vector<int> out;
+    for (int bi : artboardSelection)
+        if (bi >= 0 && bi < (int)doc.artboards.size() && std::find(out.begin(), out.end(), bi) == out.end()) out.push_back(bi);
+    if (!out.empty()) return out;
+    if (artboardActive >= 0 && artboardActive < (int)doc.artboards.size()) return {artboardActive};
+    if (!noDoc) {
+        const int b = artboardOfLayer(doc, doc.active);
+        if (b >= 0) return {b};
+    }
+    return out;
 }
 // ---- the Artboard tool's gestures, after PhotoCraft (crates/ui-egui/src/tools/artboard_tool.rs)
 static constexpr float ARTBOARD_HANDLE_PX = 6, ARTBOARD_CLICK_PX = 3, ARTBOARD_PLUS_OFFSET_PX = 18, ARTBOARD_PLUS_RADIUS_PX = 8;
@@ -11204,6 +11610,13 @@ static void canvasInput() {
     if (dragging && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
         dragging = false;
         switch (t) {
+        case T_MOVE:
+            // after PhotoCraft (crates/ui-egui/src/canvas/move_ui.rs finish): Auto-nest Layers on drop
+            if (artboardAutoNest && !doc.artboards.empty() && !noDoc) {
+                auto nested = autoNestLayersToArtboards(doc, currentSelectedLayers());
+                if (!nested.empty()) changed();
+            }
+            break;
         case T_TYPE: typeMoving = false; typeRotating = false; typeBoxDrag = false; typeResizeHandle = -1; typeScaleHandle = -1; break;
         case T_ROTATE: {
             const ImVec2 pivot(canvasPos.x + canvasSize.x * 0.5f, canvasPos.y + canvasSize.y * 0.5f);
@@ -11286,10 +11699,15 @@ static void canvasInput() {
                 if (std::hypot(c.x - dragStart.x, c.y - dragStart.y) * zoom < ARTBOARD_CLICK_PX) {
                     // a click: with Add New Artboard's mode on it places a board of the bar's size, its corner at the click
                     if (artboardAdding) {
+                        const int sel = selectedArtboard();
+                        const int bw = sel >= 0 ? (doc.artboards[sel].rect.x1 - doc.artboards[sel].rect.x0) : artboardWidth;
+                        const int bh = sel >= 0 ? (doc.artboards[sel].rect.y1 - doc.artboards[sel].rect.y0) : artboardHeight;
+                        const std::string presetName = (sel < 0 && artboardPreset >= 0 && artboardPreset < ARTBOARD_PRESET_COUNT)
+                            ? ARTBOARD_PRESETS[artboardPreset].name : "";
                         const int x = (int)std::lround(dragStart.x), y = (int)std::lround(dragStart.y);
-                        createArtboard({x, y, x + artboardWidth, y + artboardHeight});
+                        createArtboard({x, y, x + bw, y + bh}, presetName, false);
                     }
-                } else if (!r.empty()) createArtboard(r);
+                } else if (!r.empty()) createArtboard(r, "", true);   // first drag takes Background in (#11387)
             } else if (gesture == AB_MOVE) editArtboardRect(artboardActive, r, true);
             else if (gesture == AB_RESIZE) editArtboardRect(artboardActive, r, false);   // contents stay, as in Photoshop
             break;
@@ -11779,14 +12197,16 @@ static void drawCanvas() {
         if (pts.size() >= 2) { dl->AddPolyline(pts.data(), (int)pts.size(), IM_COL32(0, 0, 0, 220), 0, 3); dl->AddPolyline(pts.data(), (int)pts.size(), C_PINK, 0, 1.5f); }
         for (size_t i : magneticAnchors) if (i < magneticPts.size()) dl->AddCircleFilled(toScreen((float)magneticPts[i].x, (float)magneticPts[i].y), 3.0f, C_PINK, 12);
     }
-    if (!doc.artboards.empty() && (tool == T_ARTBOARD || tool == T_MOVE)) {
+    if (!doc.artboards.empty()) {
+        // after PhotoCraft (crates/ui-egui/src/canvas/artboard_ui.rs draw_frames): always show board frames and names
+        const int activeBoard = selectedArtboard();
         for (size_t i = 0; i < doc.artboards.size(); ++i) {
             const Artboard& board = doc.artboards[i];
             const ImVec2 a = toScreen((float)board.rect.x0, (float)board.rect.y0), b = toScreen((float)board.rect.x1, (float)board.rect.y1);
-            const ImU32 fill = board.background == 1 ? IM_COL32(0, 0, 0, 28) : board.background == 2 ? IM_COL32(0, 123, 183, 22) : IM_COL32(255, 255, 255, 22);
-            dl->AddRectFilled(a, b, fill);
-            dl->AddRect(a, b, (int)i == artboardActive ? C_PINK : IM_COL32(235, 235, 235, 210), 0, 0, (int)i == artboardActive ? 2.0f : 1.0f);
-            dl->AddText(ImVec2(a.x + 5, a.y + 4), C_PINK, board.name.c_str());
+            const bool isOn = (int)i == activeBoard ||
+                std::find(artboardSelection.begin(), artboardSelection.end(), (int)i) != artboardSelection.end();
+            dl->AddRect(a, b, isOn ? C_PINK : IM_COL32(200, 200, 200, 140), 0, 0, isOn ? 2.0f : 1.0f);
+            dl->AddText(ImVec2(a.x, a.y - 16.0f), isOn ? C_PINK : IM_COL32(180, 180, 180, 210), board.name.c_str());
         }
     }
     if (tool == T_ARTBOARD) {
@@ -14540,52 +14960,101 @@ static void optionsBar() {
         ImGui::TextDisabled("Drag a rectangle or ellipse; place an image to clip it inside the frame");
         break;
     case T_ARTBOARD: {
-        // after PhotoCraft artboard_tool.rs options_bar and bar.rs size_group: with a board selected Size, W and H show
-        // and edit it (one undo step per drag); with none they're the size of the next board
+        // after PhotoCraft artboard_tool.rs options_bar and bar.rs: Size preset, W/H, Portrait/Landscape,
+        // Background swatch + dropdown (multi-board support), Add New Artboard, Align panel, and Gear menu.
         const int board = noDoc ? -1 : selectedArtboard();
+        const auto boardsSel = noDoc ? std::vector<int>{} : selectedArtboards();
         int w = artboardWidth, h = artboardHeight;
         if (board >= 0) { const Rect r = doc.artboards[board].rect; w = r.x1 - r.x0; h = r.y1 - r.y0; }
         int preset = -1;
-        for (int i = 0; i < ARTBOARD_PRESET_COUNT; ++i) if (ARTBOARD_PRESETS[i].w == w && ARTBOARD_PRESETS[i].h == h) { preset = i; break; }
-        if (board < 0 && preset < 0) preset = artboardPreset;
-        auto resizeBoard = [&](int nw, int nh, bool step) {
-            if (board < 0) { artboardWidth = nw; artboardHeight = nh; return; }
+        if (board >= 0) {
+            preset = findArtboardPreset(doc.artboards[board].preset);
+            if (preset < 0) {
+                for (int i = 0; i < ARTBOARD_PRESET_COUNT; ++i)
+                    if (ARTBOARD_PRESETS[i].w == w && ARTBOARD_PRESETS[i].h == h) { preset = i; break; }
+            }
+        } else {
+            preset = artboardPreset;
+        }
+        auto resizeBoard = [&](int nw, int nh, bool step, int presetIdx = -1) {
+            if (board < 0) { artboardWidth = nw; artboardHeight = nh; artboardPreset = presetIdx; return; }
+            if (presetIdx >= 0 && presetIdx < ARTBOARD_PRESET_COUNT) {
+                remember("Edit Artboard");
+                if (setArtboardPreset(doc, board, ARTBOARD_PRESETS[presetIdx].name)) changed();
+                else forgetLastStep();
+                return;
+            }
             const Rect r = doc.artboards[board].rect;
             if (step) { editArtboardRect(board, {r.x0, r.y0, r.x0 + nw, r.y0 + nh}, false); return; }
             if (setArtboardRect(doc, board, {r.x0, r.y0, r.x0 + nw, r.y0 + nh}, false)) changed();
         };
         ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Size"); ImGui::SameLine(0, 5);
-        ImGui::SetNextItemWidth(150);
+        ImGui::SetNextItemWidth(145);
         if (ImGui::BeginCombo("##artboardPreset", preset >= 0 ? ARTBOARD_PRESETS[preset].name : "Custom")) {
             for (int i = 0; i < ARTBOARD_PRESET_COUNT; ++i)
-                if (ImGui::Selectable(ARTBOARD_PRESETS[i].name, i == preset)) { artboardPreset = i; resizeBoard(ARTBOARD_PRESETS[i].w, ARTBOARD_PRESETS[i].h, true); }
+                if (ImGui::Selectable(ARTBOARD_PRESETS[i].name, i == preset)) {
+                    artboardPreset = i;
+                    resizeBoard(ARTBOARD_PRESETS[i].w, ARTBOARD_PRESETS[i].h, true, i);
+                }
             ImGui::EndCombo();
         }
-        ImGui::SameLine(0, 10);
+        ImGui::SameLine(0, 8);
         int nw = w, nh = h;
         const bool cw = sliderI("W", &nw, 1, ARTBOARD_MAX_SIDE);
         if (board >= 0 && ImGui::IsItemActivated()) remember("Edit Artboard");
-        ImGui::SameLine(0, 10);
+        ImGui::SameLine(0, 8);
         const bool ch = sliderI("H", &nh, 1, ARTBOARD_MAX_SIDE);
         if (board >= 0 && ImGui::IsItemActivated()) remember("Edit Artboard");
-        if (cw || ch) { artboardPreset = -1; resizeBoard(std::max(1, nw), std::max(1, nh), false); }
-        ImGui::SameLine(0, 10);
+        if (cw || ch) { resizeBoard(std::max(1, nw), std::max(1, nh), false, -1); }
+        ImGui::SameLine(0, 8);
         ImGui::BeginDisabled(board < 0);
-        if (ImGui::Button("Make Portrait") && w > h) resizeBoard(h, w, true);
-        ImGui::SameLine(0, 6);
-        if (ImGui::Button("Make Landscape") && h > w) resizeBoard(h, w, true);
+        if (ImGui::Button("Portrait") && w > h) resizeBoard(h, w, true, -1);
+        ImGui::SameLine(0, 4);
+        if (ImGui::Button("Landscape") && h > w) resizeBoard(h, w, true, -1);
         ImGui::EndDisabled();
-        ImGui::SameLine(0, 10);
-        // the background: the selected board's (a change recolours it in one step), and the next board's
-        const char* backgrounds[] = {"White", "Black", "Atelier Blue", "Transparent"};
-        int background = board >= 0 ? doc.artboards[board].background : artboardBackground;
-        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Background"); ImGui::SameLine(0, 5);
-        ImGui::SetNextItemWidth(120);
+        ImGui::SameLine(0, 8);
+        // Background swatch + dropdown (after bar.rs background: recolours every selected board in one step)
+        int background = !boardsSel.empty() ? doc.artboards[boardsSel.front()].background : artboardBackground;
+        float shownRgb[3] = {artboardCustomColor[0], artboardCustomColor[1], artboardCustomColor[2]};
+        if (!boardsSel.empty()) {
+            const Artboard& fb = doc.artboards[boardsSel.front()];
+            if (fb.background == ARTBOARD_CUSTOM) { for (int k = 0; k < 3; ++k) shownRgb[k] = fb.customColor[k]; }
+            else if (fb.background == ARTBOARD_BLACK) { shownRgb[0] = shownRgb[1] = shownRgb[2] = 0; }
+            else if (fb.background == ARTBOARD_BLUE) { shownRgb[0] = 0; shownRgb[1] = 123.0f / 255.0f; shownRgb[2] = 183.0f / 255.0f; }
+            else { shownRgb[0] = shownRgb[1] = shownRgb[2] = 1; }
+        }
+        ImVec4 swCol(shownRgb[0], shownRgb[1], shownRgb[2], background == ARTBOARD_TRANSPARENT ? 0.3f : 1.0f);
+        if (ImGui::ColorButton("Artboard Background Color##abBgSw", swCol, 0, ImVec2(20, 20)))
+            ImGui::OpenPopup("ArtboardBgColorPopup");
+        if (ImGui::BeginPopup("ArtboardBgColorPopup")) {
+            float pick[3] = {artboardCustomColor[0], artboardCustomColor[1], artboardCustomColor[2]};
+            if (ImGui::ColorPicker3("##abBgPick", pick)) {
+                for (int k = 0; k < 3; ++k) artboardCustomColor[k] = pick[k];
+                artboardBackground = ARTBOARD_CUSTOM;
+                if (!boardsSel.empty()) {
+                    setArtboardBackgrounds(doc, boardsSel, ARTBOARD_CUSTOM, pick);
+                    changed();
+                }
+            }
+            if (ImGui::IsItemActivated() && !boardsSel.empty())
+                remember(boardsSel.size() > 1 ? "Edit Artboards" : "Edit Artboard");
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine(0, 4);
+        const char* backgrounds[] = {"White", "Black", "Atelier Blue", "Transparent", "Other..."};
+        ImGui::SetNextItemWidth(108);
         if (ImGui::Combo("##artboardBackground", &background, backgrounds, IM_ARRAYSIZE(backgrounds))) {
             artboardBackground = background;
-            if (board >= 0) { remember("Edit Artboard"); setArtboardBackground(doc, board, background); changed(); }
+            if (background == ARTBOARD_CUSTOM) {
+                ImGui::OpenPopup("ArtboardBgColorPopup");
+            }
+            if (!boardsSel.empty()) {
+                remember(boardsSel.size() > 1 ? "Edit Artboards" : "Edit Artboard");
+                setArtboardBackgrounds(doc, boardsSel, background, artboardCustomColor);
+                changed();
+            }
         }
-        ImGui::SameLine(0, 12);
+        ImGui::SameLine(0, 8);
         // Add New Artboard: the placing mode, drawn highlighted while it's on
         const bool on = artboardAdding;
         if (on) ImGui::PushStyleColor(ImGuiCol_Button, col4(C_PINK));
@@ -14593,8 +15062,52 @@ static void optionsBar() {
         if (ImGui::Button("Add New Artboard")) artboardAdding = !artboardAdding;
         ImGui::EndDisabled();
         if (on) ImGui::PopStyleColor();
-        ImGui::SameLine(0, 12);
-        ImGui::TextDisabled(artboardAdding ? "Click to place a board at this size" : "Drag to draw; drag a board to move it, its handles to resize; + adds one beside (Alt: a copy)");
+        ImGui::SameLine(0, 8);
+        // Align panel button (after bar.rs ALIGN_PANEL)
+        ImGui::BeginDisabled(noDoc || boardsSel.empty());
+        if (ImGui::Button("Align##abAlignBtn")) ImGui::OpenPopup("ArtboardAlignPopup");
+        ImGui::EndDisabled();
+        if (ImGui::BeginPopup("ArtboardAlignPopup")) {
+            static const char* kAlignNames[6] = {"Left Edges", "Horizontal Centers", "Right Edges", "Top Edges", "Vertical Centers", "Bottom Edges"};
+            static const int kAlignEdges[6] = {3, 4, 5, 0, 1, 2};
+            for (int k = 0; k < 6; ++k) {
+                if (k == 3) ImGui::Separator();
+                if (ImGui::MenuItem(kAlignNames[k])) {
+                    remember(std::string("Align Artboards ") + kAlignNames[k]);
+                    if (alignArtboards(doc, boardsSel, kAlignEdges[k]) > 0) changed();
+                    else forgetLastStep();
+                }
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Distribute Horizontally", nullptr, false, boardsSel.size() >= 3)) {
+                remember("Distribute Artboards Horizontally");
+                if (distributeArtboards(doc, boardsSel, false) > 0) changed();
+                else forgetLastStep();
+            }
+            if (ImGui::MenuItem("Distribute Vertically", nullptr, false, boardsSel.size() >= 3)) {
+                remember("Distribute Artboards Vertically");
+                if (distributeArtboards(doc, boardsSel, true) > 0) changed();
+                else forgetLastStep();
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine(0, 4);
+        // Gear options menu (after bar.rs GEAR)
+        if (ImGui::Button("Gear##abGearBtn")) ImGui::OpenPopup("ArtboardGearPopup");
+        if (ImGui::BeginPopup("ArtboardGearPopup")) {
+            ImGui::Checkbox("Auto-nest Layers", &artboardAutoNest);
+            ImGui::Checkbox("Auto-size Canvas", &artboardAutoSizeCanvas);
+            ImGui::Checkbox("Keep Relative Position During Layer Reordering", &artboardKeepRelPos);
+            ImGui::Checkbox("Shrinkwrap Canvas on Save", &artboardShrinkwrapOnSave);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Rearrange Artboards...", nullptr, false, !noDoc && !doc.artboards.empty()))
+                rearrangeBoardsDlgAsk = true;
+            if (ImGui::MenuItem("Artboards Panel", nullptr, gPanels.artboards))
+                gPanels.artboards = !gPanels.artboards;
+            if (ImGui::MenuItem("Reset Artboard Tool"))
+                resetArtboardTool();
+            ImGui::EndPopup();
+        }
         break;
     }
     case T_ZOOM: ImGui::TextDisabled("Click zooms in, Alt+click zooms out; the wheel zooms too"); break;
@@ -16035,14 +16548,25 @@ static void menus() {
             ImGui::Separator();
             if (item("Export PNG / JPG...")) saveAs(false);
             if (item("Export Slices as Images...")) exportSlices();
-            if (item("Artboards to Files...", nullptr, !doc.artboards.empty())) exportArtboards();
-            if (item("Artboards to PDF...", nullptr, !doc.artboards.empty())) {
-                const std::string p = fileDialog(true, "PDF|*.pdf|", "pdf", "artboards.pdf");
-                if (!p.empty()) {
-                    int pages = 0; std::string err;
-                    if (MenuFile::exportArtboardsToPdf(doc, p, 90, pages, err)) say("Exported " + std::to_string(pages) + " artboard page(s) to PDF");
-                    else say(err);
+            if (item("Artboards to Files...", nullptr, !doc.artboards.empty())) {
+                if (!exportBoardsDir[0]) {
+                    const auto base = doc.path.empty() ? std::filesystem::current_path() / "artboards"
+                        : std::filesystem::u8path(doc.path).parent_path() / (std::filesystem::u8path(doc.path).stem().string() + "_artboards");
+                    snprintf(exportBoardsDir, sizeof exportBoardsDir, "%s", base.u8string().c_str());
                 }
+                if (!exportBoardsPrefix[0]) {
+                    const std::string stem = doc.path.empty() ? "Artboard" : std::filesystem::u8path(doc.path).stem().u8string();
+                    snprintf(exportBoardsPrefix, sizeof exportBoardsPrefix, "%s", stem.c_str());
+                }
+                exportBoardsFilesDlgAsk = true;
+            }
+            if (item("Artboards to PDF...", nullptr, !doc.artboards.empty())) {
+                if (!exportBoardsPdfPath[0]) {
+                    const auto base = doc.path.empty() ? std::filesystem::current_path() / "artboards.pdf"
+                        : std::filesystem::u8path(doc.path).parent_path() / (std::filesystem::u8path(doc.path).stem().string() + "_artboards.pdf");
+                    snprintf(exportBoardsPdfPath, sizeof exportBoardsPdfPath, "%s", base.u8string().c_str());
+                }
+                exportBoardsPdfDlgAsk = true;
             }
             if (item("Layers to Files...")) {
                 if (!ltfDir[0]) snprintf(ltfDir, sizeof ltfDir, "%s", (doc.path.empty() ? std::string(".") : u8path(doc.path).parent_path().u8string()).c_str());
@@ -16384,26 +16908,25 @@ static void menus() {
             ImGui::Separator();
             if (item("Artboard...")) {
                 snprintf(newBoardDlgName, sizeof newBoardDlgName, "%s", nextArtboardName(doc).c_str());
-                newBoardMode = 0; newBoardDlgW = std::max(64, doc.w); newBoardDlgH = std::max(64, doc.h); newBoardDlgBg = 0;
+                newBoardMode = 0; newBoardDlgPreset = -1;
+                newBoardDlgW = std::max(64, doc.w); newBoardDlgH = std::max(64, doc.h);
+                newBoardDlgBg = artboardBackground;
+                for (int k = 0; k < 3; ++k) newBoardDlgColor[k] = artboardCustomColor[k];
                 newBoardDlgAsk = true;
             }
-            if (item("Artboard from Group...", nullptr, curL.groupId != 0)) {
+            if (item("Artboard from Group...", nullptr, curL.groupId != 0 && artboardByGroupId(doc, curL.groupId) < 0)) {
                 remember("Artboard from Group");
-                int gid = curL.groupId;
-                Rect u{0, 0, 0, 0};
-                for (const auto& l : doc.layers) if (l.groupId == gid) {
-                    Rect b = MenuLayer::layerContentBounds(doc, l);
-                    if (!b.empty()) u = u.empty() ? b : u.unite(b);
-                }
-                if (u.empty()) u = Rect{0, 0, doc.w, doc.h};
-                Artboard ab; ab.rect = u; ab.name = nextArtboardName(doc); ab.background = 0; ab.groupId = gid;
-                doc.artboards.push_back(ab);
-                setArtboardMask(doc, (int)doc.artboards.size() - 1);
-                changed();
+                const int bi = artboardFromGroup(doc, curL.groupId, artboardBackground, artboardCustomColor);
+                if (bi >= 0) { artboardActive = bi; artboardSelection = {bi}; changed(); }
+                else { hist.doUndo(doc); say("Select a top-level layer group"); }
             }
-            if (item("Artboard from Layers...")) {
-                snprintf(newBoardDlgName, sizeof newBoardDlgName, "%s", nextArtboardName(doc).c_str());
-                newBoardMode = 1; newBoardDlgW = std::max(64, doc.w); newBoardDlgH = std::max(64, doc.h); newBoardDlgBg = 0;
+            if (item("Artboard from Layers...", nullptr, !doc.layers.empty() && artboardOfLayer(doc, doc.active) < 0)) {
+                std::string defName; int defW = doc.w, defH = doc.h;
+                artboardFromLayersDefaults(doc, currentSelectedLayers(), defName, defW, defH);
+                snprintf(newBoardDlgName, sizeof newBoardDlgName, "%s", defName.c_str());
+                newBoardMode = 1; newBoardDlgPreset = -1; newBoardDlgW = defW; newBoardDlgH = defH;
+                newBoardDlgBg = artboardBackground;
+                for (int k = 0; k < 3; ++k) newBoardDlgColor[k] = artboardCustomColor[k];
                 newBoardDlgAsk = true;
             }
             if (item("Frame from Layers")) {
@@ -17254,7 +17777,7 @@ static void menus() {
             } else fit();
         }
         if (item("Fit Artboard on Screen", nullptr, !noDoc && !doc.artboards.empty())) {
-            int bi = artboardOfLayer(doc, doc.active);
+            int bi = selectedArtboard();
             const Rect& b = doc.artboards[bi >= 0 ? bi : 0].rect;
             float zw = (canvasSize.x - 60.0f) / std::max(1, b.x1 - b.x0);
             float zh = (canvasSize.y - 60.0f) / std::max(1, b.y1 - b.y0);
@@ -17320,6 +17843,12 @@ static void menus() {
             if (ImGui::MenuItem("Lock Guides", "Alt+Ctrl+;", doc.guidesLocked)) doc.guidesLocked = !doc.guidesLocked;
             if (item("Clear Guides", nullptr, !doc.guides.empty())) { remember("Clear Guides"); doc.guides.clear(); changed(); }
             if (item("Clear Canvas Guides", nullptr, !doc.guides.empty())) { remember("Clear Canvas Guides"); MenuView::clearCanvasGuides(doc); changed(); }
+            if (item("Clear Selected Artboard Guides", nullptr, !doc.guides.empty() && selectedArtboard() >= 0)) {
+                remember("Clear Selected Artboard Guides");
+                const int n = clearSelectedArtboardGuides(doc, selectedArtboard());
+                if (n > 0) { changed(); say("Cleared " + std::to_string(n) + " artboard guide(s)"); }
+                else hist.doUndo(doc);
+            }
             ImGui::Separator();
             if (item("New Guide...")) newGuideDlgAsk = true;
             if (item("New Guide Layout...")) guideLayoutDlgAsk = true;
@@ -17382,6 +17911,7 @@ static void menus() {
         ImGui::Separator();
         if (ImGui::MenuItem("Actions", "Alt+F9", gPanels.actions)) gPanels.actions = !gPanels.actions;
         if (ImGui::MenuItem("Adjustments", nullptr, gPanels.adjustments)) gPanels.adjustments = !gPanels.adjustments;
+        if (ImGui::MenuItem("Artboards", nullptr, gPanels.artboards)) gPanels.artboards = !gPanels.artboards;
         if (ImGui::MenuItem("Brush Settings", "F5", gPanels.brushSettings)) gPanels.brushSettings = !gPanels.brushSettings;
         if (ImGui::MenuItem("Brushes", nullptr, gPanels.brushes)) gPanels.brushes = !gPanels.brushes;
         if (ImGui::MenuItem("Channels", nullptr, gPanels.channels)) gPanels.channels = !gPanels.channels;
@@ -20304,6 +20834,54 @@ void script(const std::string& what) {
         auto hits = Panels::helpSearchEntries(cat, "color");
         gHelpSysInfoAsk = true;
         fprintf(stderr, "help: catalog=%zu searchColorHits=%zu\n", cat.size(), hits.size());
+    }
+    if (what == "artboards-full") {
+        // Artboards parity showcase: create 3 artboards (preset + custom color + from layers),
+        // align & rearrange them, auto-nest a shape, open Artboards panel + Artboard tool bar,
+        // and export both Artboards to Files (PNG) and Artboards to PDF.
+        Toolbar::select(Toolbar::ARTBOARD); syncTool();
+        Doc abDoc = newDoc(800, 600, false);
+        // Copy source portrait into first layer before making artboard from layers
+        Image src(doc.w, doc.h);
+        composite(doc, src, {0, 0, doc.w, doc.h}, false);
+        abDoc.layers[0].name = "Portrait";
+        for (int y = 0; y < 220; ++y)
+            for (int x = 0; x < 220; ++x)
+                memcpy(abDoc.layers[0].img.at(40 + x, 40 + y), src.at((x * src.w) / 220, (y * src.h) / 220), 4);
+        doc = std::move(abDoc);
+        fresh();
+        const int b0 = artboardFromLayers(doc, {0}, "Hero Card", 260, 260, ARTBOARD_WHITE);
+        const float warm[3] = {0.96f, 0.91f, 0.84f};
+        const int b1 = newArtboardEx(doc, {360, 60, 620, 320}, ARTBOARD_CUSTOM, "Warm Card", "", warm, false);
+        const int b2 = newArtboardEx(doc, {680, 120, 940, 380}, ARTBOARD_BLUE, "Atelier Card", "", nullptr, false);
+        // Add a shape on Warm Card & Atelier Card
+        if (b1 >= 0) {
+            Fill f; f.kind = FILL_SOLID; f.colour[0] = 0.85f; f.colour[1] = 0.25f; f.colour[2] = 0.2f;
+            Shape s; s.kind = SHAPE_ELLIPSE; s.x0 = 420; s.y0 = 120; s.x1 = 560; s.y1 = 260;
+            addShapeLayer(doc, s, f); doc.cur().groupId = doc.artboards[b1].groupId;
+        }
+        if (b2 >= 0) {
+            Fill f; f.kind = FILL_SOLID; f.colour[0] = 1.0f; f.colour[1] = 0.85f; f.colour[2] = 0.25f;
+            Shape s; s.kind = SHAPE_RECT; s.x0 = 740; s.y0 = 180; s.x1 = 880; s.y1 = 320;
+            addShapeLayer(doc, s, f); doc.cur().groupId = doc.artboards[b2].groupId;
+        }
+        // Align Top Edges across all 3 boards, then Rearrange by Row with 60px gap
+        alignArtboards(doc, {0, 1, 2}, 0);
+        rearrangeArtboards(doc, AB_LAYOUT_ROW, 3, 60);
+        artboardActive = 0;
+        artboardSelection = {0, 1, 2};
+        gPanels.artboards = true;
+        // Export to Files + PDF into temp test dir
+        MenuFile::ArtboardExportOpts eo;
+        eo.dir = scriptPath("artboards-export-out").u8string();
+        eo.prefix = "deck"; eo.format = "png";
+        std::vector<std::string> outFiles; std::string err;
+        const bool filesOk = MenuFile::exportArtboardsToFiles(doc, eo, outFiles, err);
+        int pdfPages = 0;
+        const bool pdfOk = MenuFile::exportArtboardsToPdf(doc, scriptPath("artboards-export.pdf").u8string(), 85, pdfPages, err);
+        changed(); fitNext = true;
+        fprintf(stderr, "artboards-full: boards=%zu b0=%d b1=%d b2=%d filesOk=%d(%zu) pdfOk=%d(%d)\n",
+                doc.artboards.size(), b0, b1, b2, filesOk ? 1 : 0, outFiles.size(), pdfOk ? 1 : 0, pdfPages);
     }
 }
 

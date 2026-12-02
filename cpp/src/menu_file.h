@@ -92,14 +92,25 @@ struct LayerExportReport {
 };
 bool exportLayersToFiles(const Doc& d, const LayerExportOpts& opts, LayerExportReport& report, std::string& err);
 
-// ---------- Export > Artboards to PDF, after PhotoCraft (crates/engine/src/cmd/artboard_cmds.rs raster_pdf) ----------
+// ---------- Export > Artboards to Files & PDF, after PhotoCraft (crates/engine/src/cmd/artboard_cmds.rs) ----------
+struct ArtboardExportOpts {
+    std::string dir;
+    std::string format = "png";   // png, jpg, bmp, tga, tif, qoi, psd
+    std::string prefix;           // "" = none; otherwise "<prefix>_<i:04>_<name>.<ext>"
+    bool useDocPrefix = false;    // when prefix is empty and useDocPrefix is true, derive prefix from doc.path stem
+    int jpgQuality = 90;
+    std::vector<int> indices;     // empty = all artboards, top of Layers panel first
+};
+bool exportArtboardsToFiles(const Doc& d, const ArtboardExportOpts& opts, std::vector<std::string>& outFiles, std::string& err);
+
 struct PdfPage {
     int w = 0, h = 0;
     float dpi = 72.0f;
     std::vector<uint8_t> jpeg;
 };
 std::vector<uint8_t> rasterPdf(const std::vector<PdfPage>& pages);
-bool exportArtboardsToPdf(const Doc& d, const std::string& path, int jpgQuality, int& pageCount, std::string& err);
+bool exportArtboardsToPdf(const Doc& d, const std::string& path, int jpgQuality, int& pageCount, std::string& err,
+                          const std::vector<int>& indices = {});
 
 // ---------- Export > Color Lookup Tables (.cube), after PhotoCraft (crates/engine/src/cmd/file_cmds/export.rs bake_cube) ----------
 bool bakeCubeLut(const Doc& d, int gridSize, const std::string& title, std::string& outCube, int& layerCount, std::string& err);

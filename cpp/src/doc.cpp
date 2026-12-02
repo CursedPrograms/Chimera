@@ -497,6 +497,20 @@ Rect artboardResizedKeep(Rect r, int hx, int hy, int dx, int dy) {
     return o;
 }
 
+// after artboard_cmds.rs preset_size
+int findArtboardPreset(const std::string& name) {
+    if (name.empty()) return -1;
+    auto eqNoCase = [](const char* a, const std::string& b) {
+        if (strlen(a) != b.size()) return false;
+        for (size_t i = 0; i < b.size(); ++i)
+            if (std::tolower((unsigned char)a[i]) != std::tolower((unsigned char)b[i])) return false;
+        return true;
+    };
+    for (int i = 0; i < ARTBOARD_PRESET_COUNT; ++i)
+        if (eqNoCase(ARTBOARD_PRESETS[i].name, name)) return i;
+    return -1;
+}
+
 // after artboard_cmds.rs next_artboard_name
 std::string nextArtboardName(const Doc& d) {
     for (size_t n = 1;; ++n) {
@@ -510,6 +524,13 @@ int artboardAt(const Doc& d, float x, float y) {
         const Rect& r = d.artboards[i].rect;
         if (x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) return i;
     }
+    return -1;
+}
+
+int artboardByGroupId(const Doc& d, int groupId) {
+    if (!groupId) return -1;
+    for (int i = 0; i < (int)d.artboards.size(); ++i)
+        if (d.artboards[i].groupId == groupId) return i;
     return -1;
 }
 
@@ -578,8 +599,10 @@ bool growCanvas(Doc& d, int w, int h, int dx, int dy) {
     for (Slice& s : d.slices) move(s.rect);
     for (Artboard& a : d.artboards) move(a.rect);
     for (auto* marks : {&d.samplers, &d.counts, &d.notes}) for (Doc::Mark& m : *marks) { m.x += dx; m.y += dy; }
+    for (DocGuide& g : d.guides) g.pos += (float)(g.vertical ? dx : dy);
     if (d.hasRuler) { d.ruler[0] += dx; d.ruler[1] += dy; d.ruler[2] += dx; d.ruler[3] += dy; }
     for (auto& sp : d.workPath) for (auto& k : sp.knots) { k.ax += dx; k.ix += dx; k.ox += dx; k.ay += dy; k.iy += dy; k.oy += dy; }
+    for (auto& np : d.paths) for (auto& sp : np.path) for (auto& k : sp.knots) { k.ax += dx; k.ix += dx; k.ox += dx; k.ay += dy; k.iy += dy; k.oy += dy; }
     for (int i = 0; i < (int)d.artboards.size(); ++i) setArtboardMask(d, i);
     d.dirty = true;
     return true;
@@ -629,34 +652,90 @@ static void placeArtboardBackground(Doc& d, int board) {
     renderFill(d, l);
 }
 
-void setArtboardBackground(Doc& d, int board, int background) {
+void setArtboardBackground(Doc& d, int board, int background, const float customRgb[3]) {
     if (board < 0 || board >= (int)d.artboards.size() || background < 0 || background >= ARTBOARD_BACKGROUND_COUNT) return;
     d.artboards[board].background = background;
+    if (background == ARTBOARD_CUSTOM && customRgb) {
+        for (int k = 0; k < 3; ++k) d.artboards[board].customColor[k] = std::clamp(customRgb[k], 0.0f, 1.0f);
+    }
     const int i = artboardBackgroundLayer(d, board);
     if (i < 0) return;
     Layer& l = d.layers[i];
     float c[3] = {1, 1, 1};
     if (background == ARTBOARD_BLACK) c[0] = c[1] = c[2] = 0;
     else if (background == ARTBOARD_BLUE) { c[0] = 0; c[1] = 123.0f / 255.0f; c[2] = 183.0f / 255.0f; }
+    else if (background == ARTBOARD_CUSTOM) { for (int k = 0; k < 3; ++k) c[k] = d.artboards[board].customColor[k]; }
     for (int k = 0; k < 3; ++k) l.fill.colour[k] = c[k];
     l.visible = background != ARTBOARD_TRANSPARENT;
     renderFill(d, l);
     d.dirty = true;
 }
 
-int newArtboard(Doc& d, Rect r, int background) {
+// after artboard_cmds.rs set_backgrounds
+bool setArtboardBackgrounds(Doc& d, const std::vector<int>& boards, int background, const float customRgb[3]) {
+    if (boards.empty() || background < 0 || background >= ARTBOARD_BACKGROUND_COUNT) return false;
+    bool any = false;
+    for (int b : boards) {
+        if (b < 0 || b >= (int)d.artboards.size()) continue;
+        setArtboardBackground(d, b, background, customRgb);
+        any = true;
+    }
+    return any;
+}
+
+// after artboard_cmds.rs set_props preset
+bool setArtboardPreset(Doc& d, int board, const std::string& presetName) {
+    if (board < 0 || board >= (int)d.artboards.size()) return false;
+    const int pi = findArtboardPreset(presetName);
+    if (pi < 0) return false;
+    const Rect old = d.artboards[board].rect;
+    const Rect next{old.x0, old.y0, old.x0 + ARTBOARD_PRESETS[pi].w, old.y0 + ARTBOARD_PRESETS[pi].h};
+    if (!setArtboardRect(d, board, next, false)) return false;
+    d.artboards[board].preset = ARTBOARD_PRESETS[pi].name;
+    return true;
+}
+
+// after artboard_cmds.rs new_artboard + move_background_into
+int newArtboardEx(Doc& d, Rect r, int background, const std::string& name, const std::string& preset,
+                  const float customRgb[3], bool takeBackground) {
+    if (r.empty()) {
+        // Default placement: right of rightmost artboard + ARTBOARD_GAP, else canvas origin
+        int pw = d.w, ph = d.h;
+        if (!preset.empty()) {
+            const int pi = findArtboardPreset(preset);
+            if (pi < 0) return -1;
+            pw = ARTBOARD_PRESETS[pi].w; ph = ARTBOARD_PRESETS[pi].h;
+        }
+        if (d.artboards.empty()) {
+            r = {0, 0, pw, ph};
+        } else {
+            int maxR = INT32_MIN, minT = INT32_MAX;
+            for (const Artboard& a : d.artboards) {
+                maxR = std::max(maxR, a.rect.x1);
+                minT = std::min(minT, a.rect.y0);
+            }
+            if ((long long)maxR + ARTBOARD_GAP + pw > ARTBOARD_MAX_SIDE) return -1;
+            r = {maxR + ARTBOARD_GAP, minT, maxR + ARTBOARD_GAP + pw, minT + ph};
+        }
+    }
     if (r.empty() || r.x1 - r.x0 > ARTBOARD_MAX_SIDE || r.y1 - r.y0 > ARTBOARD_MAX_SIDE) return -1;
+    if (background < 0 || background >= ARTBOARD_BACKGROUND_COUNT) return -1;
+    const bool firstBoard = d.artboards.empty();
     int sx = 0, sy = 0;
     if (!fitCanvasToArtboards(d, &r, sx, sy)) return -1;
     r.x0 += sx; r.x1 += sx; r.y0 += sy; r.y1 += sy;
     int64_t next = 1;
     for (const LayerGroup& g : d.groups) next = std::max<int64_t>(next, (int64_t)g.id + 1);
     if (next > INT32_MAX) return -1;
+    const std::string boardName = name.empty() ? nextArtboardName(d) : name;
     LayerGroup group;
-    group.id = (int)next; group.name = nextArtboardName(d); group.expanded = true;
+    group.id = (int)next; group.name = boardName; group.expanded = true;
     group.stackIndex = (int)d.layers.size();   // on top of everything at the top level
     d.groups.push_back(group);
-    Artboard a; a.rect = r; a.name = group.name; a.background = background; a.groupId = group.id;
+    Artboard a; a.rect = r; a.name = boardName; a.background = background; a.groupId = group.id; a.preset = preset;
+    if (background == ARTBOARD_CUSTOM && customRgb) {
+        for (int k = 0; k < 3; ++k) a.customColor[k] = std::clamp(customRgb[k], 0.0f, 1.0f);
+    }
     d.artboards.push_back(a);
     const int board = (int)d.artboards.size() - 1;
     Layer bg = emptyLayer(d, "Background");
@@ -666,10 +745,26 @@ int newArtboard(Doc& d, Rect r, int background) {
     d.layers.push_back(std::move(bg));
     d.active = (int)d.layers.size() - 1;
     placeArtboardBackground(d, board);
-    setArtboardBackground(d, board, background);
+    setArtboardBackground(d, board, background, customRgb);
     setArtboardMask(d, board);
+    // after artboard_cmds.rs move_background_into (#11387): first drag takes Background into board as "Layer 0"
+    if (takeBackground && firstBoard && d.layers.size() >= 2 &&
+        d.layers[0].groupId == 0 && d.layers[0].name == "Background" && !d.layers[0].isFill() && !d.layers[0].isAdjust()) {
+        Layer moved = std::move(d.layers[0]);
+        d.layers.erase(d.layers.begin());
+        moved.name = "Layer 0";
+        moved.locked = false;
+        moved.groupId = group.id;
+        for (LayerGroup& g : d.groups) if (g.stackIndex > 0) --g.stackIndex;
+        d.layers.push_back(std::move(moved));
+        d.active = (int)d.layers.size() - 1;
+    }
     d.dirty = true;
     return board;
+}
+
+int newArtboard(Doc& d, Rect r, int background) {
+    return newArtboardEx(d, r, background);
 }
 
 // after artboard_cmds.rs set_props: a new rect, with (moveContents) or without the layers on it
@@ -681,6 +776,9 @@ bool setArtboardRect(Doc& d, int board, Rect r, bool moveContents) {
     const int gid = d.artboards[board].groupId;
     if (moveContents && (r.x0 != old.x0 || r.y0 != old.y0)) moveGroupContents(d, gid, r.x0 - old.x0, r.y0 - old.y0);
     d.artboards[board].rect = r;
+    if ((r.x1 - r.x0) != (old.x1 - old.x0) || (r.y1 - r.y0) != (old.y1 - old.y0)) {
+        d.artboards[board].preset.clear();   // a hand-edited size no longer matches the preset
+    }
     if (!fitCanvasToArtboards(d, nullptr, sx, sy)) return false;
     if (moveContents) renderGroupFills(d, gid);
     placeArtboardBackground(d, board);
@@ -762,8 +860,8 @@ int addArtboardBeside(Doc& d, int board, int side, bool duplicate) {
     int sx = 0, sy = 0;
     if (!fitCanvasToArtboards(d, &r, sx, sy)) return -1;
     r.x0 += sx; r.x1 += sx; r.y0 += sy; r.y1 += sy;
-    if (!duplicate) return newArtboard(d, r, d.artboards[board].background);
     const Artboard src = d.artboards[board];
+    if (!duplicate) return newArtboardEx(d, r, src.background, "", src.preset, src.customColor, false);
     const int gid = duplicateGroupTree(d, src.groupId);
     if (gid < 0) return -1;
     Artboard copy = src;
@@ -777,6 +875,569 @@ int addArtboardBeside(Doc& d, int board, int side, bool duplicate) {
     setArtboardMask(d, index);
     d.dirty = true;
     return index;
+}
+
+// after artboard_cmds.rs place_copy: duplicate a board right of original (past any board in the way), or inPlace
+int duplicateArtboard(Doc& d, int board, bool inPlace) {
+    if (board < 0 || board >= (int)d.artboards.size()) return -1;
+    if (!inPlace) return addArtboardBeside(d, board, ARTBOARD_RIGHT, true);
+    const Artboard src = d.artboards[board];
+    const int gid = duplicateGroupTree(d, src.groupId);
+    if (gid < 0) return -1;
+    Artboard copy = src;
+    copy.groupId = gid;
+    copy.name = src.name + " copy";
+    for (LayerGroup& g : d.groups) if (g.id == gid) g.name = copy.name;
+    d.artboards.push_back(copy);
+    const int index = (int)d.artboards.size() - 1;
+    setArtboardMask(d, index);
+    d.dirty = true;
+    return index;
+}
+
+bool deleteArtboard(Doc& d, int board, bool keepLayers) {
+    if (board < 0 || board >= (int)d.artboards.size()) return false;
+    const int gid = d.artboards[board].groupId;
+    const int bgIdx = artboardBackgroundLayer(d, board);
+    if (keepLayers) {
+        // Release direct children to root (removing the synthetic Background shape layer if other layers remain)
+        for (Layer& l : d.layers) if (l.groupId == gid) l.groupId = 0;
+        for (LayerGroup& g : d.groups) if (g.parentId == gid) g.parentId = 0;
+        if (bgIdx >= 0 && d.layers.size() > 1) d.layers.erase(d.layers.begin() + bgIdx);
+    } else {
+        std::vector<Layer> kept;
+        kept.reserve(d.layers.size());
+        for (const Layer& l : d.layers) if (!groupWithin(d, l.groupId, gid)) kept.push_back(l);
+        if (kept.empty()) kept.push_back(emptyLayer(d, "Layer 1"));
+        d.layers = std::move(kept);
+        d.groups.erase(std::remove_if(d.groups.begin(), d.groups.end(),
+            [&](const LayerGroup& g) { return groupWithin(d, g.id, gid); }), d.groups.end());
+    }
+    d.groups.erase(std::remove_if(d.groups.begin(), d.groups.end(),
+        [gid](const LayerGroup& g) { return g.id == gid; }), d.groups.end());
+    d.artboards.erase(d.artboards.begin() + board);
+    d.active = std::clamp(d.active, 0, (int)d.layers.size() - 1);
+    d.dirty = true;
+    return true;
+}
+
+bool moveArtboardOrder(Doc& d, int fromIndex, int toIndex) {
+    const int n = (int)d.artboards.size();
+    if (fromIndex < 0 || fromIndex >= n || toIndex < 0 || toIndex >= n || fromIndex == toIndex) return false;
+    Artboard moved = std::move(d.artboards[fromIndex]);
+    d.artboards.erase(d.artboards.begin() + fromIndex);
+    d.artboards.insert(d.artboards.begin() + toIndex, std::move(moved));
+    // Re-sync group stackIndex ordering so artboard order matches Layers panel order
+    for (int i = 0; i < n; ++i) {
+        const int gid = d.artboards[i].groupId;
+        for (LayerGroup& g : d.groups) if (g.id == gid) g.stackIndex = std::min((int)d.layers.size(), i);
+    }
+    d.dirty = true;
+    return true;
+}
+
+// Compute tight content bounds of one layer in document coordinates (matches MenuLayer::layerContentBounds)
+static Rect docLayerBounds(const Doc& d, const Layer& l) {
+    if (l.isShape() && l.shape.kind != SHAPE_PATH) {
+        const int x0 = (int)std::floor(std::min(l.shape.x0, l.shape.x1));
+        const int y0 = (int)std::floor(std::min(l.shape.y0, l.shape.y1));
+        const int x1 = (int)std::ceil(std::max(l.shape.x0, l.shape.x1));
+        const int y1 = (int)std::ceil(std::max(l.shape.y0, l.shape.y1));
+        if (x1 > x0 && y1 > y0) return {x0, y0, x1, y1};
+    }
+    int x0 = l.img.w, y0 = l.img.h, x1 = -1, y1 = -1;
+    for (int y = 0; y < l.img.h; ++y) {
+        for (int x = 0; x < l.img.w; ++x) {
+            uint8_t a = l.img.at(x, y)[3];
+            if (l.hasMask && l.maskOn && l.mask.size() == (size_t)l.img.w * l.img.h)
+                a = (uint8_t)((a * l.mask[(size_t)y * l.img.w + x] + 127) / 255);
+            if (a > 0) { x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y); }
+        }
+    }
+    if (x1 < x0 || y1 < y0) {
+        if (l.isFill() && l.hasVectorMask) return {0, 0, d.w, d.h};
+        return {0, 0, 0, 0};
+    }
+    return {l.x + x0, l.y + y0, l.x + x1 + 1, l.y + y1 + 1};
+}
+
+// after artboard_cmds.rs artboard_from_group
+int artboardFromGroup(Doc& d, int groupId, int background, const float customRgb[3], const std::string& preset) {
+    if (!groupId || background < 0 || background >= ARTBOARD_BACKGROUND_COUNT) return -1;
+    auto git = std::find_if(d.groups.begin(), d.groups.end(), [groupId](const LayerGroup& g) { return g.id == groupId; });
+    if (git == d.groups.end() || git->parentId != 0) return -1;   // must be top-level group
+    if (artboardByGroupId(d, groupId) >= 0) return -1;            // already an artboard
+    Rect u{0, 0, 0, 0};
+    int firstIdx = (int)d.layers.size();
+    for (int i = 0; i < (int)d.layers.size(); ++i) {
+        if (groupWithin(d, d.layers[i].groupId, groupId)) {
+            firstIdx = std::min(firstIdx, i);
+            const Rect b = docLayerBounds(d, d.layers[i]);
+            if (!b.empty()) u = u.empty() ? b : u.unite(b);
+        }
+    }
+    if (u.empty()) u = {0, 0, d.w, d.h};
+    int sx = 0, sy = 0;
+    if (!fitCanvasToArtboards(d, &u, sx, sy)) return -1;
+    u.x0 += sx; u.x1 += sx; u.y0 += sy; u.y1 += sy;
+    Artboard a;
+    a.rect = u;
+    a.name = git->name.empty() ? nextArtboardName(d) : git->name;
+    a.background = background;
+    a.groupId = groupId;
+    a.preset = preset;
+    if (background == ARTBOARD_CUSTOM && customRgb) {
+        for (int k = 0; k < 3; ++k) a.customColor[k] = std::clamp(customRgb[k], 0.0f, 1.0f);
+    }
+    git->expanded = true;
+    d.artboards.push_back(a);
+    const int board = (int)d.artboards.size() - 1;
+    // Insert Background shape at the base of the group's layers
+    Layer bg = emptyLayer(d, "Background");
+    bg.groupId = groupId;
+    bg.fill.kind = FILL_SOLID;
+    bg.shape.kind = SHAPE_RECT;
+    const int insertAt = std::clamp(firstIdx, 0, (int)d.layers.size());
+    d.layers.insert(d.layers.begin() + insertAt, std::move(bg));
+    for (LayerGroup& g : d.groups) if (g.stackIndex >= insertAt && g.id != groupId) ++g.stackIndex;
+    placeArtboardBackground(d, board);
+    setArtboardBackground(d, board, background, customRgb);
+    setArtboardMask(d, board);
+    d.dirty = true;
+    return board;
+}
+
+// after artboard_cmds.rs from_layers_defaults
+void artboardFromLayersDefaults(const Doc& d, const std::vector<int>& layerIndices, std::string& outName, int& outW, int& outH) {
+    outName = nextArtboardName(d);
+    Rect u{0, 0, 0, 0};
+    for (int idx : layerIndices) {
+        if (idx < 0 || idx >= (int)d.layers.size()) continue;
+        const Rect b = docLayerBounds(d, d.layers[idx]);
+        if (!b.empty()) u = u.empty() ? b : u.unite(b);
+    }
+    if (u.empty()) { outW = d.w; outH = d.h; }
+    else { outW = u.x1 - u.x0; outH = u.y1 - u.y0; }
+}
+
+// after artboard_cmds.rs artboard_from_layers
+int artboardFromLayers(Doc& d, const std::vector<int>& layerIndices, const std::string& name, int width, int height,
+                       int background, const float customRgb[3]) {
+    if (width < 0 || height < 0 || background < 0 || background >= ARTBOARD_BACKGROUND_COUNT) return -1;
+    std::vector<int> sel;
+    for (int idx : layerIndices) {
+        if (idx < 0 || idx >= (int)d.layers.size()) continue;
+        if (artboardOfLayer(d, idx) >= 0) return -1;   // already in an artboard
+        if (std::find(sel.begin(), sel.end(), idx) == sel.end()) sel.push_back(idx);
+    }
+    if (sel.empty()) return -1;
+    std::sort(sel.begin(), sel.end());
+    Rect u{0, 0, 0, 0};
+    for (int idx : sel) {
+        const Rect b = docLayerBounds(d, d.layers[idx]);
+        if (!b.empty()) u = u.empty() ? b : u.unite(b);
+    }
+    if (u.empty()) u = {0, 0, d.w, d.h};
+    const int bw = width > 0 ? width : (u.x1 - u.x0);
+    const int bh = height > 0 ? height : (u.y1 - u.y0);
+    const Rect rect{u.x0, u.y0, u.x0 + bw, u.y0 + bh};
+    // Collect the layers (keeping their relative order) and remove them before creating the board
+    std::vector<Layer> moved;
+    moved.reserve(sel.size());
+    for (int idx : sel) moved.push_back(d.layers[idx]);
+    // Erase from back to front
+    for (auto it = sel.rbegin(); it != sel.rend(); ++it) {
+        d.layers.erase(d.layers.begin() + *it);
+        for (LayerGroup& g : d.groups) if (g.stackIndex > *it) --g.stackIndex;
+    }
+    const int board = newArtboardEx(d, rect, background, name, "", customRgb, false);
+    if (board < 0) return -1;
+    const int gid = d.artboards[board].groupId;
+    const int shiftX = d.artboards[board].rect.x0 - rect.x0;
+    const int shiftY = d.artboards[board].rect.y0 - rect.y0;
+    for (Layer& l : moved) {
+        l.groupId = gid;
+        if (shiftX || shiftY) {
+            moveLayerContents(d, l, shiftX, shiftY);
+            if (l.isFill()) renderFill(d, l);
+        }
+        d.layers.push_back(std::move(l));
+    }
+    d.active = (int)d.layers.size() - 1;
+    setArtboardMask(d, board);
+    d.dirty = true;
+    return board;
+}
+
+// after layer_multi_cmds/align.rs Edge::value2 + floor division
+static int64_t abEdgeVal2(int edge, const Rect& r) {
+    const bool vert = (edge == 0 || edge == 1 || edge == 2);
+    const int64_t a = vert ? r.y0 : r.x0, b = vert ? r.y1 : r.x1;
+    if (edge == 0 || edge == 3) return 2 * a;
+    if (edge == 2 || edge == 5) return 2 * b;
+    return a + b;
+}
+static int64_t abFloorDiv2(int64_t v) { return v >= 0 ? (v / 2) : ((v - 1) / 2); }
+
+// after artboard_tool/bar.rs ALIGN_PANEL + layer_multi_cmds/align.rs align
+// edge: 0=Top, 1=VCenter, 2=Bottom, 3=Left, 4=HCenter, 5=Right
+int alignArtboards(Doc& d, const std::vector<int>& boards, int edge) {
+    if (edge < 0 || edge > 5) return 0;
+    std::vector<int> sel;
+    for (int b : boards)
+        if (b >= 0 && b < (int)d.artboards.size() && std::find(sel.begin(), sel.end(), b) == sel.end()) sel.push_back(b);
+    if (sel.empty()) return 0;
+    Rect target{0, 0, 0, 0};
+    if (sel.size() == 1) {
+        // Lone artboard aligns to the canvas (after a_lone_layer_in_an_artboard_aligns_to_the_artboard)
+        target = {0, 0, d.w, d.h};
+    } else {
+        for (int b : sel) target = target.empty() ? d.artboards[b].rect : target.unite(d.artboards[b].rect);
+    }
+    if (target.empty()) return 0;
+    const bool vert = (edge == 0 || edge == 1 || edge == 2);
+    const int64_t t2 = abEdgeVal2(edge, target);
+    int moved = 0;
+    for (int b : sel) {
+        const Rect cur = d.artboards[b].rect;
+        const int delta = (int)abFloorDiv2(t2 - abEdgeVal2(edge, cur));
+        if (delta == 0) continue;
+        const int dx = vert ? 0 : delta, dy = vert ? delta : 0;
+        const Rect next{cur.x0 + dx, cur.y0 + dy, cur.x1 + dx, cur.y1 + dy};
+        if (setArtboardRect(d, b, next, true)) ++moved;
+    }
+    return moved;
+}
+
+// Distribute artboards with equal gaps between them (3+ boards)
+int distributeArtboards(Doc& d, const std::vector<int>& boards, bool vertical) {
+    std::vector<int> sel;
+    for (int b : boards)
+        if (b >= 0 && b < (int)d.artboards.size() && std::find(sel.begin(), sel.end(), b) == sel.end()) sel.push_back(b);
+    if (sel.size() < 3) return 0;
+    auto lo = [&](const Rect& r) -> int64_t { return vertical ? r.y0 : r.x0; };
+    auto hi = [&](const Rect& r) -> int64_t { return vertical ? r.y1 : r.x1; };
+    std::sort(sel.begin(), sel.end(), [&](int a, int b) {
+        const Rect& ra = d.artboards[a].rect, &rb = d.artboards[b].rect;
+        const int64_t ca = lo(ra) + hi(ra), cb = lo(rb) + hi(rb);
+        return ca != cb ? ca < cb : lo(ra) < lo(rb);
+    });
+    const int64_t span = hi(d.artboards[sel.back()].rect) - lo(d.artboards[sel.front()].rect);
+    int64_t total = 0;
+    for (int b : sel) total += hi(d.artboards[b].rect) - lo(d.artboards[b].rect);
+    const double gap = (double)(span - total) / (double)(sel.size() - 1);
+    double cursor = (double)lo(d.artboards[sel.front()].rect);
+    int moved = 0;
+    for (int b : sel) {
+        const Rect cur = d.artboards[b].rect;
+        const int64_t want = (int64_t)std::llround(cursor);
+        const int delta = (int)(want - lo(cur));
+        cursor += (double)(hi(cur) - lo(cur)) + gap;
+        if (delta == 0) continue;
+        const int dx = vertical ? 0 : delta, dy = vertical ? delta : 0;
+        if (setArtboardRect(d, b, {cur.x0 + dx, cur.y0 + dy, cur.x1 + dx, cur.y1 + dy}, true)) ++moved;
+    }
+    return moved;
+}
+
+// Rearrange all artboards into a neat grid/row/column layout with spacing, moving contents with each board
+bool rearrangeArtboards(Doc& d, int layout, int columns, int spacing) {
+    const int n = (int)d.artboards.size();
+    if (n == 0) return false;
+    const int gap = std::max(0, spacing);
+    int cols = std::max(1, columns);
+    if (layout == AB_LAYOUT_ROW) cols = n;
+    else if (layout == AB_LAYOUT_COL) cols = 1;
+    std::vector<Rect> targets(n);
+    if (layout == AB_LAYOUT_GRID_COL) {
+        const int rows = std::max(1, (n + cols - 1) / cols);
+        std::vector<int> colW(cols, 0), rowH(rows, 0);
+        for (int i = 0; i < n; ++i) {
+            const int c = i / rows, r = i % rows;
+            const Rect& b = d.artboards[i].rect;
+            colW[c] = std::max(colW[c], b.x1 - b.x0);
+            rowH[r] = std::max(rowH[r], b.y1 - b.y0);
+        }
+        std::vector<int> colX(cols, 0), rowY(rows, 0);
+        for (int c = 1; c < cols; ++c) colX[c] = colX[c - 1] + colW[c - 1] + gap;
+        for (int r = 1; r < rows; ++r) rowY[r] = rowY[r - 1] + rowH[r - 1] + gap;
+        for (int i = 0; i < n; ++i) {
+            const int c = i / rows, r = i % rows;
+            const Rect& b = d.artboards[i].rect;
+            targets[i] = {colX[c], rowY[r], colX[c] + (b.x1 - b.x0), rowY[r] + (b.y1 - b.y0)};
+        }
+    } else {
+        const int rows = (n + cols - 1) / cols;
+        std::vector<int> colW(cols, 0), rowH(rows, 0);
+        for (int i = 0; i < n; ++i) {
+            const int r = i / cols, c = i % cols;
+            const Rect& b = d.artboards[i].rect;
+            colW[c] = std::max(colW[c], b.x1 - b.x0);
+            rowH[r] = std::max(rowH[r], b.y1 - b.y0);
+        }
+        std::vector<int> colX(cols, 0), rowY(rows, 0);
+        for (int c = 1; c < cols; ++c) colX[c] = colX[c - 1] + colW[c - 1] + gap;
+        for (int r = 1; r < rows; ++r) rowY[r] = rowY[r - 1] + rowH[r - 1] + gap;
+        for (int i = 0; i < n; ++i) {
+            const int r = i / cols, c = i % cols;
+            const Rect& b = d.artboards[i].rect;
+            targets[i] = {colX[c], rowY[r], colX[c] + (b.x1 - b.x0), rowY[r] + (b.y1 - b.y0)};
+        }
+    }
+    int maxX = 1, maxY = 1;
+    for (const Rect& r : targets) { maxX = std::max(maxX, r.x1); maxY = std::max(maxY, r.y1); }
+    if (maxX > ARTBOARD_MAX_SIDE || maxY > ARTBOARD_MAX_SIDE) return false;
+    for (int i = 0; i < n; ++i) {
+        if (!setArtboardRect(d, i, targets[i], true)) return false;
+    }
+    return true;
+}
+
+// Effective preventAutoNest lock (on layer or any ancestor group)
+static bool effectivePreventAutoNest(const Doc& d, int layerIdx) {
+    if (layerIdx < 0 || layerIdx >= (int)d.layers.size()) return false;
+    if (d.layers[layerIdx].preventAutoNest || d.layers[layerIdx].locked) return true;
+    int gid = d.layers[layerIdx].groupId;
+    for (int guard = 0; gid && guard < 10000; ++guard) {
+        auto g = std::find_if(d.groups.begin(), d.groups.end(), [gid](const LayerGroup& x) { return x.id == gid; });
+        if (g == d.groups.end()) break;
+        if (g->preventAutoNest || g->locked) return true;
+        gid = g->parentId;
+    }
+    return false;
+}
+
+// after PhotoCraft (crates/engine/src/layer_place.rs centre): Euclidean floor division of (a + b) / 2
+static std::pair<int, int> artboardCentre(const Rect& r) {
+    return {(int)abFloorDiv2((int64_t)r.x0 + r.x1), (int)abFloorDiv2((int64_t)r.y0 + r.y1)};
+}
+
+// after PhotoCraft (crates/engine/src/cmd/layer_multi_cmds/moves.rs auto_nest)
+std::vector<int> autoNestLayersToArtboards(Doc& d, const std::vector<int>& layerIndices) {
+    std::vector<int> nested;
+    if (d.artboards.empty() || layerIndices.empty()) return nested;
+    auto boardUnder = [&](const Rect& bounds) -> int {
+        const auto [cx, cy] = artboardCentre(bounds);
+        for (int i = (int)d.artboards.size() - 1; i >= 0; --i) {
+            const Rect& r = d.artboards[i].rect;
+            if (cx >= r.x0 && cx < r.x1 && cy >= r.y0 && cy < r.y1) return i;
+        }
+        return -1;
+    };
+    auto boardLocked = [&](int board) -> bool {
+        if (board < 0 || board >= (int)d.artboards.size()) return false;
+        const int gid = d.artboards[board].groupId;
+        auto g = std::find_if(d.groups.begin(), d.groups.end(), [gid](const LayerGroup& x) { return x.id == gid; });
+        return g != d.groups.end() && (g->preventAutoNest || g->locked);
+    };
+    // Collect clipping group members directly above a base layer inside the same parent group
+    auto clippedAbove = [&](int baseIdx) -> std::vector<int> {
+        std::vector<int> out;
+        const int gid = d.layers[baseIdx].groupId;
+        for (int j = baseIdx + 1; j < (int)d.layers.size(); ++j) {
+            if (d.layers[j].groupId != gid || !d.layers[j].clip) break;
+            out.push_back(j);
+        }
+        return out;
+    };
+    std::vector<int> processed;
+    for (int idx : layerIndices) {
+        if (idx < 0 || idx >= (int)d.layers.size()) continue;
+        if (std::find(processed.begin(), processed.end(), idx) != processed.end()) continue;
+        const Layer& l = d.layers[idx];
+        // Skip synthetic artboard Background layers
+        const int curBoard = artboardOfLayer(d, idx);
+        if (curBoard >= 0 && artboardBackgroundLayer(d, curBoard) == idx) continue;
+        // Clipped layer never detaches from its base on its own
+        if (l.clip && idx > 0 && d.layers[idx - 1].groupId == l.groupId) continue;
+        const Rect b = docLayerBounds(d, l);
+        if (b.empty()) continue;
+        const int targetBoard = boardUnder(b);
+        if (curBoard == targetBoard) continue;
+        if (targetBoard >= 0 && boardLocked(targetBoard)) continue;
+        std::vector<int> members = {idx};
+        if (!l.clip) {
+            auto above = clippedAbove(idx);
+            members.insert(members.end(), above.begin(), above.end());
+        }
+        bool anyLocked = false;
+        for (int m : members) if (effectivePreventAutoNest(d, m)) { anyLocked = true; break; }
+        if (anyLocked) continue;
+        const int targetGid = targetBoard >= 0 ? d.artboards[targetBoard].groupId : 0;
+        for (int m : members) {
+            d.layers[m].groupId = targetGid;
+            processed.push_back(m);
+            nested.push_back(m);
+        }
+    }
+    if (!nested.empty()) d.dirty = true;
+    return nested;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/layer_multi_cmds/moves.rs board_offsets)
+bool reparentLayerKeepRelative(Doc& d, int layerIndex, int targetGroupId, bool keepRelativePosition) {
+    if (layerIndex < 0 || layerIndex >= (int)d.layers.size()) return false;
+    const int srcBoard = artboardOfLayer(d, layerIndex);
+    int dstBoard = -1;
+    if (targetGroupId != 0) {
+        for (int i = 0; i < (int)d.artboards.size(); ++i)
+            if (groupWithin(d, targetGroupId, d.artboards[i].groupId)) { dstBoard = i; break; }
+    }
+    const bool lockedBefore = d.layers[layerIndex].locked || groupLocked(d, d.layers[layerIndex].groupId);
+    d.layers[layerIndex].groupId = targetGroupId;
+    if (keepRelativePosition && !lockedBefore && srcBoard >= 0 && dstBoard >= 0 && srcBoard != dstBoard) {
+        const bool lockedAfter = groupLocked(d, targetGroupId);
+        if (!lockedAfter) {
+            const int dx = d.artboards[dstBoard].rect.x0 - d.artboards[srcBoard].rect.x0;
+            const int dy = d.artboards[dstBoard].rect.y0 - d.artboards[srcBoard].rect.y0;
+            if (dx || dy) {
+                moveLayerContents(d, d.layers[layerIndex], dx, dy);
+                if (d.layers[layerIndex].isFill()) renderFill(d, d.layers[layerIndex]);
+            }
+        }
+    }
+    d.dirty = true;
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/artboard_cmds.rs clear_artboard_guides)
+int clearSelectedArtboardGuides(Doc& d, int board) {
+    if (board < 0 || board >= (int)d.artboards.size()) return 0;
+    const Rect r = d.artboards[board].rect;
+    const int before = (int)d.guides.size();
+    d.guides.erase(std::remove_if(d.guides.begin(), d.guides.end(), [&](const DocGuide& g) {
+        if (g.vertical) return g.pos > (float)r.x0 && g.pos < (float)r.x1;
+        return g.pos > (float)r.y0 && g.pos < (float)r.y1;
+    }), d.guides.end());
+    const int cleared = before - (int)d.guides.size();
+    if (cleared > 0) d.dirty = true;
+    return cleared;
+}
+
+// Shrinkwrap canvas tightly to the union of all artboards (shifting origin to 0,0)
+bool shrinkwrapCanvasToArtboards(Doc& d) {
+    if (d.artboards.empty()) return false;
+    Rect u = d.artboards[0].rect;
+    for (size_t i = 1; i < d.artboards.size(); ++i) u = u.unite(d.artboards[i].rect);
+    if (u.empty()) return false;
+    const int nw = u.x1 - u.x0, nh = u.y1 - u.y0;
+    if (nw <= 0 || nh <= 0 || nw > ARTBOARD_MAX_SIDE || nh > ARTBOARD_MAX_SIDE) return false;
+    const int dx = -u.x0, dy = -u.y0;
+    const int ow = d.w, oh = d.h;
+    auto cropMask = [&](const std::vector<uint8_t>& m, uint8_t fill) {
+        std::vector<uint8_t> out((size_t)nw * nh, fill);
+        for (int y = 0; y < nh; ++y) {
+            const int sy = y - dy;
+            if (sy < 0 || sy >= oh) continue;
+            for (int x = 0; x < nw; ++x) {
+                const int sx = x - dx;
+                if (sx >= 0 && sx < ow) out[(size_t)y * nw + x] = m[(size_t)sy * ow + sx];
+            }
+        }
+        return out;
+    };
+    d.w = nw; d.h = nh;
+    for (Layer& l : d.layers) {
+        moveLayerContents(d, l, dx, dy);
+        if (l.isFill()) {
+            if (l.hasMask && l.mask.size() == (size_t)ow * oh) l.mask = cropMask(l.mask, 255);
+            renderFill(d, l);
+        }
+    }
+    if (d.sel.size() == (size_t)ow * oh) d.sel = cropMask(d.sel, 0);
+    auto shiftR = [&](Rect& r) { r.x0 += dx; r.x1 += dx; r.y0 += dy; r.y1 += dy; };
+    for (Artboard& a : d.artboards) shiftR(a.rect);
+    for (Slice& s : d.slices) shiftR(s.rect);
+    for (auto* marks : {&d.samplers, &d.counts, &d.notes}) for (Doc::Mark& m : *marks) { m.x += dx; m.y += dy; }
+    for (DocGuide& g : d.guides) g.pos += (float)(g.vertical ? dx : dy);
+    if (d.hasRuler) { d.ruler[0] += dx; d.ruler[1] += dy; d.ruler[2] += dx; d.ruler[3] += dy; }
+    for (auto& sp : d.workPath) for (auto& k : sp.knots) { k.ax += dx; k.ix += dx; k.ox += dx; k.ay += dy; k.iy += dy; k.oy += dy; }
+    for (auto& np : d.paths) for (auto& sp : np.path) for (auto& k : sp.knots) { k.ax += dx; k.ix += dx; k.ox += dx; k.ay += dy; k.iy += dy; k.oy += dy; }
+    for (int i = 0; i < (int)d.artboards.size(); ++i) {
+        placeArtboardBackground(d, i);
+        setArtboardMask(d, i);
+    }
+    d.dirty = true;
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/artboard_cmds.rs artboard_document):
+// one artboard as its own document, shifted to the origin with its layers, guides, paths, notes, slices, counts
+bool makeArtboardDocument(const Doc& d, int board, Doc& out) {
+    if (board < 0 || board >= (int)d.artboards.size()) return false;
+    const Artboard& ab = d.artboards[board];
+    if (ab.rect.empty()) return false;
+    const int bw = ab.rect.x1 - ab.rect.x0, bh = ab.rect.y1 - ab.rect.y0;
+    const int dx = -ab.rect.x0, dy = -ab.rect.y0;
+    out = Doc{};
+    out.w = bw; out.h = bh;
+    out.dpi = d.dpi;
+    out.colorMode = d.colorMode;
+    out.bitDepth = d.bitDepth;
+    out.fileInfo = d.fileInfo;
+    out.light = d.light;
+    out.path = ab.name;
+    // Copy groups inside this artboard
+    for (const LayerGroup& g : d.groups) {
+        if (groupWithin(d, g.id, ab.groupId)) {
+            LayerGroup cg = g;
+            if (cg.id == ab.groupId) { cg.visible = true; cg.parentId = 0; }
+            cg.mask.clear(); cg.hasMask = false;
+            out.groups.push_back(std::move(cg));
+        }
+    }
+    Artboard cab = ab;
+    cab.rect = {0, 0, bw, bh};
+    out.artboards.push_back(cab);
+    // Copy layers inside this artboard, shifted to (0, 0)
+    for (const Layer& l : d.layers) {
+        if (!groupWithin(d, l.groupId, ab.groupId)) continue;
+        Layer cl = l;
+        if (cl.isFill()) {
+            // Re-render fill/shape/text at shifted coordinates on the new canvas size
+            if (cl.isShape()) cl.shape.move((float)(dx + cl.x), (float)(dy + cl.y));
+            if (cl.isText()) { cl.text.x += (float)(dx + cl.x); cl.text.y += (float)(dy + cl.y); }
+            cl.x = 0; cl.y = 0;
+            if (cl.hasMask && cl.mask.size() == (size_t)d.w * d.h) {
+                std::vector<uint8_t> m((size_t)bw * bh, 0);
+                for (int y = 0; y < bh; ++y) {
+                    const int sy = y - dy;
+                    if (sy < 0 || sy >= d.h) continue;
+                    for (int x = 0; x < bw; ++x) {
+                        const int sx = x - dx;
+                        if (sx >= 0 && sx < d.w) m[(size_t)y * bw + x] = cl.mask[(size_t)sy * d.w + sx];
+                    }
+                }
+                cl.mask = std::move(m);
+            }
+            cl.img = Image(bw, bh);
+            renderFill(out, cl);
+        } else {
+            moveLayerContents(out, cl, dx, dy);
+        }
+        out.layers.push_back(std::move(cl));
+    }
+    if (out.layers.empty()) out.layers.push_back(emptyLayer(out, "Layer 1"));
+    out.active = (int)out.layers.size() - 1;
+    setArtboardMask(out, 0);
+    // Shift paths, notes, slices, counts, guides (only guides strictly inside board)
+    out.workPath = d.workPath;
+    for (auto& sp : out.workPath) for (auto& k : sp.knots) { k.ax += dx; k.ix += dx; k.ox += dx; k.ay += dy; k.iy += dy; k.oy += dy; }
+    out.paths = d.paths;
+    for (auto& np : out.paths) for (auto& sp : np.path) for (auto& k : sp.knots) { k.ax += dx; k.ix += dx; k.ox += dx; k.ay += dy; k.iy += dy; k.oy += dy; }
+    out.notes = d.notes;
+    for (auto& m : out.notes) { m.x += dx; m.y += dy; }
+    out.counts = d.counts;
+    for (auto& m : out.counts) { m.x += dx; m.y += dy; }
+    out.slices = d.slices;
+    for (auto& s : out.slices) { s.rect.x0 += dx; s.rect.x1 += dx; s.rect.y0 += dy; s.rect.y1 += dy; }
+    for (const DocGuide& g : d.guides) {
+        const float pos = g.pos + (float)(g.vertical ? dx : dy);
+        const float lim = (float)(g.vertical ? bw : bh);
+        if (pos > 0.0f && pos < lim) out.guides.push_back({g.vertical, pos});
+    }
+    out.dirty = true;
+    return true;
 }
 
 // ---- fill layers
@@ -2066,6 +2727,24 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                     memcpy(&g.blendIf[0][0][0], b.data() + r.i, 32); r.i += 32;
                 }
             }
+            // Extended artboard metadata (preset name, custom RGB, preventAutoNest flags) follows FIN1.
+            if (r.ok && r.i + 4 <= b.size() && memcmp(b.data() + r.i, "ABX1", 4) == 0) {
+                r.i += 4;
+                const uint32_t abCount = r.u32();
+                if (abCount != n.artboards.size()) r.ok = false;
+                for (uint32_t i = 0; i < abCount && r.ok; ++i) {
+                    const auto pr = r.bytes();
+                    if (pr.size() > 256) { r.ok = false; break; }
+                    n.artboards[i].preset.assign(pr.begin(), pr.end());
+                    for (int k = 0; k < 3; ++k) n.artboards[i].customColor[k] = std::clamp(r.f(), 0.0f, 1.0f);
+                }
+                const uint32_t lCount = r.u32();
+                if (lCount != n.layers.size()) r.ok = false;
+                for (uint32_t i = 0; i < lCount && r.ok; ++i) n.layers[i].preventAutoNest = r.u32() != 0;
+                const uint32_t gCount = r.u32();
+                if (gCount != n.groups.size()) r.ok = false;
+                for (uint32_t i = 0; i < gCount && r.ok; ++i) n.groups[i].preventAutoNest = r.u32() != 0;
+            }
             if (r.ok && r.i < b.size()) { err = "The project has an unknown extension"; return false; }
             for (const LayerGroup& g : n.groups) {
                 if (g.stackIndex < 0 || g.stackIndex > (int)n.layers.size()) { r.ok = false; break; }
@@ -2393,6 +3072,22 @@ bool saveProject(const Doc& d, const std::string& path, std::string& err) {
             for (const LayerEffect& e : g.effects) { const std::string t = e.save(); putBytes(o, (const uint8_t*)t.data(), t.size()); }
             o.insert(o.end(), &g.blendIf[0][0][0], &g.blendIf[0][0][0] + 32);
         }
+    }
+    const bool needAbx = std::any_of(d.artboards.begin(), d.artboards.end(), [](const Artboard& a) {
+            return !a.preset.empty() || a.background == ARTBOARD_CUSTOM;
+        }) || std::any_of(d.layers.begin(), d.layers.end(), [](const Layer& l) { return l.preventAutoNest; })
+           || std::any_of(d.groups.begin(), d.groups.end(), [](const LayerGroup& g) { return g.preventAutoNest; });
+    if (needAbx) {
+        o.insert(o.end(), {'A', 'B', 'X', '1'});
+        putU32(o, (uint32_t)d.artboards.size());
+        for (const Artboard& a : d.artboards) {
+            putBytes(o, (const uint8_t*)a.preset.data(), a.preset.size());
+            for (int k = 0; k < 3; ++k) putF(o, a.customColor[k]);
+        }
+        putU32(o, (uint32_t)d.layers.size());
+        for (const Layer& l : d.layers) putU32(o, l.preventAutoNest ? 1u : 0u);
+        putU32(o, (uint32_t)d.groups.size());
+        for (const LayerGroup& g : d.groups) putU32(o, g.preventAutoNest ? 1u : 0u);
     }
     if (!writeFile(path, o)) { err = "Can't write " + path; return false; }
     return true;

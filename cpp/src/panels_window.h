@@ -130,6 +130,7 @@ struct PanelState {
     bool toolPresets = false;
     bool timeline = false;
     bool modifierKeys = false;
+    bool artboards = false;
     bool showOptionsBar = true;
     bool showToolsStrip = true;
     int workspace = 0; // 0 Essentials, 1 Photography, 2 Painting, 3 Pixel Art, 4 Graphic & Web, 5 Motion
