@@ -221,7 +221,12 @@ Mimic is installed, or in a Mimic folder nearby; otherwise use **Filter > Mimic 
 - **Projects:** `.chimera` files keep every layer, mask, blend mode and opacity.
 - **Image Size:** bicubic resampling of every layer and mask, with locked proportions.
 - **Canvas Size:** grow or crop the canvas round any of nine anchors.
-- **Open:** PNG, JPG, BMP, TGA, GIF and flat PSD; drop files on the window to place them as layers.
+- **Open:** PNG, JPG, BMP, TGA, GIF, PSD/PSB, layered TIFF, OpenEXR, Radiance HDR, Netpbm/PFM, PCX, DDS and QOI;
+  drop files on the window to place them as layers.
+- **Photoshop files both ways:** PSD and PSB with layers, groups, masks, clipping, layer styles, Blend If,
+  adjustment and fill layers, text, shapes, paths and vector masks, artboards, layer comps and the global light
+  (RGB, Grayscale, CMYK, Lab and more at 8/16/32-bit; RLE and ZIP). File > Save As Photoshop writes it all back.
+- **Save as:** PSD/PSB, layered TIFF, OpenEXR, HDR, Netpbm, TGA, BMP, DDS (BC1-BC3) and QOI as well.
 - **Undo / redo:** the last 20 steps.
 
 ### 8. Workspace
