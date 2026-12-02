@@ -15273,6 +15273,29 @@ static void newAdjustmentMenu() {
     }
 }
 
+// the Layers panel's eye, small, for the Smart Filters rows (as the layer row draws it)
+static bool smallEye(const char* id, bool on) {
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool hit = ImGui::InvisibleButton(id, ImVec2(18, 16));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 c(p.x + 9, p.y + 8);
+    const ImU32 col = ImGui::IsItemHovered() ? IM_COL32(255, 255, 255, 255) : C_TEXT;
+    if (on) { dl->AddEllipse(c, 7, 4.2f, col, 0, 16, 1.4f); dl->AddCircleFilled(c, 2.2f, col); }
+    else dl->AddRect(ImVec2(c.x - 5, c.y - 5), ImVec2(c.x + 5, c.y + 5), C_LINE);
+    return hit;
+}
+// the Blending Options mark beside a smart filter: two slider lines with knobs
+static bool blendGlyph(const char* id) {
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool hit = ImGui::InvisibleButton(id, ImVec2(18, 16));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 col = ImGui::IsItemHovered() ? IM_COL32(255, 255, 255, 255) : C_TEXT;
+    dl->AddLine(ImVec2(p.x + 3, p.y + 5), ImVec2(p.x + 15, p.y + 5), col, 1.2f);
+    dl->AddLine(ImVec2(p.x + 3, p.y + 11), ImVec2(p.x + 15, p.y + 11), col, 1.2f);
+    dl->AddRectFilled(ImVec2(p.x + 10, p.y + 2.5f), ImVec2(p.x + 13, p.y + 7.5f), col);
+    dl->AddRectFilled(ImVec2(p.x + 5, p.y + 8.5f), ImVec2(p.x + 8, p.y + 13.5f), col);
+    return hit;
+}
 static void layersPanel(float height) {
     Layer& cur = doc.cur();
     LayerGroup* groupCur = nullptr;
@@ -15451,13 +15474,15 @@ static void layersPanel(float height) {
         if (l.isSmart && !l.smartFilters.empty()) {
             ImGui::SetCursorScreenPos(ImVec2(a.x + indent + 18, nextY));
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3, 1));
-            if (ImGui::SmallButton(l.smartFiltersEnabled ? "v##sfAll" : "-##sfAll")) {
+            if (smallEye("##sfAll", l.smartFiltersEnabled)) {
                 remember(l.smartFiltersEnabled ? "Disable Smart Filters" : "Enable Smart Filters");
                 l.smartFiltersEnabled = !l.smartFiltersEnabled;
                 rebuildSmartLayer(doc, l);
                 changed();
             }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show / hide every smart filter");
             ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
             ImGui::TextColored(l.smartFiltersEnabled ? col4(C_TEXT) : col4(C_DIM), "Smart Filters (%d)", (int)l.smartFilters.size());
             if (l.hasFilterMask) {
                 ImGui::SameLine();
@@ -15473,7 +15498,7 @@ static void layersPanel(float height) {
                 ImGui::PushID(fi);
                 SmartFilter& sf = l.smartFilters[fi];
                 ImGui::SetCursorScreenPos(ImVec2(a.x + indent + 28, nextY));
-                if (ImGui::SmallButton(sf.visible ? "O##eye" : ".##eye")) {
+                if (smallEye("##eye", sf.visible)) {
                     remember(sf.visible ? "Hide Smart Filter" : "Show Smart Filter");
                     sf.visible = !sf.visible;
                     rebuildSmartLayer(doc, l);
@@ -15486,7 +15511,7 @@ static void layersPanel(float height) {
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Double-click to edit %s", sfName.c_str());
                 ImGui::SameLine();
-                if (ImGui::SmallButton("B##bl")) openSmartFilterBlend(i, fi);
+                if (blendGlyph("##bl")) openSmartFilterBlend(i, fi);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Blending Options (%s, %.0f%%)", blendName(sf.blend), sf.opacity * 100.0f);
                 ImGui::SameLine(0, 2);
                 if (ImGui::SmallButton("^##up") && fi + 1 < (int)l.smartFilters.size()) {
