@@ -1,10 +1,12 @@
 // Chimera - Menu & Panel parity self-tests ported from PhotoCraft.
 // Covers: File, Edit, Image, Layer, Type, Select, Filter extras, View, Window/Panels, Help.
 #include "doc.h"
+#include "blend.h"
 #include "ops.h"
 #include "filters.h"
 #include "lutfile.h"
 #include "menu_file.h"
+#include "menu_edit.h"
 #include "util.h"
 #include <algorithm>
 #include <cmath>
@@ -312,6 +314,195 @@ static bool testSaveForWebScriptsAndAutomate() {
     return true;
 }
 
+// 6. Content-Aware Scale (seam carving): energy, seam, shrink, enlarge, skin tone protection
+// after PhotoCraft (crates/algo/src/seam.rs tests)
+static bool testContentAwareScaleSeamCarving() {
+    const int w = 40, h = 24;
+    // Uniform background with a high-contrast vertical stripe at x = 18..22
+    std::vector<float> img((size_t)w * h * 4, 0.2f);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            float* p = &img[((size_t)y * w + x) * 4];
+            if (x >= 18 && x < 22) { p[0] = 0.95f; p[1] = 0.95f; p[2] = 0.95f; }
+            p[3] = 1.0f;
+        }
+    }
+    const auto en = MenuEdit::seamEnergy(w, h, 4, img);
+    const auto seam = MenuEdit::findVerticalSeam(w, h, en);
+    if ((int)seam.size() != h) return false;
+    // Seam must avoid the bright stripe at x=18..22
+    for (int y = 0; y < h; ++y) if (seam[y] >= 18 && seam[y] < 22) return false;
+
+    // Shrinking by 10 px preserves the 4px bright stripe width
+    const auto shrunk = MenuEdit::seamCarve(w, h, 4, img, nullptr, 30, h);
+    if ((int)shrunk.size() != 30 * h * 4) return false;
+    int brightCols = 0;
+    for (int x = 0; x < 30; ++x) if (shrunk[((size_t)(h / 2) * 30 + x) * 4] > 0.8f) ++brightCols;
+    if (brightCols != 4) return false;
+
+    // Enlarging width & height produces exact target dimensions and finite pixels
+    const auto grown = MenuEdit::seamCarve(w, h, 4, img, nullptr, 52, 30);
+    if ((int)grown.size() != 52 * 30 * 4) return false;
+    for (float v : grown) if (!std::isfinite(v)) return false;
+
+    // Skin tone mask (Kovač, Peer, Solina EUROCON 2003)
+    std::vector<float> patch = {220 / 255.0f, 150 / 255.0f, 110 / 255.0f, 1.0f,  // skin
+                                20 / 255.0f, 80 / 255.0f, 200 / 255.0f, 1.0f};   // blue
+    const auto sm = MenuEdit::skinToneMask(2, 1, 4, patch);
+    if (sm[0] != 1.0f || sm[1] != 0.0f) return false;
+    return true;
+}
+
+// 7. Puppet Warp (ARAP): mesh fits opaque L-shape, density order, ARAP energy decreases, render moves pixels
+// after PhotoCraft (crates/algo/src/puppet.rs tests)
+static bool testPuppetWarpArap() {
+    Image img(80, 80);
+    // L-shape matching PhotoCraft puppet.rs blob()
+    for (int y = 10; y < 70; ++y)
+        for (int x = 20; x < 36; ++x) {
+            uint8_t* p = img.at(x, y);
+            p[0] = (uint8_t)(((x + y) % 7) * 40); p[1] = 128; p[2] = (uint8_t)(y * 3); p[3] = 255;
+        }
+    for (int y = 56; y < 70; ++y)
+        for (int x = 36; x < 70; ++x) {
+            uint8_t* p = img.at(x, y);
+            p[0] = 50; p[1] = (uint8_t)(((x * 3) % 5) * 55); p[2] = 200; p[3] = 255;
+        }
+    const auto mFewer = MenuEdit::buildPuppetMesh(img, MenuEdit::PUPPET_FEWER, 2.0);
+    const auto mNorm = MenuEdit::buildPuppetMesh(img, MenuEdit::PUPPET_DENSITY_NORMAL, 2.0);
+    const auto mMore = MenuEdit::buildPuppetMesh(img, MenuEdit::PUPPET_MORE, 2.0);
+    if (!(mMore.tris.size() > mNorm.tris.size() && mNorm.tris.size() > mFewer.tris.size())) return false;
+
+    MenuEdit::PuppetWarpOpts opts;
+    opts.mode = MenuEdit::PUPPET_RIGID;
+    opts.iterations = 20;
+    MenuEdit::PuppetPin p0; p0.src[0] = 28; p0.src[1] = 18; p0.dst[0] = 28; p0.dst[1] = 18;
+    MenuEdit::PuppetPin p1; p1.src[0] = 62; p1.src[1] = 62; p1.dst[0] = 62; p1.dst[1] = 44; // lift foot up
+    opts.pins = {p0, p1};
+    std::vector<std::array<double, 2>> def;
+    std::vector<double> energies;
+    if (!MenuEdit::solvePuppetMesh(mNorm, opts, def, &energies) || energies.size() != 20) return false;
+    if (energies.back() > energies.front() + 1e-3) return false;
+    Image warped = MenuEdit::renderPuppetWarp(img, mNorm, def, opts.pins);
+    // Foot moved up to y ~ 44, x ~ 62 should now have opaque pixels
+    bool movedHit = false;
+    for (int y = 40; y <= 48; ++y)
+        for (int x = 58; x <= 66; ++x)
+            if (warped.at(x, y)[3] > 128) movedHit = true;
+    if (!movedHit) return false;
+    return true;
+}
+
+// 8. Perspective Warp: identity, trapezoid homography, shared-edge continuity, straighten
+// after PhotoCraft (crates/algo/src/perspective.rs tests)
+static bool testPerspectiveWarpPlanes() {
+    auto close2 = [](std::pair<double, double> a, std::pair<double, double> b, double tol) {
+        return std::abs(a.first - b.first) <= tol && std::abs(a.second - b.second) <= tol;
+    };
+    MenuEdit::PerspPlane idP;
+    idP.src = {{{10, 10}, {90, 12}, {85, 70}, {12, 75}}};
+    idP.dst = idP.src;
+    MenuEdit::PerspMap m;
+    if (!m.build({idP})) return false;
+    for (auto pt : std::vector<std::pair<double, double>>{{20, 20}, {50, 40}, {0, 0}, {120, 90}}) {
+        if (!close2(m.map(pt.first, pt.second), pt, 1e-6)) return false;
+    }
+    // Trapezoid homography
+    MenuEdit::PerspPlane trap;
+    trap.src = {{{0, 0}, {100, 0}, {100, 100}, {0, 100}}};
+    trap.dst = {{{20, 0}, {80, 0}, {100, 100}, {0, 100}}};
+    if (!m.build({trap})) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (!close2(m.map(trap.src[i][0], trap.src[i][1]), {trap.dst[i][0], trap.dst[i][1]}, 1e-6)) return false;
+    }
+    const auto ctr = m.map(50, 50);
+    if (std::abs(ctr.first - 50.0) > 1e-6 || !(ctr.second < 50.0)) return false;
+
+    // Two planes sharing x = 50 with slightly mismatched corners -> continuous across shared edge
+    MenuEdit::PerspPlane a, b;
+    a.src = {{{0, 0}, {50, 0}, {50, 100}, {0, 100}}};
+    a.dst = {{{0, 10}, {50, 0}, {55, 100}, {0, 90}}};
+    b.src = {{{50.2, 0}, {100, 0}, {100, 100}, {50, 100.2}}};
+    b.dst = {{{50, 0}, {110, 20}, {100, 80}, {55, 100}}};
+    if (!m.build({a, b})) return false;
+    for (double t : {0.05, 0.25, 0.5, 0.77, 0.95}) {
+        const double x = 50.1 - 0.1 * t, y = 100.1 * t;
+        if (!close2(m.map(x - 1e-6, y), m.map(x + 1e-6, y), 1e-3)) return false;
+    }
+    // Straighten Vertical & Auto
+    std::vector<MenuEdit::PerspPlane> ps = {{{{{0, 0}, {100, 0}, {100, 100}, {0, 100}}},
+                                             {{{0, 3}, {100, -2}, {96, 100}, {4, 104}}}}};
+    MenuEdit::straightenPerspPlanes(ps, MenuEdit::STRAIGHT_VERT);
+    if (ps[0].dst[1][0] != ps[0].dst[2][0] || ps[0].dst[0][0] != ps[0].dst[3][0]) return false;
+    MenuEdit::straightenPerspPlanes(ps, MenuEdit::STRAIGHT_AUTO);
+    if (ps[0].dst[0][1] != ps[0].dst[1][1] || ps[0].dst[2][1] != ps[0].dst[3][1]) return false;
+    return true;
+}
+
+// 9. Clipboard, Fade, Fill, Stroke, Transform presets, Find & Replace Text, Define Brush Preset
+static bool testEditClipboardFadeStrokeAndText() {
+    Doc d = newDoc(40, 40, false);
+    for (int y = 10; y < 30; ++y)
+        for (int x = 10; x < 30; ++x) {
+            uint8_t* p = d.layers[0].img.at(x, y);
+            p[0] = 200; p[1] = 100; p[2] = 50; p[3] = 255;
+        }
+    d.sel = shapeRect(d, 10, 10, 20, 20);
+    MenuEdit::ClipboardData clip;
+    if (!MenuEdit::cutSelection(d, clip) || clip.img.w != 10 || clip.img.h != 10) return false;
+    if (d.layers[0].img.at(15, 15)[3] != 0) return false;
+    if (!MenuEdit::pasteClipboard(d, clip, 1) || d.layers.size() != 2 || d.cur().x != 10 || d.cur().y != 10) return false;
+    // Paste Into creates masked layer
+    d.sel = shapeRect(d, 12, 12, 18, 18);
+    if (!MenuEdit::pasteClipboard(d, clip, 2) || !d.cur().hasMask) return false;
+
+    // Fade 50%
+    Doc before = newDoc(16, 16, true);
+    Doc after = before;
+    for (size_t i = 0; i < after.layers[0].img.px.size(); i += 4) {
+        after.layers[0].img.px[i] = 0; after.layers[0].img.px[i + 1] = 0; after.layers[0].img.px[i + 2] = 0;
+    }
+    if (!MenuEdit::fadeLastEdit(after, before, 0.5f, BM_Normal)) return false;
+    if (std::abs((int)after.layers[0].img.at(8, 8)[0] - 128) > 2) return false;
+
+    // Stroke (Inside 2px on selection)
+    Doc sd = newDoc(32, 32, false);
+    sd.sel = shapeRect(sd, 8, 8, 24, 24);
+    MenuEdit::StrokeOpts sopts;
+    sopts.width = 2; sopts.location = 0; sopts.color[0] = 255; sopts.color[1] = 0; sopts.color[2] = 0; sopts.color[3] = 255;
+    if (!MenuEdit::applyStrokeDialog(sd, sopts)) return false;
+    if (sd.layers[0].img.at(8, 8)[0] != 255 || sd.layers[0].img.at(16, 16)[3] != 0) return false;
+
+    // Transform 90 CW + 90 CCW round-trip
+    Doc td = newDoc(20, 12, false);
+    td.layers[0].img.at(2, 3)[0] = 250; td.layers[0].img.at(2, 3)[3] = 255;
+    MenuEdit::TransformRecord r1; r1.kind = MenuEdit::XF_ROTATE_90_CW;
+    MenuEdit::TransformRecord r2; r2.kind = MenuEdit::XF_ROTATE_90_CCW;
+    if (!MenuEdit::applyTransformRecord(td, r1) || td.layers[0].img.w != 12 || td.layers[0].img.h != 20) return false;
+    if (!MenuEdit::applyTransformRecord(td, r2) || td.layers[0].img.w != 20 || td.layers[0].img.h != 12) return false;
+    if (td.layers[0].img.at(2, 3)[0] != 250) return false;
+
+    // Find & Replace Text
+    Doc txDoc = newDoc(100, 60, true);
+    Text tx; tx.str = "Hello World, hello!"; tx.size = 16; tx.x = 4; tx.y = 10;
+    Fill fl; fl.kind = FILL_SOLID;
+    addTextLayer(txDoc, tx, fl);
+    int touched = 0;
+    const int nRep = MenuEdit::findAndReplaceText(txDoc, "hello", "Hi", false, true, touched);
+    if (nRep != 2 || touched != 1 || txDoc.cur().text.str != "Hi World, Hi!") return false;
+
+    // Define Brush Preset
+    Doc bd = newDoc(24, 24, true);
+    for (int y = 6; y < 18; ++y)
+        for (int x = 6; x < 18; ++x) {
+            uint8_t* p = bd.layers[0].img.at(x, y);
+            p[0] = p[1] = p[2] = 0; p[3] = 255;
+        }
+    MenuEdit::CustomBrushTip tip;
+    if (!MenuEdit::defineBrushPresetFromDoc(bd, "SquareTip", tip) || tip.w != 24 || tip.alpha[(size_t)12 * 24 + 12] < 250) return false;
+    return true;
+}
+
 } // namespace
 
 int runMenuSelfTests(int& totalOut) {
@@ -322,6 +513,10 @@ int runMenuSelfTests(int& totalOut) {
         {"File: Automate > Crop and Straighten Photos (Otsu, hull, min-rect & warp)", testCropAndStraightenPhotos},
         {"File: Fit Image, Color Lookup .cube, Paths .ai, Layers to Files & Artboards PDF", testFileExportsAndFitImage},
         {"File: Save for Web (PNG-8/JPG/HTML), Scripts, Contact Sheet II, Processor & Package", testSaveForWebScriptsAndAutomate},
+        {"Edit: Content-Aware Scale (seam energy, DP seam, shrink, enlarge & skin mask)", testContentAwareScaleSeamCarving},
+        {"Edit: Puppet Warp (ARAP mesh density, energy descent & triangle warp render)", testPuppetWarpArap},
+        {"Edit: Perspective Warp (homography, shared-edge continuity & straighten)", testPerspectiveWarpPlanes},
+        {"Edit: Clipboard, Fade, Stroke, Transform 90/Warp, Find/Replace Text & Brush Preset", testEditClipboardFadeStrokeAndText},
     };
     int failed = 0;
     for (const Test& t : tests) {

@@ -27,6 +27,7 @@
 #include "stylepresets.h"
 #include "contours.h"
 #include "menu_file.h"
+#include "menu_edit.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -3440,6 +3441,574 @@ static void drawFileDialogs() {
         }
         ImGui::SameLine();
         if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
+// ---------- Edit menu dialogs & commands, after PhotoCraft (crates/engine/src/cmd/edit_cmds.rs, edit_menu_cmds.rs, extra_cmds.rs) ----------
+static RetouchOpts retouchOpts();
+static MenuEdit::ClipboardData editClip;
+static MenuEdit::TransformRecord lastTransform;
+static std::vector<MenuEdit::CustomBrushTip> customBrushTips;
+static int colorWorkSpace = 0;                   // 0 sRGB, 1 Display P3, 2 Adobe RGB, 3 ProPhoto RGB
+static int colorIntent = 0;                      // 0 Relative Colorimetric, 1 Perceptual, 2 Saturation, 3 Absolute
+static bool colorBpc = true;
+
+static bool fadeAsk = false, fillDlgAsk = false, strokeDlgAsk = false, cafDlgAsk = false;
+static bool casDlgAsk = false, puppetDlgAsk = false, perspDlgAsk = false, xfDlgAsk = false;
+static bool findTextAsk = false, defBrushAsk = false, defPatAsk = false, defShapeAsk = false;
+static bool colorSetAsk = false, cmdSearchAsk = false;
+
+static float fadeOp = 100.0f;
+static int fadeBlend = 0;
+static Doc fadeOrigDoc;
+static bool fadePreviewActive = false;
+
+static int fillDlgContent = 0, fillDlgBlend = 0;
+static float fillDlgColor[4] = {0.0f, 0.482f, 0.718f, 1.0f};
+static float fillDlgOpacity = 100.0f;
+static bool fillDlgPreserve = false;
+
+static int strokeDlgWidth = 4, strokeDlgLoc = 1, strokeDlgBlend = 0;
+static float strokeDlgColor[4] = {0.0f, 0.482f, 0.718f, 1.0f};
+static float strokeDlgOpacity = 100.0f;
+static bool strokeDlgPreserve = false;
+
+static int cafOutMode = 0;                       // 0 Current Layer, 1 New Layer, 2 Duplicate Layer
+static float cafOpacity = 100.0f;
+
+static int casNewW = 800, casNewH = 600;
+static float casAmount = 100.0f;
+static bool casProtectSkin = true, casProtectMask = false;
+
+static MenuEdit::PuppetWarpOpts puppetOpts;
+static int puppetActivePin = -1;
+
+static std::vector<MenuEdit::PerspPlane> perspPlanes;
+static int perspDragPlane = -1, perspDragCorner = -1;
+
+static MenuEdit::TransformRecord xfWork;
+static int xfUiTab = 0;                          // 0 Scale/Rotate/Skew, 1 Distort/Perspective, 2 Warp
+
+static char findStrBuf[256] = {}, replaceStrBuf[256] = {};
+static bool findMatchCase = false, findWholeWord = false;
+static char defNameBuf[128] = {};
+static char cmdSearchBuf[128] = {};
+
+static void openPuppetWarpDialog() {
+    puppetOpts = {};
+    puppetOpts.mode = MenuEdit::PUPPET_NORMAL;
+    puppetOpts.density = MenuEdit::PUPPET_DENSITY_NORMAL;
+    puppetOpts.expansion = 2.0;
+    puppetOpts.iterations = 24;
+    // Seed 3 convenient pins along the vertical centerline so the user can drag immediately
+    MenuEdit::PuppetPin p0, p1, p2;
+    p0.src[0] = p0.dst[0] = doc.w * 0.5; p0.src[1] = p0.dst[1] = doc.h * 0.25;
+    p1.src[0] = p1.dst[0] = doc.w * 0.5; p1.src[1] = p1.dst[1] = doc.h * 0.50;
+    p2.src[0] = p2.dst[0] = doc.w * 0.5; p2.src[1] = p2.dst[1] = doc.h * 0.75;
+    puppetOpts.pins = {p0, p1, p2};
+    puppetActivePin = 1;
+    puppetDlgAsk = true;
+}
+
+static void openPerspectiveWarpDialog() {
+    MenuEdit::PerspPlane pl;
+    pl.src = {{{doc.w * 0.1, doc.h * 0.1}, {doc.w * 0.9, doc.h * 0.1},
+               {doc.w * 0.9, doc.h * 0.9}, {doc.w * 0.1, doc.h * 0.9}}};
+    pl.dst = pl.src;
+    perspPlanes = {pl};
+    perspDragPlane = perspDragCorner = -1;
+    perspDlgAsk = true;
+}
+
+static void openTransformModeDialog(int uiTab) {
+    xfWork = {};
+    xfWork.kind = uiTab == 0 ? MenuEdit::XF_AFFINE : (uiTab == 1 ? MenuEdit::XF_QUAD : MenuEdit::XF_WARP_PRESET);
+    xfWork.warpPreset = uiTab == 2 ? 1 : 0;
+    xfWork.warpBend = 0.35f;
+    xfUiTab = uiTab;
+    xfDlgAsk = true;
+}
+
+static void runTransformPreset(int kind, const char* label) {
+    MenuEdit::TransformRecord rec;
+    rec.kind = kind; rec.valid = true;
+    remember(label);
+    if (MenuEdit::applyTransformRecord(doc, rec)) {
+        lastTransform = rec;
+        changed();
+    } else hist.doUndo(doc);
+}
+
+static void drawEditDialogs() {
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+
+    // 1. Fade...
+    if (fadeAsk) { ImGui::OpenPopup("Fade"); fadeAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Fade", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        bool upd = ImGui::SliderFloat("Opacity", &fadeOp, 0.0f, 100.0f, "%.0f%%");
+        if (ImGui::BeginCombo("Mode", blendName(fadeBlend))) {
+            for (int m = 0; m < BM_Count; ++m) {
+                if (blendGroupStart(m)) ImGui::Separator();
+                if (ImGui::Selectable(blendName(m), m == fadeBlend)) { fadeBlend = m; upd = true; }
+            }
+            ImGui::EndCombo();
+        }
+        if (upd && fadePreviewActive && hist.canUndo()) {
+            doc = fadeOrigDoc;
+            MenuEdit::fadeLastEdit(doc, hist.undo.back(), fadeOp * 0.01f, fadeBlend);
+            changed();
+        }
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            if (fadePreviewActive && hist.canUndo()) {
+                doc = fadeOrigDoc;
+                MenuEdit::fadeLastEdit(doc, hist.undo.back(), fadeOp * 0.01f, fadeBlend);
+                changed();
+            }
+            fadePreviewActive = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) {
+            if (fadePreviewActive) { doc = fadeOrigDoc; changed(); fadePreviewActive = false; }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    // 2. Fill...
+    if (fillDlgAsk) { ImGui::OpenPopup("Fill"); fillDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Fill", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static const char* kFillItems[] = {"Foreground Color", "Background Color", "Color...", "Content-Aware", "Pattern", "History", "Black", "50% Gray", "White"};
+        ImGui::Combo("Contents", &fillDlgContent, kFillItems, 9);
+        if (fillDlgContent == MenuEdit::FC_COLOR) ImGui::ColorEdit3("Color", fillDlgColor);
+        if (ImGui::BeginCombo("Mode", blendName(fillDlgBlend))) {
+            for (int m = 0; m < BM_Count; ++m) {
+                if (blendGroupStart(m)) ImGui::Separator();
+                if (ImGui::Selectable(blendName(m), m == fillDlgBlend)) fillDlgBlend = m;
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SliderFloat("Opacity", &fillDlgOpacity, 0.0f, 100.0f, "%.0f%%");
+        ImGui::Checkbox("Preserve Transparency", &fillDlgPreserve);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            MenuEdit::FillOpts o;
+            o.content = fillDlgContent;
+            o.fg[0] = fg[0]; o.fg[1] = fg[1]; o.fg[2] = fg[2]; o.fg[3] = 255;
+            o.bg[0] = bgc[0]; o.bg[1] = bgc[1]; o.bg[2] = bgc[2]; o.bg[3] = 255;
+            o.color[0] = to8(fillDlgColor[0]); o.color[1] = to8(fillDlgColor[1]); o.color[2] = to8(fillDlgColor[2]); o.color[3] = 255;
+            retouchOpts();
+            if (!patterns.empty()) o.pattern = &patterns[std::clamp(patternPick, 0, (int)patterns.size() - 1)].second;
+            o.opacity = fillDlgOpacity * 0.01f;
+            o.blend = fillDlgBlend;
+            o.preserveTransparency = fillDlgPreserve;
+            remember("Fill");
+            std::string err;
+            if (MenuEdit::applyFillDialog(doc, o, err)) changed();
+            else { hist.doUndo(doc); say(err); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 3. Stroke...
+    if (strokeDlgAsk) { ImGui::OpenPopup("Stroke"); strokeDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Stroke", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderInt("Width (px)", &strokeDlgWidth, 1, 250);
+        ImGui::ColorEdit3("Color", strokeDlgColor);
+        static const char* kLocs[] = {"Inside", "Center", "Outside"};
+        ImGui::Combo("Location", &strokeDlgLoc, kLocs, 3);
+        if (ImGui::BeginCombo("Mode", blendName(strokeDlgBlend))) {
+            for (int m = 0; m < BM_Count; ++m) {
+                if (blendGroupStart(m)) ImGui::Separator();
+                if (ImGui::Selectable(blendName(m), m == strokeDlgBlend)) strokeDlgBlend = m;
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SliderFloat("Opacity", &strokeDlgOpacity, 0.0f, 100.0f, "%.0f%%");
+        ImGui::Checkbox("Preserve Transparency", &strokeDlgPreserve);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            MenuEdit::StrokeOpts o;
+            o.width = strokeDlgWidth; o.location = strokeDlgLoc; o.blend = strokeDlgBlend;
+            o.color[0] = to8(strokeDlgColor[0]); o.color[1] = to8(strokeDlgColor[1]); o.color[2] = to8(strokeDlgColor[2]); o.color[3] = 255;
+            o.opacity = strokeDlgOpacity * 0.01f; o.preserveTransparency = strokeDlgPreserve;
+            remember("Stroke");
+            if (MenuEdit::applyStrokeDialog(doc, o)) changed();
+            else { hist.doUndo(doc); say("Active layer cannot be stroked"); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 4. Content-Aware Fill...
+    if (cafDlgAsk) { ImGui::OpenPopup("Content-Aware Fill"); cafDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Content-Aware Fill", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static const char* kOut[] = {"Current Layer", "New Layer", "Duplicate Layer"};
+        ImGui::Combo("Output To", &cafOutMode, kOut, 3);
+        ImGui::SliderFloat("Opacity", &cafOpacity, 1.0f, 100.0f, "%.0f%%");
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Content-Aware Fill");
+            if (cafOutMode == 2) duplicateLayer(doc);
+            else if (cafOutMode == 1) {
+                Image flat(doc.w, doc.h); composite(doc, flat, {0, 0, doc.w, doc.h}, false);
+                Layer nl = emptyLayer(doc, "Content-Aware Fill");
+                nl.img = std::move(flat);
+                addLayer(doc, std::move(nl));
+            }
+            MenuEdit::FillOpts o;
+            o.content = MenuEdit::FC_CONTENT_AWARE; o.opacity = cafOpacity * 0.01f;
+            std::string err;
+            if (MenuEdit::applyFillDialog(doc, o, err)) changed();
+            else { hist.doUndo(doc); say(err); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 5. Content-Aware Scale...
+    if (casDlgAsk) { ImGui::OpenPopup("Content-Aware Scale"); casDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Content-Aware Scale", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderInt("New Width (px)", &casNewW, 16, std::max(64, doc.w * 2));
+        ImGui::SliderInt("New Height (px)", &casNewH, 16, std::max(64, doc.h * 2));
+        ImGui::SliderFloat("Amount", &casAmount, 0.0f, 100.0f, "%.0f%%");
+        ImGui::Checkbox("Protect Skin Tones", &casProtectSkin);
+        ImGui::Checkbox("Protect Layer Mask", &casProtectMask);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Content-Aware Scale");
+            if (MenuEdit::contentAwareScaleLayer(doc, casNewW, casNewH, casAmount, casProtectSkin, casProtectMask)) {
+                changed(); say("Content-Aware Scale complete");
+            } else { hist.doUndo(doc); say("Active layer is not a pixel layer"); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 6. Puppet Warp...
+    if (puppetDlgAsk) { ImGui::OpenPopup("Puppet Warp"); puppetDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Puppet Warp", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static const char* kPMode[] = {"Rigid", "Normal", "Distort"};
+        static const char* kPDens[] = {"Fewer Points", "Normal", "More Points"};
+        ImGui::Combo("Mode", &puppetOpts.mode, kPMode, 3);
+        ImGui::Combo("Density", &puppetOpts.density, kPDens, 3);
+        float expF = (float)puppetOpts.expansion;
+        if (ImGui::SliderFloat("Expansion (px)", &expF, -10.0f, 20.0f, "%.1f")) puppetOpts.expansion = expF;
+        ImGui::SliderInt("Solver Iterations", &puppetOpts.iterations, 4, 60);
+        // Interactive pin pad
+        const ImVec2 padSize(300, 220);
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##puppetpad", padSize);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p0, ImVec2(p0.x + padSize.x, p0.y + padSize.y), IM_COL32(34, 34, 38, 255));
+        if (viewTex) dl->AddImage((ImTextureID)(intptr_t)viewTex, p0, ImVec2(p0.x + padSize.x, p0.y + padSize.y));
+        dl->AddRect(p0, ImVec2(p0.x + padSize.x, p0.y + padSize.y), IM_COL32(90, 90, 96, 255));
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
+            int hit = -1;
+            for (int i = 0; i < (int)puppetOpts.pins.size(); ++i) {
+                const float px = p0.x + (float)(puppetOpts.pins[i].dst[0] / std::max(1, doc.w)) * padSize.x;
+                const float py = p0.y + (float)(puppetOpts.pins[i].dst[1] / std::max(1, doc.h)) * padSize.y;
+                if (std::hypot(mp.x - px, mp.y - py) <= 9.0f) { hit = i; break; }
+            }
+            if (hit >= 0) puppetActivePin = hit;
+            else {
+                MenuEdit::PuppetPin np;
+                np.src[0] = np.dst[0] = std::clamp((double)(mp.x - p0.x) / padSize.x, 0.0, 1.0) * doc.w;
+                np.src[1] = np.dst[1] = std::clamp((double)(mp.y - p0.y) / padSize.y, 0.0, 1.0) * doc.h;
+                puppetActivePin = (int)puppetOpts.pins.size();
+                puppetOpts.pins.push_back(np);
+            }
+        }
+        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0) && puppetActivePin >= 0 && puppetActivePin < (int)puppetOpts.pins.size()) {
+            puppetOpts.pins[puppetActivePin].dst[0] = std::clamp((double)(mp.x - p0.x) / padSize.x, 0.0, 1.0) * doc.w;
+            puppetOpts.pins[puppetActivePin].dst[1] = std::clamp((double)(mp.y - p0.y) / padSize.y, 0.0, 1.0) * doc.h;
+        }
+        for (int i = 0; i < (int)puppetOpts.pins.size(); ++i) {
+            const auto& pin = puppetOpts.pins[i];
+            const ImVec2 sp(p0.x + (float)(pin.src[0] / std::max(1, doc.w)) * padSize.x,
+                            p0.y + (float)(pin.src[1] / std::max(1, doc.h)) * padSize.y);
+            const ImVec2 dp(p0.x + (float)(pin.dst[0] / std::max(1, doc.w)) * padSize.x,
+                            p0.y + (float)(pin.dst[1] / std::max(1, doc.h)) * padSize.y);
+            dl->AddLine(sp, dp, IM_COL32(0, 123, 183, 220), 1.5f);
+            dl->AddCircleFilled(dp, i == puppetActivePin ? 6.0f : 4.5f, i == puppetActivePin ? IM_COL32(0, 123, 183, 255) : IM_COL32(255, 220, 60, 255));
+            dl->AddCircle(dp, i == puppetActivePin ? 6.0f : 4.5f, IM_COL32(255, 255, 255, 255), 0, 1.5f);
+        }
+        if (puppetActivePin >= 0 && puppetActivePin < (int)puppetOpts.pins.size()) {
+            auto& pin = puppetOpts.pins[puppetActivePin];
+            ImGui::Checkbox("Pin Fixed Rotation", &pin.hasRotate);
+            if (pin.hasRotate) {
+                float rotF = (float)pin.rotateDeg;
+                if (ImGui::SliderFloat("Pin Rotation", &rotF, -180.0f, 180.0f, "%.0f deg")) pin.rotateDeg = rotF;
+            }
+            ImGui::SliderInt("Pin Depth", &pin.depth, -10, 10);
+        }
+        if (ImGui::Button("Reset Pins")) { for (auto& pin : puppetOpts.pins) { pin.dst[0] = pin.src[0]; pin.dst[1] = pin.src[1]; pin.hasRotate = false; pin.rotateDeg = 0; } }
+        ImGui::SameLine();
+        if (ImGui::Button("Delete Pin") && puppetActivePin >= 0 && puppetActivePin < (int)puppetOpts.pins.size()) {
+            puppetOpts.pins.erase(puppetOpts.pins.begin() + puppetActivePin);
+            puppetActivePin = (int)puppetOpts.pins.size() - 1;
+        }
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Puppet Warp");
+            if (MenuEdit::applyPuppetWarpLayer(doc, puppetOpts)) changed();
+            else { hist.doUndo(doc); say("Puppet Warp requires a pixel layer with opaque pixels"); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 7. Perspective Warp...
+    if (perspDlgAsk) { ImGui::OpenPopup("Perspective Warp"); perspDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Perspective Warp", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const ImVec2 padSize(320, 220);
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##persppad", padSize);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p0, ImVec2(p0.x + padSize.x, p0.y + padSize.y), IM_COL32(34, 34, 38, 255));
+        if (viewTex) dl->AddImage((ImTextureID)(intptr_t)viewTex, p0, ImVec2(p0.x + padSize.x, p0.y + padSize.y));
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
+            perspDragPlane = perspDragCorner = -1;
+            for (int pi = 0; pi < (int)perspPlanes.size(); ++pi)
+                for (int ci = 0; ci < 4; ++ci) {
+                    const float cx = p0.x + (float)(perspPlanes[pi].dst[ci][0] / std::max(1, doc.w)) * padSize.x;
+                    const float cy = p0.y + (float)(perspPlanes[pi].dst[ci][1] / std::max(1, doc.h)) * padSize.y;
+                    if (std::hypot(mp.x - cx, mp.y - cy) <= 10.0f) { perspDragPlane = pi; perspDragCorner = ci; }
+                }
+        }
+        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0) && perspDragPlane >= 0 && perspDragCorner >= 0) {
+            perspPlanes[perspDragPlane].dst[perspDragCorner][0] = std::clamp((double)(mp.x - p0.x) / padSize.x, -0.2, 1.2) * doc.w;
+            perspPlanes[perspDragPlane].dst[perspDragCorner][1] = std::clamp((double)(mp.y - p0.y) / padSize.y, -0.2, 1.2) * doc.h;
+        }
+        for (const auto& pl : perspPlanes) {
+            ImVec2 q[4];
+            for (int i = 0; i < 4; ++i)
+                q[i] = ImVec2(p0.x + (float)(pl.dst[i][0] / std::max(1, doc.w)) * padSize.x,
+                              p0.y + (float)(pl.dst[i][1] / std::max(1, doc.h)) * padSize.y);
+            for (int i = 0; i < 4; ++i) dl->AddLine(q[i], q[(i + 1) % 4], IM_COL32(0, 123, 183, 255), 2.0f);
+            for (int i = 0; i < 4; ++i) dl->AddCircleFilled(q[i], 5.0f, IM_COL32(255, 255, 255, 255));
+        }
+        if (ImGui::Button("Straighten H")) MenuEdit::straightenPerspPlanes(perspPlanes, MenuEdit::STRAIGHT_HORIZ);
+        ImGui::SameLine();
+        if (ImGui::Button("Straighten V")) MenuEdit::straightenPerspPlanes(perspPlanes, MenuEdit::STRAIGHT_VERT);
+        ImGui::SameLine();
+        if (ImGui::Button("Auto")) MenuEdit::straightenPerspPlanes(perspPlanes, MenuEdit::STRAIGHT_AUTO);
+        ImGui::SameLine();
+        if (ImGui::Button("Reset")) for (auto& pl : perspPlanes) pl.dst = pl.src;
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Perspective Warp");
+            if (MenuEdit::applyPerspectiveWarpLayer(doc, perspPlanes)) changed();
+            else { hist.doUndo(doc); say("Perspective Warp failed on active layer"); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 8. Transform (Scale / Rotate / Skew / Distort / Perspective / Warp)
+    if (xfDlgAsk) { ImGui::OpenPopup("Transform"); xfDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Transform", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (xfUiTab == 0) {
+            float sxPct = xfWork.scaleX * 100.0f, syPct = xfWork.scaleY * 100.0f;
+            if (ImGui::SliderFloat("Scale X", &sxPct, 10.0f, 300.0f, "%.0f%%")) xfWork.scaleX = sxPct * 0.01f;
+            if (ImGui::SliderFloat("Scale Y", &syPct, 10.0f, 300.0f, "%.0f%%")) xfWork.scaleY = syPct * 0.01f;
+            ImGui::SliderFloat("Rotate", &xfWork.rotateDeg, -180.0f, 180.0f, "%.1f deg");
+            ImGui::SliderFloat("Skew X", &xfWork.skewX, -60.0f, 60.0f, "%.1f deg");
+            ImGui::SliderFloat("Skew Y", &xfWork.skewY, -60.0f, 60.0f, "%.1f deg");
+        } else if (xfUiTab == 1) {
+            ImGui::SliderFloat("Top-Left X", &xfWork.quad[0], -0.5f, 0.8f);
+            ImGui::SliderFloat("Top-Left Y", &xfWork.quad[1], -0.5f, 0.8f);
+            ImGui::SliderFloat("Top-Right X", &xfWork.quad[2], 0.2f, 1.5f);
+            ImGui::SliderFloat("Top-Right Y", &xfWork.quad[3], -0.5f, 0.8f);
+            ImGui::SliderFloat("Bot-Right X", &xfWork.quad[4], 0.2f, 1.5f);
+            ImGui::SliderFloat("Bot-Right Y", &xfWork.quad[5], 0.2f, 1.5f);
+            ImGui::SliderFloat("Bot-Left X", &xfWork.quad[6], -0.5f, 0.8f);
+            ImGui::SliderFloat("Bot-Left Y", &xfWork.quad[7], 0.2f, 1.5f);
+        } else {
+            static const char* kWarps[] = {"None", "Arc", "Arch", "Bulge", "Flag", "Wave", "Fish", "Inflate", "Twist"};
+            ImGui::Combo("Warp Preset", &xfWork.warpPreset, kWarps, 9);
+            float bendPct = xfWork.warpBend * 100.0f;
+            if (ImGui::SliderFloat("Bend", &bendPct, -100.0f, 100.0f, "%.0f%%")) xfWork.warpBend = bendPct * 0.01f;
+        }
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            xfWork.valid = true;
+            remember("Transform");
+            if (MenuEdit::applyTransformRecord(doc, xfWork)) { lastTransform = xfWork; changed(); }
+            else { hist.doUndo(doc); say("Active layer cannot be transformed"); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 9. Find and Replace Text...
+    if (findTextAsk) { ImGui::OpenPopup("Find and Replace Text"); findTextAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Find and Replace Text", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Find What", findStrBuf, sizeof findStrBuf);
+        ImGui::InputText("Change To", replaceStrBuf, sizeof replaceStrBuf);
+        ImGui::Checkbox("Case Sensitive", &findMatchCase);
+        ImGui::Checkbox("Whole Word Only", &findWholeWord);
+        ImGui::Separator();
+        if (ImGui::Button("Change All", ImVec2(100, 0)) && findStrBuf[0]) {
+            remember("Find and Replace Text");
+            int layersTouched = 0;
+            const int n = MenuEdit::findAndReplaceText(doc, findStrBuf, replaceStrBuf, findMatchCase, findWholeWord, layersTouched);
+            if (n > 0) { changed(); say("Replaced " + std::to_string(n) + " occurrence(s) in " + std::to_string(layersTouched) + " layer(s)"); }
+            else { hist.doUndo(doc); say("No matching text found"); }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 10. Define Brush Preset / Define Pattern / Define Custom Shape
+    if (defBrushAsk) { ImGui::OpenPopup("Brush Name"); defBrushAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Brush Name", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Name", defNameBuf, sizeof defNameBuf);
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            MenuEdit::CustomBrushTip tip;
+            if (MenuEdit::defineBrushPresetFromDoc(doc, defNameBuf, tip)) {
+                customBrushTips.push_back(std::move(tip));
+                say("Defined brush preset \"" + customBrushTips.back().name + "\"");
+            } else say("Nothing opaque to define a brush preset from");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    if (defPatAsk) { ImGui::OpenPopup("Pattern Name"); defPatAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Pattern Name", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Name", defNameBuf, sizeof defNameBuf);
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            Rect r = doc.hasSel() ? doc.selBounds() : Rect{0, 0, doc.w, doc.h};
+            r = r.clip(doc.w, doc.h);
+            if (!r.empty() && (r.x1 - r.x0) <= 1024 && (r.y1 - r.y0) <= 1024) {
+                Image all(doc.w, doc.h); composite(doc, all, {0, 0, doc.w, doc.h}, false);
+                Image pt(r.x1 - r.x0, r.y1 - r.y0);
+                for (int y = 0; y < pt.h; ++y) memcpy(pt.at(0, y), all.at(r.x0, y + r.y0), (size_t)pt.w * 4);
+                retouchOpts();
+                const std::string nm = defNameBuf[0] ? std::string(defNameBuf) : ("Pattern " + std::to_string(patterns.size() + 1));
+                patterns.push_back({nm, pt}); patternPick = (int)patterns.size() - 1;
+                say("Defined pattern \"" + nm + "\"");
+            } else say("Select at most 1024 x 1024 pixels to define a pattern");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    if (defShapeAsk) { ImGui::OpenPopup("Shape Name"); defShapeAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Shape Name", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Name", defNameBuf, sizeof defNameBuf);
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            if (!doc.workPath.empty()) {
+                CustomShapePreset pr;
+                pr.name = defNameBuf[0] ? std::string(defNameBuf) : ("Custom Shape " + std::to_string(customShapePresets.size() + 1));
+                pr.path = doc.workPath;
+                customShapePresets.push_back(std::move(pr));
+                std::string shapeErr;
+                saveCustomShapeLibrary(customShapeLibraryFile(), customShapePresets, shapeErr);
+                say("Defined custom shape \"" + customShapePresets.back().name + "\"");
+            } else say("Create a work path first to define a custom shape");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 11. Color Settings...
+    if (colorSetAsk) { ImGui::OpenPopup("Color Settings"); colorSetAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Color Settings", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static const char* kSpaces[] = {"sRGB IEC61966-2.1", "Display P3", "Adobe RGB (1998)", "ProPhoto RGB"};
+        static const char* kIntents[] = {"Relative Colorimetric", "Perceptual", "Saturation", "Absolute Colorimetric"};
+        ImGui::Combo("Working Space (RGB)", &colorWorkSpace, kSpaces, 4);
+        ImGui::Combo("Rendering Intent", &colorIntent, kIntents, 4);
+        ImGui::Checkbox("Use Black Point Compensation", &colorBpc);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) { say(std::string("Color Settings: ") + kSpaces[colorWorkSpace]); ImGui::CloseCurrentPopup(); }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 12. Search... (Command Palette)
+    if (cmdSearchAsk) { ImGui::OpenPopup("Search Commands"); cmdSearchAsk = false; cmdSearchBuf[0] = '\0'; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Search Commands", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(340);
+        ImGui::InputTextWithHint("##cmdsearch", "Type a command (e.g. Puppet, Blur, Export, Levels)...", cmdSearchBuf, sizeof cmdSearchBuf);
+        struct CmdEntry { const char* name; std::function<void()> run; };
+        const CmdEntry entries[] = {
+            {"File > New...", []{ openDlg(D_NEW); }},
+            {"File > Export > Save for Web (Legacy)...", []{ if (!noDoc) openSaveForWebDialog(); }},
+            {"File > Export > Export As...", []{ if (!noDoc) exportAsAsk = true; }},
+            {"File > Automate > Contact Sheet II...", []{ contactSheetAsk = true; }},
+            {"File > Automate > Crop and Straighten Photos", []{ runCropAndStraighten(); }},
+            {"File > Automate > Fit Image...", []{ if (!noDoc) { fitMaxW = doc.w; fitMaxH = doc.h; fitImageAsk = true; } }},
+            {"File > File Info...", []{ if (!noDoc) openFileInfoDialog(); }},
+            {"Edit > Fill...", []{ if (!noDoc) fillDlgAsk = true; }},
+            {"Edit > Stroke...", []{ if (!noDoc) strokeDlgAsk = true; }},
+            {"Edit > Content-Aware Scale...", []{ if (!noDoc) { casNewW = doc.w; casNewH = doc.h; casDlgAsk = true; } }},
+            {"Edit > Puppet Warp...", []{ if (!noDoc) openPuppetWarpDialog(); }},
+            {"Edit > Perspective Warp...", []{ if (!noDoc) openPerspectiveWarpDialog(); }},
+            {"Edit > Transform > Warp...", []{ if (!noDoc) openTransformModeDialog(2); }},
+            {"Edit > Find and Replace Text...", []{ if (!noDoc) findTextAsk = true; }},
+            {"Edit > Color Settings...", []{ colorSetAsk = true; }},
+            {"Image > Adjustments > Levels...", []{ if (!noDoc) openDlg(D_LEVELS); }},
+            {"Image > Adjustments > Curves...", []{ if (!noDoc) openDlg(D_CURVES); }},
+            {"Filter > RAW Develop Filter...", []{ if (!noDoc) openFilterDlg("filter.cameraRaw"); }},
+            {"Filter > Liquify...", []{ if (!noDoc) openFilterDlg("filter.liquify"); }},
+            {"Filter > Filter Gallery...", []{ if (!noDoc) openFilterDlg("filter.filterGallery"); }},
+        };
+        std::string q = cmdSearchBuf;
+        for (char& c : q) c = (char)std::tolower((unsigned char)c);
+        ImGui::BeginChild("##cmdlist", ImVec2(340, 220), true);
+        for (const auto& e : entries) {
+            std::string low = e.name;
+            for (char& c : low) c = (char)std::tolower((unsigned char)c);
+            if (!q.empty() && low.find(q) == std::string::npos) continue;
+            if (ImGui::Selectable(e.name)) { e.run(); ImGui::CloseCurrentPopup(); }
+        }
+        ImGui::EndChild();
+        if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
 }
@@ -13097,30 +13666,86 @@ static void menus() {
         const bool canUndo=boxHistory?!cropUndo.empty():hist.canUndo(),canRedo=boxHistory?!cropRedo.empty():hist.canRedo();
         if (item(boxHistory?(canUndo?"Undo Crop":"Undo"):hist.canUndo() ? ("Undo " + hist.undoNames.back()).c_str() : "Undo", "Ctrl+Z", canUndo)) { if(boxHistory)cropHistoryMove(false);else penHistoryCommand(false); }
         if (item(boxHistory?(canRedo?"Redo Crop":"Redo"):hist.canRedo() ? ("Redo " + hist.redoNames.back()).c_str() : "Redo", "Ctrl+Shift+Z", canRedo)) { if(boxHistory)cropHistoryMove(true);else penHistoryCommand(true); }
-        ImGui::Separator();
-        if (item("Fill with Foreground", "Alt+Backspace")) fillWith(fg, "Fill");
-        if (item("Fill with Background", "Ctrl+Backspace")) fillWith(bgc, "Fill");
-        if (item("Clear", "Delete")) clearSelection();
-        if (item("Content-Aware Fill", "Shift+F5", doc.hasSel())) contentAwareFillSelection();
-        if (item("Define Pattern...")) {   // the selection's box of the picture (or all of it), as a pattern for the Pattern Stamp
-            Rect r = doc.hasSel() ? doc.selBounds() : Rect{0, 0, doc.w, doc.h};
-            r = r.clip(doc.w, doc.h);
-            if (!r.empty() && (r.x1 - r.x0) <= 1024 && (r.y1 - r.y0) <= 1024) {
-                Image all(doc.w, doc.h); composite(doc, all, {0, 0, doc.w, doc.h}, false);
-                Image pt(r.x1 - r.x0, r.y1 - r.y0);
-                for (int y = 0; y < pt.h; ++y) memcpy(pt.at(0, y), all.at(r.x0, y + r.y0), (size_t)pt.w * 4);
-                retouchOpts();
-                patterns.push_back({"Pattern " + std::to_string(patterns.size() - 3), pt}); patternPick = (int)patterns.size() - 1;
-                say("Defined a pattern: pick the Pattern Stamp to paint with it");
-            } else say("Select at most 1024 x 1024 pixels to define a pattern");
+        if (item("Toggle Last State", "Alt+Ctrl+Z", canUndo || canRedo)) {
+            if (canUndo) penHistoryCommand(false);
+            else if (canRedo) penHistoryCommand(true);
+        }
+        if (item("Fade...", "Shift+Ctrl+F", hist.canUndo())) {
+            fadeOrigDoc = doc; fadeOp = 100.0f; fadeBlend = BM_Normal; fadePreviewActive = true; fadeAsk = true;
         }
         ImGui::Separator();
+        if (item("Cut", "Ctrl+X")) {
+            remember("Cut");
+            if (MenuEdit::cutSelection(doc, editClip)) changed();
+            else { hist.doUndo(doc); say("Nothing to cut"); }
+        }
+        if (item("Copy", "Ctrl+C")) {
+            if (MenuEdit::copySelection(doc, false, editClip)) say("Copied selection to clipboard");
+            else say("Nothing to copy");
+        }
+        if (item("Copy Merged", "Shift+Ctrl+C")) {
+            if (MenuEdit::copySelection(doc, true, editClip)) say("Copied merged pixels to clipboard");
+            else say("Nothing to copy");
+        }
+        if (item("Paste", "Ctrl+V", editClip.valid())) {
+            remember("Paste");
+            if (MenuEdit::pasteClipboard(doc, editClip, 0)) changed();
+            else hist.doUndo(doc);
+        }
+        if (ImGui::BeginMenu("Paste Special", editClip.valid())) {
+            if (item("Paste in Place", "Shift+Ctrl+V")) {
+                remember("Paste in Place");
+                if (MenuEdit::pasteClipboard(doc, editClip, 1)) changed(); else hist.doUndo(doc);
+            }
+            if (item("Paste Into", "Alt+Shift+Ctrl+V", doc.hasSel())) {
+                remember("Paste Into");
+                if (MenuEdit::pasteClipboard(doc, editClip, 2)) changed(); else hist.doUndo(doc);
+            }
+            if (item("Paste Outside", nullptr, doc.hasSel())) {
+                remember("Paste Outside");
+                if (MenuEdit::pasteClipboard(doc, editClip, 3)) changed(); else hist.doUndo(doc);
+            }
+            ImGui::EndMenu();
+        }
+        if (item("Clear", "Delete")) clearSelection();
+        ImGui::Separator();
+        if (item("Search...", "Ctrl+F")) cmdSearchAsk = true;
+        if (item("Find and Replace Text...")) findTextAsk = true;
+        ImGui::Separator();
+        if (item("Fill...", "Shift+F5")) fillDlgAsk = true;
+        if (item("Fill with Foreground", "Alt+Backspace")) fillWith(fg, "Fill");
+        if (item("Fill with Background", "Ctrl+Backspace")) fillWith(bgc, "Fill");
+        if (item("Stroke...")) strokeDlgAsk = true;
+        if (item("Content-Aware Fill...", nullptr, doc.hasSel())) cafDlgAsk = true;
+        ImGui::Separator();
+        if (item("Content-Aware Scale...", "Alt+Shift+Ctrl+C")) { casNewW = doc.cur().img.w; casNewH = doc.cur().img.h; casDlgAsk = true; }
+        if (item("Puppet Warp...")) openPuppetWarpDialog();
+        if (item("Perspective Warp...")) openPerspectiveWarpDialog();
         if (item("Free Transform...", "Ctrl+T")) {
             if (tool == T_PEN && (penMode() == PN_PATHSEL || penMode() == PN_DIRECT)) pathTransformBegin();
             else openDlg(D_TRANSFORM);
         }
-        if (item("Flip Horizontal")) { remember("Flip"); flipLayer(doc, true); changed(); }
-        if (item("Flip Vertical")) { remember("Flip"); flipLayer(doc, false); changed(); }
+        if (ImGui::BeginMenu("Transform")) {
+            if (item("Again", "Shift+Ctrl+T", lastTransform.valid)) {
+                remember("Transform Again");
+                if (MenuEdit::applyTransformRecord(doc, lastTransform)) changed(); else hist.doUndo(doc);
+            }
+            ImGui::Separator();
+            if (item("Scale...")) openTransformModeDialog(0);
+            if (item("Rotate...")) openTransformModeDialog(0);
+            if (item("Skew...")) openTransformModeDialog(0);
+            if (item("Distort...")) openTransformModeDialog(1);
+            if (item("Perspective...")) openTransformModeDialog(1);
+            if (item("Warp...")) openTransformModeDialog(2);
+            ImGui::Separator();
+            if (item("Rotate 180°")) runTransformPreset(MenuEdit::XF_ROTATE_180, "Rotate 180°");
+            if (item("Rotate 90° Clockwise")) runTransformPreset(MenuEdit::XF_ROTATE_90_CW, "Rotate 90° CW");
+            if (item("Rotate 90° Counter Clockwise")) runTransformPreset(MenuEdit::XF_ROTATE_90_CCW, "Rotate 90° CCW");
+            ImGui::Separator();
+            if (item("Flip Horizontal")) runTransformPreset(MenuEdit::XF_FLIP_H, "Flip Horizontal");
+            if (item("Flip Vertical")) runTransformPreset(MenuEdit::XF_FLIP_V, "Flip Vertical");
+            ImGui::EndMenu();
+        }
         ImGui::Separator();
         const bool canMultiPixel = Merge::selectedPixelLayers(doc, mergeSelectedLayers()).size() >= 2;
         if (item("Auto-Align Layers...", nullptr, canMultiPixel)) openAutoAlign();
@@ -13129,6 +13754,21 @@ static void menus() {
         if (item("Auto-Blend Layers...", nullptr, canMultiPixel)) openAutoBlend();
         if (!canMultiPixel && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("%s", "Select two or more pixel layers in the Layers panel");
+        ImGui::Separator();
+        if (item("Define Brush Preset...")) { snprintf(defNameBuf, sizeof defNameBuf, "Brush %zu", customBrushTips.size() + 1); defBrushAsk = true; }
+        if (item("Define Pattern...")) { snprintf(defNameBuf, sizeof defNameBuf, "Pattern %zu", patterns.size() + 1); defPatAsk = true; }
+        if (item("Define Custom Shape...", nullptr, !doc.workPath.empty())) { snprintf(defNameBuf, sizeof defNameBuf, "Shape %zu", customShapePresets.size() + 1); defShapeAsk = true; }
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Purge")) {
+            if (item("Undo", nullptr, hist.canUndo() || hist.canRedo())) { hist.undo.clear(); hist.undoNames.clear(); hist.redo.clear(); hist.redoNames.clear(); say("Purged Undo history"); }
+            if (item("Clipboard", nullptr, editClip.valid())) { editClip = {}; say("Purged Clipboard"); }
+            if (item("Histories", nullptr, hist.canUndo() || hist.canRedo())) { hist = History(); say("Purged Histories"); }
+            ImGui::Separator();
+            if (item("All")) { hist = History(); editClip = {}; say("Purged Undo, Clipboard and Histories"); }
+            ImGui::EndMenu();
+        }
+        ImGui::Separator();
+        if (item("Color Settings...", "Shift+Ctrl+K")) colorSetAsk = true;
         ImGui::Separator();
         if (ImGui::BeginMenu("Preferences")) {
             if (item("Type...")) ImGui::OpenPopup("Type Preferences");
@@ -13915,6 +14555,7 @@ void frame() {
     stylesPanel();
     drawMergeDialogs();
     drawFileDialogs();
+    drawEditDialogs();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -16046,6 +16687,59 @@ void script(const std::string& what) {
         sfwOpts.format = 1; sfwOpts.colors = 64; sfwOpts.dither = true; sfwOpts.scalePct = 100.0f;
         openSaveForWebDialog();
         fprintf(stderr, "file: sheets=%zu layers=%zu errs=%zu\n", sheets.size(), doc.layers.size(), errs.size());
+    }
+    if (what == "edit") {
+        // Edit menu verification: 2x2 showcase of Content-Aware Scale, Perspective Warp,
+        // Warp Preset (Arc), and Selection Stroke + open Puppet Warp dialog.
+        Image base(doc.w, doc.h);
+        composite(doc, base, {0, 0, doc.w, doc.h}, false);
+        const int tile = 260;
+        Image src(tile, tile);
+        for (int y = 0; y < tile; ++y)
+            for (int x = 0; x < tile; ++x)
+                memcpy(src.at(x, y), base.at((x * base.w) / tile, (y * base.h) / tile), 4);
+        Doc sheet = newDoc(tile * 2, tile * 2, false);
+        sheet.layers[0].name = "Edit Showcase";
+        auto blitTile = [&](const Image& im, int gx, int gy) {
+            for (int y = 0; y < std::min(tile, im.h); ++y)
+                for (int x = 0; x < std::min(tile, im.w); ++x)
+                    memcpy(sheet.layers[0].img.at(gx + x, gy + y), im.at(x, y), 4);
+        };
+        // Tile 0: Content-Aware Scale (shrink width 260 -> 200 with skin protect)
+        {
+            Doc d0 = newDoc(tile, tile, false); d0.layers[0].img = src;
+            MenuEdit::contentAwareScaleLayer(d0, 200, tile, 100.0f, true, false);
+            blitTile(d0.layers[0].img, 30, 0);
+        }
+        // Tile 1: Perspective Warp trapezoid
+        {
+            Doc d1 = newDoc(tile, tile, false); d1.layers[0].img = src;
+            MenuEdit::PerspPlane pl;
+            pl.src = {{{0, 0}, {(double)tile, 0}, {(double)tile, (double)tile}, {0, (double)tile}}};
+            pl.dst = {{{36, 12}, {(double)tile - 36, 12}, {(double)tile, (double)tile}, {0, (double)tile}}};
+            MenuEdit::applyPerspectiveWarpLayer(d1, {pl});
+            blitTile(d1.layers[0].img, tile, 0);
+        }
+        // Tile 2: Transform > Warp (Arc 40%)
+        {
+            Doc d2 = newDoc(tile, tile, false); d2.layers[0].img = src;
+            MenuEdit::TransformRecord wr; wr.kind = MenuEdit::XF_WARP_PRESET; wr.warpPreset = 1; wr.warpBend = 0.45f;
+            MenuEdit::applyTransformRecord(d2, wr);
+            blitTile(d2.layers[0].img, 0, tile);
+        }
+        // Tile 3: Selection Stroke (6 px Atelier blue inside)
+        {
+            Doc d3 = newDoc(tile, tile, false); d3.layers[0].img = src;
+            d3.sel = shapeRect(d3, 18, 18, tile - 18, tile - 18);
+            MenuEdit::StrokeOpts so; so.width = 8; so.location = 0; so.color[0] = 0; so.color[1] = 123; so.color[2] = 183; so.color[3] = 255;
+            MenuEdit::applyStrokeDialog(d3, so);
+            blitTile(d3.layers[0].img, tile, tile);
+        }
+        doc = std::move(sheet);
+        fresh(); changed(); fitNext = true;
+        openPuppetWarpDialog();
+        puppetOpts.pins[1].dst[0] += 28.0;
+        fprintf(stderr, "edit: showcase=%dx%d puppetPins=%zu\n", doc.w, doc.h, puppetOpts.pins.size());
     }
 }
 
