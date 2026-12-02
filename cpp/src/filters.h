@@ -494,6 +494,66 @@ int fxVpCloneStroke(const FxVpScene& sc, Work& w, double srcX, double srcY,
                     const std::vector<std::array<double, 2>>& points, double size, double hardness, float opacity);
 bool drawVanishingPointUI(FilterRecord& r, const Doc& doc);
 
+// ---------- Group 11d: RAW Develop / Camera Raw Filter (filter_camera_raw.cpp) ----------
+// after PhotoCraft (crates/algo/src/camera_raw.rs & camera_raw/*)
+enum FxVignetteStyle { FX_VIG_HIGHLIGHT_PRIORITY = 0, FX_VIG_COLOR_PRIORITY = 1, FX_VIG_PAINT_OVERLAY = 2 };
+
+struct FxCameraRawWheel {
+    float hue = 0.0f; // 0..360
+    float sat = 0.0f; // 0..100
+    float lum = 0.0f; // -100..100
+    bool neutral() const { return sat == 0.0f && lum == 0.0f; }
+};
+
+struct FxCameraRaw {
+    // Basic
+    float temperature = 0.0f, tint = 0.0f, exposure = 0.0f, contrast = 0.0f;
+    float highlights = 0.0f, shadows = 0.0f, whites = 0.0f, blacks = 0.0f;
+    float texture = 0.0f, clarity = 0.0f, dehaze = 0.0f, vibrance = 0.0f, saturation = 0.0f;
+    // Tone Curve
+    float curveHighlights = 0.0f, curveLights = 0.0f, curveDarks = 0.0f, curveShadows = 0.0f;
+    float curveSplits[3] = {25.0f, 50.0f, 75.0f};
+    std::vector<std::array<float, 2>> pointCurve;
+    std::vector<std::array<float, 2>> pointCurveRed;
+    std::vector<std::array<float, 2>> pointCurveGreen;
+    std::vector<std::array<float, 2>> pointCurveBlue;
+    // Color Mixer (HSL): Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta
+    float hslHue[8] = {};
+    float hslSat[8] = {};
+    float hslLum[8] = {};
+    // Color Grading
+    FxCameraRawWheel gradeShadows, gradeMidtones, gradeHighlights, gradeGlobal;
+    float gradeBlending = 50.0f, gradeBalance = 0.0f;
+    // Detail
+    float sharpenAmount = 0.0f, sharpenRadius = 1.0f, sharpenDetail = 25.0f, sharpenMasking = 0.0f;
+    float noiseLuminance = 0.0f, noiseLuminanceDetail = 50.0f, noiseColor = 0.0f, noiseColorDetail = 50.0f;
+    // Effects
+    float grainAmount = 0.0f, grainSize = 25.0f, grainRoughness = 50.0f;
+    float vignetteAmount = 0.0f, vignetteMidpoint = 50.0f, vignetteRoundness = 0.0f;
+    float vignetteFeather = 50.0f, vignetteHighlights = 0.0f;
+    int vignetteStyle = FX_VIG_HIGHLIGHT_PRIORITY;
+    uint32_t seed = 0;
+    // Calibration
+    float shadowTint = 0.0f;
+    float calibrationHue[3] = {};
+    float calibrationSat[3] = {};
+    // Meta
+    float pixelScale = 1.0f;
+    float encodingGamma = 0.0f;
+
+    bool isIdentity() const;
+};
+
+bool fxCameraRawValidateCurve(const std::vector<std::array<float, 2>>& pts);
+std::vector<float> fxCameraRawCurveLut(const std::vector<std::array<float, 2>>& pts, size_t n);
+std::array<float, 8> fxCameraRawBandWeights(float h);
+std::array<float, 3> fxCameraRawCalibrationWeights(float hue);
+void fxCameraRawAutoTone(const Work& w, FxCameraRaw& p);
+void fxCameraRawDevelop(Work& w, const FxCameraRaw& p, bool keepFloat = false);
+void packCameraRaw(FilterRecord& r, const FxCameraRaw& p);
+FxCameraRaw unpackCameraRaw(const FilterRecord& r);
+bool drawCameraRawUI(FilterRecord& r, const Doc& doc);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);

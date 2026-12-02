@@ -12291,6 +12291,7 @@ static void menus() {
         if (item(lastLabel.c_str(), "Ctrl+F", lastFilter.valid())) repeatLastFilter(false);
         ImGui::Separator();
         if (item("Filter Gallery...")) openFilterDlg("filter.filterGallery");
+        if (item("RAW Develop Filter...", "Shift+Ctrl+A")) openFilterDlg("filter.cameraRaw");
         if (item("Adaptive Wide Angle...", "Alt+Shift+Ctrl+A")) openFilterDlg("filter.adaptiveWideAngle");
         if (item("Lens Correction...", "Shift+Ctrl+R")) openFilterDlg("filter.lensCorrection");
         if (item("Liquify...", "Shift+Ctrl+X")) openFilterDlg("filter.liquify");
@@ -12458,7 +12459,7 @@ static void keys() {
         else if (k(ImGuiKey_Q)) requestQuit();
         else if (k(ImGuiKey_W)) askCloseTab(curTab);
         else if (k(ImGuiKey_Tab)) switchTab((curTab + (shift ? (int)tabs.size() - 1 : 1)) % (int)tabs.size());
-        else if (k(ImGuiKey_A)) { if (shift && alt) openFilterDlg("filter.adaptiveWideAngle"); else { remember("Select All"); selectAll(); } }
+        else if (k(ImGuiKey_A)) { if (shift && alt) openFilterDlg("filter.adaptiveWideAngle"); else if (shift) openFilterDlg("filter.cameraRaw"); else { remember("Select All"); selectAll(); } }
         else if (k(ImGuiKey_D)) { remember("Deselect"); deselect(); }
         else if (k(ImGuiKey_I)) { if (shift) { remember("Inverse"); invertSel(doc); selChanged(); } else if (alt) openDlg(D_IMGSIZE); else { remember("Invert"); Work o = getWork(doc), r = o; adjInvert(r); putWork(doc, o, r); changed(); } }
         else if (k(ImGuiKey_C) && alt) openDlg(D_CANVAS);

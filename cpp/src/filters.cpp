@@ -385,6 +385,11 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pf[6] = 100.0f; // opacity %
         r.extraF = {0.15f, 0.25f, 0.85f, 0.25f, 0.90f, 0.85f, 0.10f, 0.85f};
     }
+    // ---- RAW Develop / Camera Raw Filter ----
+    else if (id == "filter.cameraRaw") {
+        r.label = "RAW Develop Filter";
+        packCameraRaw(r, FxCameraRaw{});
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -768,6 +773,12 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
                                 std::clamp(r.pf[6] / 100.0f, 0.0f, 1.0f));
             }
         }
+        return true;
+    }
+
+    // ---- RAW Develop / Camera Raw Filter ----
+    if (id == "filter.cameraRaw") {
+        fxCameraRawDevelop(w, unpackCameraRaw(r), false);
         return true;
     }
 
@@ -1292,6 +1303,9 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
     }
     else if (id == "filter.vanishingPoint") {
         ch |= drawVanishingPointUI(r, doc);
+    }
+    else if (id == "filter.cameraRaw") {
+        ch |= drawCameraRawUI(r, doc);
     }
 
     return ch;

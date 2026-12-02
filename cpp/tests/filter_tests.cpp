@@ -1273,6 +1273,242 @@ static bool testLensCorrectionWideAngleAndVanishingPoint() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/camera_raw.rs & local_tone.rs tests)
+static bool testCameraRawPipelineLocalToneDehazeAndCalibration() {
+    auto fail = [](const char* msg) -> bool { fprintf(stderr, "  CameraRaw fail: %s\n", msg); return false; };
+    auto makeGrad = [](int w, int h) {
+        Work wk = makeWork(w, h);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const float fx = (float)x / (float)w, fy = (float)y / (float)h;
+                float* q = wk.at(x, y);
+                q[0] = 0.2f + 0.6f * fx; q[1] = 0.3f + 0.4f * fy; q[2] = 0.5f - 0.3f * fx * fy; q[3] = 1.0f;
+            }
+        return wk;
+    };
+    auto meanCh = [](const Work& w, int c) {
+        double s = 0.0;
+        const size_t n = (size_t)w.w * w.h;
+        for (size_t i = 0; i < n; ++i) s += w.px[i * 4 + c];
+        return (float)(s / (double)n);
+    };
+
+    // 1. Default settings are an exact identity
+    Work base = makeGrad(48, 36);
+    Work id = base;
+    fxCameraRawDevelop(id, FxCameraRaw{}, false);
+    if (id.px != base.px) return fail("default identity");
+
+    // 2. Basic panel moves in the right direction
+    auto run = [&](FxCameraRaw p) { Work a = base; fxCameraRawDevelop(a, p, false); return a; };
+    {
+        FxCameraRaw p; p.temperature = 50.0f;
+        Work w = run(p);
+        if (!(meanCh(w, 0) > meanCh(base, 0) && meanCh(w, 2) < meanCh(base, 2))) return fail("temperature");
+    }
+    {
+        FxCameraRaw p; p.exposure = 1.0f;
+        Work w = run(p);
+        if (!(meanCh(w, 1) > meanCh(base, 1) + 0.1f)) return fail("exposure");
+    }
+    {
+        FxCameraRaw p; p.shadows = 100.0f;
+        Work w = run(p);
+        if (!(w.px[1] > base.px[1])) return fail("shadows");
+    }
+    {
+        FxCameraRaw p; p.highlights = -100.0f;
+        Work w = run(p);
+        if (!(w.px[(48 * 36 - 1) * 4 + 0] < base.px[(48 * 36 - 1) * 4 + 0])) return fail("highlights");
+    }
+    {
+        FxCameraRaw p; p.contrast = 100.0f;
+        Work w = run(p);
+        if (!(w.px[1] < base.px[1] && w.px[(48 * 36 - 1) * 4 + 0] > base.px[(48 * 36 - 1) * 4 + 0])) return fail("contrast");
+    }
+    {
+        FxCameraRaw p; p.saturation = -100.0f;
+        Work w = run(p);
+        for (int i = 0; i < 48 * 36; ++i)
+            if (std::fabs(w.px[i * 4] - w.px[i * 4 + 1]) > 1e-4f || std::fabs(w.px[i * 4 + 1] - w.px[i * 4 + 2]) > 1e-4f)
+                return fail("desaturate");
+    }
+    {
+        FxCameraRaw p; p.vibrance = 100.0f;
+        Work w = run(p);
+        auto spread = [](const float* q) { return std::max({q[0], q[1], q[2]}) - std::min({q[0], q[1], q[2]}); };
+        const size_t mid = (size_t)(48 * 36 / 2) * 4;
+        if (!(spread(&w.px[mid]) > spread(&base.px[mid]))) return fail("vibrance");
+    }
+    for (int k = 0; k < 5; ++k) {
+        FxCameraRaw p;
+        if (k == 0) p.clarity = 80.0f;
+        else if (k == 1) p.texture = 80.0f;
+        else if (k == 2) p.dehaze = 60.0f;
+        else if (k == 3) p.dehaze = -60.0f;
+        else { p.whites = 50.0f; p.blacks = -50.0f; }
+        Work w = run(p);
+        if (w.px == base.px) return fail("spatial unchanged");
+        for (float v : w.px) if (!std::isfinite(v) || v < -1e-5f || v > 1.0001f) return fail("spatial bounds");
+    }
+
+    // 3. Local Laplacian Shadows/Highlights: flat unchanged + matches Photoshop 25.4 target on mid-grey
+    {
+        Work flat = makeWork(64, 48, 0.4f, 0.4f, 0.4f, 1.0f);
+        FxCameraRaw p; p.shadows = 100.0f; p.highlights = -100.0f;
+        fxCameraRawDevelop(flat, p, false);
+        for (int i = 0; i < 64 * 48; ++i) if (std::fabs(flat.px[i * 4] - 0.4f) > 1e-4f) return fail("llf flat");
+    }
+    {
+        const int n = 128;
+        auto makeRef = [&](float c) {
+            Work wk = makeWork(n, n, c, c, c, 1.0f);
+            for (int y = 0; y < n; ++y)
+                for (int x = n - 13; x < n; ++x) {
+                    const float v = (y >= n - 13) ? 0.97f : (y < 13 ? 0.015f : c);
+                    wk.at(x, y)[0] = wk.at(x, y)[1] = wk.at(x, y)[2] = v;
+                }
+            return wk;
+        };
+        Work ws = makeRef(0.5f), wh = makeRef(0.5f);
+        FxCameraRaw ps, ph; ps.shadows = 100.0f; ph.highlights = -100.0f;
+        fxCameraRawDevelop(ws, ps, false);
+        fxCameraRawDevelop(wh, ph, false);
+        const float gotS = ws.at(50, 88)[0] * 255.0f, gotH = wh.at(50, 88)[0] * 255.0f;
+        if (std::fabs(gotS - 165.3f) > 6.0f || std::fabs(gotH - 89.6f) > 6.0f) return fail("llf target");
+    }
+
+    // 4. Dehaze #9273: no bright halo beside dark tower in hazy sky
+    {
+        const int W = 300, H = 200;
+        Work haze = makeWork(W, H);
+        const float t = 0.55f;
+        const float air[3] = {0.9f, 0.9f, 0.9f};
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const bool tower = (x >= 125 && x < 175 && y >= 60);
+                const float j[3] = {tower ? 0.06f : (0.35f + 0.1f * (float)y / (float)H), tower ? 0.06f : 0.5f, tower ? 0.07f : 0.8f};
+                float* q = haze.at(x, y);
+                for (int c = 0; c < 3; ++c) q[c] = j[c] * t + air[c] * (1.0f - t);
+                q[3] = 1.0f;
+            }
+        FxCameraRaw p; p.dehaze = 100.0f;
+        fxCameraRawDevelop(haze, p, false);
+        auto skyLuma = [&](int x0, int x1) {
+            double s = 0.0; int cnt = 0;
+            for (int y = 75; y < 195; ++y)
+                for (int x = x0; x < x1; ++x) {
+                    const float* q = haze.at(x, y);
+                    s += 0.2126 * q[0] + 0.7152 * q[1] + 0.0722 * q[2]; ++cnt;
+                }
+            return (float)(s / (double)cnt);
+        };
+        const float halo = (skyLuma(120, 125) - skyLuma(10, 40)) * 255.0f;
+        if (!(halo < 3.5f)) return fail("dehaze halo");
+    }
+
+    // 5. Tone curve validation & monotone cubic LUT
+    if (fxCameraRawValidateCurve({{128.0f, 128.0f}})) return fail("curve 1pt");
+    if (fxCameraRawValidateCurve({{255.0f, 255.0f}, {0.0f, 0.0f}})) return fail("curve reverse");
+    if (!fxCameraRawValidateCurve({{0.0f, 0.0f}, {255.0f, 255.0f}})) return fail("curve valid");
+    const auto lut = fxCameraRawCurveLut({{0.0f, 0.0f}, {64.0f, 40.0f}, {192.0f, 220.0f}, {255.0f, 255.0f}}, 256);
+    if (std::fabs(lut[64] - 40.0f / 255.0f) > 0.01f || std::fabs(lut[192] - 220.0f / 255.0f) > 0.01f) return fail("curve interp");
+    for (size_t i = 1; i < lut.size(); ++i) if (lut[i] < lut[i - 1] - 1e-6f) return fail("curve monotone");
+
+    // 6. HSL band weights sum to 1; Red sat -100 desaturates red, leaves blue untouched
+    for (int hh = 0; hh < 360; hh += 7) {
+        const auto bw = fxCameraRawBandWeights((float)hh);
+        float s = 0.0f; for (float v : bw) s += v;
+        if (std::fabs(s - 1.0f) > 1e-4f) return fail("hsl sum");
+    }
+    {
+        Work red = makeWork(8, 8, 0.8f, 0.2f, 0.2f, 1.0f), blue = makeWork(8, 8, 0.2f, 0.2f, 0.8f, 1.0f);
+        FxCameraRaw p; p.hslSat[0] = -100.0f;
+        fxCameraRawDevelop(red, p, false); fxCameraRawDevelop(blue, p, false);
+        if (!(red.px[0] - red.px[1] < 0.1f) || std::fabs(blue.px[2] - 0.8f) > 1e-4f) return fail("hsl red/blue");
+    }
+
+    // 7. Grading, Detail (NR/Sharpen/Hostile), Grain determinism, Vignette
+    {
+        Work g = makeWork(2, 1);
+        g.at(0, 0)[0] = g.at(0, 0)[1] = g.at(0, 0)[2] = 0.1f; g.at(0, 0)[3] = 1.0f;
+        g.at(1, 0)[0] = g.at(1, 0)[1] = g.at(1, 0)[2] = 0.95f; g.at(1, 0)[3] = 1.0f;
+        FxCameraRaw p; p.gradeShadows = {220.0f, 80.0f, 0.0f};
+        fxCameraRawDevelop(g, p, false);
+        if (!(g.at(0, 0)[2] > g.at(0, 0)[0] + 0.05f && std::fabs(g.at(1, 0)[2] - g.at(1, 0)[0]) < 0.02f)) return fail("grading");
+    }
+    {
+        Work noisy = makeNoisyWork(40, 32, 8811, false);
+        for (int i = 0; i < 40 * 32; ++i) {
+            const float v = 0.4f + noisy.px[i * 4] * 0.2f;
+            noisy.px[i * 4 + 0] = noisy.px[i * 4 + 1] = noisy.px[i * 4 + 2] = v; noisy.px[i * 4 + 3] = 1.0f;
+        }
+        auto var = [&](const Work& wk) {
+            const float m = meanCh(wk, 1); double s = 0.0;
+            for (int i = 0; i < wk.w * wk.h; ++i) { const float d = wk.px[i * 4 + 1] - m; s += d * d; }
+            return (float)(s / (double)(wk.w * wk.h));
+        };
+        Work nr = noisy, sh = noisy, wild = noisy;
+        FxCameraRaw pNr, pSh, pWild;
+        pNr.noiseLuminance = 80.0f; pSh.sharpenAmount = 100.0f;
+        pWild.noiseLuminance = 1e30f; pWild.noiseColor = 1e30f;
+        fxCameraRawDevelop(nr, pNr, false);
+        fxCameraRawDevelop(sh, pSh, false);
+        fxCameraRawDevelop(wild, pWild, false);
+        if (!(var(nr) < var(noisy) * 0.5f) || !(var(sh) > var(noisy))) return fail("detail nr/sharpen");
+        for (float v : wild.px) if (!std::isfinite(v)) return fail("detail hostile");
+    }
+    {
+        Work g1 = base, g2 = base;
+        FxCameraRaw gp; gp.grainAmount = 50.0f; gp.seed = 4;
+        fxCameraRawDevelop(g1, gp, false); fxCameraRawDevelop(g2, gp, false);
+        if (g1.px != g2.px || g1.px == base.px) return fail("grain");
+
+        Work vf = makeWork(48, 32, 0.5f, 0.5f, 0.5f, 1.0f);
+        FxCameraRaw vp; vp.vignetteAmount = -80.0f;
+        fxCameraRawDevelop(vf, vp, false);
+        if (!(vf.at(0, 0)[0] < 0.35f && std::fabs(vf.at(24, 16)[0] - 0.5f) < 0.01f)) return fail("vignette");
+    }
+
+    // 8. Calibration, Auto Tone, Float overrange, FilterRecord pack/unpack
+    {
+        const auto w0 = fxCameraRawCalibrationWeights(0.0f);
+        const auto w60 = fxCameraRawCalibrationWeights(60.0f);
+        if (std::fabs(w0[0] - 1.0f) > 1e-5f || std::fabs(w60[0] - 0.5f) > 1e-5f || std::fabs(w60[1] - 0.5f) > 1e-5f)
+            return fail("cal weights");
+        Work px = makeWork(2, 1);
+        px.at(0, 0)[0] = px.at(0, 0)[1] = px.at(0, 0)[2] = 0.1f; px.at(0, 0)[3] = 1.0f;
+        px.at(1, 0)[0] = px.at(1, 0)[1] = px.at(1, 0)[2] = 0.95f; px.at(1, 0)[3] = 1.0f;
+        FxCameraRaw cp; cp.shadowTint = 100.0f;
+        fxCameraRawDevelop(px, cp, false);
+        if (!(px.at(0, 0)[0] > px.at(0, 0)[1] && std::fabs(px.at(1, 0)[0] - px.at(1, 0)[1]) < 0.01f)) return fail("shadow tint");
+
+        Work dark = makeWork(64, 64, 0.1f, 0.1f, 0.1f, 1.0f);
+        Work bright = makeWork(64, 64, 0.9f, 0.9f, 0.9f, 1.0f);
+        FxCameraRaw pd, pb;
+        fxCameraRawAutoTone(dark, pd); fxCameraRawAutoTone(bright, pb);
+        if (!(pd.exposure > 0.5f && pd.shadows > 0.0f && pb.exposure < -0.5f && pb.highlights < 0.0f)) return fail("auto tone");
+
+        Work hdr = makeWork(4, 4, 2.0f, 1.5f, 0.5f, 1.0f);
+        FxCameraRaw hp; hp.exposure = 0.5f;
+        fxCameraRawDevelop(hdr, hp, true);
+        if (!(hdr.px[0] > 2.0f)) return fail("float overrange");
+
+        const uint8_t fg[3] = {0,0,0}, bg[3] = {255,255,255};
+        FilterRecord rec = filterDefaultRecord("filter.cameraRaw", fg, bg);
+        FxCameraRaw full;
+        full.exposure = 0.75f; full.dehaze = 30.0f; full.hslHue[3] = -40.0f;
+        full.gradeShadows = {210.0f, 45.0f, -10.0f}; full.calibrationHue[0] = 25.0f;
+        full.pointCurve = {{0.0f, 10.0f}, {128.0f, 150.0f}, {255.0f, 250.0f}};
+        packCameraRaw(rec, full);
+        const FxCameraRaw back = unpackCameraRaw(rec);
+        if (std::fabs(back.exposure - 0.75f) > 1e-5f || std::fabs(back.hslHue[3] + 40.0f) > 1e-5f ||
+            back.pointCurve.size() != 3 || std::fabs(back.calibrationHue[0] - 25.0f) > 1e-5f)
+            return fail("pack/unpack");
+    }
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -1299,6 +1535,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Filter Gallery: all 47 effects, Cutout polygon tracing, Halftone & multi-effect stack", testFilterGalleryAll47CutoutAndHalftone},
         {"Liquify: falloff, ForwardWarp/Twirl/Bloat/Pucker/PushLeft, Freeze Lasso & bicubic", testLiquifyFieldToolsFreezeAndBicubic},
         {"Lens/Geo: Lens Correction (auto-scale/CA/vignette), Wide Angle (Cholesky/Woodbury), Vanishing Point", testLensCorrectionWideAngleAndVanishingPoint},
+        {"RAW Develop: Camera Raw 9-stage pipeline, Local Laplacian, Whites/Blacks, Dehaze #9273 & Calibration", testCameraRawPipelineLocalToneDehazeAndCalibration},
     };
     int failed = 0;
     for (const Test& t : tests) {
