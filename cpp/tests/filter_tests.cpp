@@ -1041,6 +1041,71 @@ static bool testOtherCustomHsbMinMaxOffset() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/artistic_fx.rs & cutout/mod.rs tests)
+static bool testFilterGalleryAll47CutoutAndHalftone() {
+    if (fxGalleryFilterCount() != 47) return false;
+    const uint8_t fg[3] = {0, 0, 0}, bg[3] = {255, 255, 255};
+
+    // 1. Every one of the 47 filters changes pixels and produces finite [0,1] output
+    Work pat = makeWork(56, 40, 0, 0, 0, 1);
+    for (int y = 0; y < 40; ++y) {
+        for (int x = 0; x < 56; ++x) {
+            const float v = (float)((x * 7 + y * 3) % 23) / 22.0f;
+            float* p = pat.at(x, y);
+            if (((x / 9) + (y / 7)) % 2 == 0) { p[0] = v; p[1] = 0.3f; p[2] = 1.0f - v; p[3] = 1.0f; }
+            else { p[0] = 0.9f; p[1] = v * 0.5f; p[2] = 0.2f; p[3] = 1.0f; }
+        }
+    }
+    for (int idx = 0; idx < 47; ++idx) {
+        const auto& meta = fxGalleryFilterMeta(idx);
+        if (meta.nParams <= 0 || !meta.key || !meta.name) return false;
+        Work out = pat;
+        fxFilterGallery(out, {0, 0, 56, 40}, {fxGalleryDefaultEffect(idx, fg, bg)});
+        if (out.px == pat.px) return false;
+        for (float v : out.px) if (!std::isfinite(v) || v < -1e-4f || v > 1.0001f) return false;
+    }
+
+    // 2. Cutout: flat shapes on noisy split image and grey ramp bands (artistic_fx.rs cutout_makes_flat_shapes_with_clean_edges)
+    Work noisy = makeWork(64, 32, 0, 0, 0, 1);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 64; ++x) {
+            const float v = (x < 32 ? 0.2f : 0.8f) + (fxHash01(x, y, 0u, 7u) - 0.5f) * 0.16f;
+            noisy.at(x, y)[0] = noisy.at(x, y)[1] = noisy.at(x, y)[2] = v;
+        }
+    fxFilterGallery(noisy, {0, 0, 64, 32}, {fxGalleryDefaultEffect(1, fg, bg)});
+    float minL = 1.0f, maxL = 0.0f;
+    for (int y = 2; y < 30; ++y)
+        for (int x = 2; x < 28; ++x) {
+            minL = std::min(minL, noisy.at(x, y)[0]);
+            maxL = std::max(maxL, noisy.at(x, y)[0]);
+        }
+    if (maxL - minL > 1e-3f) return false;
+
+    // 3. Halftone Pattern: keeps flat tones across dot/circle/line and contrast makes screen crisper
+    for (int ptype = 0; ptype < 3; ++ptype) {
+        Work grey50 = makeWork(60, 60, 0.5f, 0.5f, 0.5f, 1.0f);
+        FxGalleryEffect e = fxGalleryDefaultEffect(32, fg, bg); // Halftone Pattern
+        e.v[0] = 4.0f; e.v[1] = 50.0f; e.v[2] = (float)ptype;
+        fxFilterGallery(grey50, {0, 0, 60, 60}, {e});
+        double inkSum = 0.0;
+        int n = 0;
+        for (int y = 6; y < 54; ++y)
+            for (int x = 6; x < 54; ++x) { inkSum += 1.0 - grey50.at(x, y)[0]; ++n; }
+        const double meanInk = inkSum / (double)n;
+        if (std::fabs(meanInk - 0.5) > 0.06) return false;
+    }
+
+    // 4. Multi-effect stack via FilterRecord pack/unpack
+    FilterRecord rec = filterDefaultRecord("filter.filterGallery", fg, bg);
+    packGalleryStack(rec, {fxGalleryDefaultEffect(20, fg, bg), fxGalleryDefaultEffect(1, fg, bg), fxGalleryDefaultEffect(40, fg, bg)});
+    auto unpacked = unpackGalleryStack(rec);
+    if (unpacked.size() != 3 || unpacked[0].filter != 20 || unpacked[1].filter != 1 || unpacked[2].filter != 40) return false;
+    Work stacked = pat;
+    fxFilterGallery(stacked, {0, 0, 56, 40}, unpacked);
+    if (stacked.px == pat.px) return false;
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -1064,6 +1129,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Stylize: Diffuse, Extrude (swept==direct), Wind (scatter==direct), Tiles, Trace, Oil Paint", testStylizeDiffuseExtrudeTilesTraceWindOil},
         {"Video: De-Interlace (bounds-relative parity, alpha weight) and NTSC Colors (-20..120 IRE)", testVideoDeInterlaceAndNtscColors},
         {"Other: Custom 5x5 (25 taps), HSB/HSL round-trip, Min/Max van Herk & disc, Offset INT_MIN", testOtherCustomHsbMinMaxOffset},
+        {"Filter Gallery: all 47 effects, Cutout polygon tracing, Halftone & multi-effect stack", testFilterGalleryAll47CutoutAndHalftone},
     };
     int failed = 0;
     for (const Test& t : tests) {

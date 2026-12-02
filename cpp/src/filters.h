@@ -4,6 +4,7 @@
 #pragma once
 #include "fx.h"
 #include <cstdint>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -316,6 +317,45 @@ void fxHslToRgb(const float c[3], float out[3]);
 void fxHsbHsl(Work& w, int inputModel, int outputModel);
 void fxMinMax(Work& w, float radius, bool isMax, bool preserveRoundness);
 void fxOffset(Work& w, FxBox b, int dx, int dy, int undefinedMode);
+
+// ---------- Group 11a: Filter Gallery (filter_gallery.cpp & filter_cutout.cpp) ----------
+// after PhotoCraft (crates/algo/src/artistic.rs, artistic_fx.rs, cutout/*)
+enum FxGalleryParamKind { FX_GP_RANGE = 0, FX_GP_CHOICE = 1, FX_GP_BOOL = 2 };
+
+struct FxGalleryParamDef {
+    const char* key;
+    const char* label;
+    FxGalleryParamKind kind;
+    float minV, maxV, def;
+    const char* const* choices;
+    int nChoices;
+};
+
+struct FxGalleryFilterMeta {
+    const char* key;
+    const char* name;
+    int category; // 0=Artistic, 1=Brush Strokes, 2=Distort, 3=Sketch, 4=Stylize, 5=Texture
+    int nParams;
+    bool hasGlowColor;
+    FxGalleryParamDef params[8];
+};
+
+struct FxGalleryEffect {
+    int filter = 0; // 0..46
+    float v[8] = {};
+    float fg[3] = {0, 0, 0};
+    float bg[3] = {1, 1, 1};
+    float color[4] = {0.0f, 0.62f, 1.0f, 1.0f};
+};
+
+void fxCutoutRGB(std::vector<std::array<float, 3>>& rgb, int w, int h, int levels, float simplicity, float fidelity);
+int fxGalleryFilterCount();
+const FxGalleryFilterMeta& fxGalleryFilterMeta(int idx);
+FxGalleryEffect fxGalleryDefaultEffect(int idx, const uint8_t fg[3], const uint8_t bg[3]);
+void fxFilterGallery(Work& w, FxBox b, const std::vector<FxGalleryEffect>& stack);
+void packGalleryStack(FilterRecord& r, const std::vector<FxGalleryEffect>& stack);
+std::vector<FxGalleryEffect> unpackGalleryStack(const FilterRecord& r);
+bool drawFilterGalleryUI(FilterRecord& r);
 
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);

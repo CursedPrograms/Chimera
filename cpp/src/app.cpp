@@ -12290,6 +12290,8 @@ static void menus() {
         const std::string lastLabel = lastFilter.valid() ? ("Last Filter (" + lastFilter.label + ")") : "Last Filter";
         if (item(lastLabel.c_str(), "Ctrl+F", lastFilter.valid())) repeatLastFilter(false);
         ImGui::Separator();
+        if (item("Filter Gallery...")) openFilterDlg("filter.filterGallery");
+        ImGui::Separator();
         if (ImGui::BeginMenu("Blur")) {
             if (item("Average")) runOneShotFilter("filter.blur.average");
             if (item("Blur")) runOneShotFilter("filter.blur.blur");

@@ -331,6 +331,12 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pi[1] = 0;               // vertical
         r.pi[2] = FX_UNDEF_WRAP;   // undefinedAreas: 0=Wrap, 1=Repeat, 2=Transparent
     }
+    // ---- Filter Gallery ----
+    else if (id == "filter.filterGallery") {
+        r.label = "Filter Gallery";
+        r.pi[0] = 0; // active layer in effect stack
+        packGalleryStack(r, {fxGalleryDefaultEffect(0, r.fg, r.bg)});
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -636,6 +642,12 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
     if (id == "filter.other.maximum") { fxMinMax(w, r.pf[0], true, r.pi[0] == 0); return true; }
     if (id == "filter.other.minimum") { fxMinMax(w, r.pf[0], false, r.pi[0] == 0); return true; }
     if (id == "filter.other.offset") { fxOffset(w, b, r.pi[0], r.pi[1], r.pi[2]); return true; }
+
+    // ---- Filter Gallery ----
+    if (id == "filter.filterGallery") {
+        fxFilterGallery(w, b, unpackGalleryStack(r));
+        return true;
+    }
 
     // ---- Existing filters ----
     if (id == "filter.distort.twirl") { fxTwirl(w, b, r.pf[0]); return true; }
@@ -1143,6 +1155,9 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
         ch |= ImGui::IsItemDeactivatedAfterEdit();
         const char* undefs[] = {"Wrap Around", "Repeat Edge Pixels", "Set to Transparent"};
         ch |= ImGui::Combo("Undefined Areas", &r.pi[2], undefs, 3);
+    }
+    else if (id == "filter.filterGallery") {
+        ch |= drawFilterGalleryUI(r);
     }
 
     return ch;
