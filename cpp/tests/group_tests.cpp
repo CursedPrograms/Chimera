@@ -6,6 +6,7 @@
 #include "stylewarp.h"
 #include "lutfile.h"
 #include "vector_trace.h"
+#include "stylepresets.h"
 #include <cmath>
 #include "imgui_internal.h"
 
@@ -3498,6 +3499,67 @@ static bool layerCompsGroupsArtboardsAndProjects() {
     return hidden && back.artboards[board].rect.x0 == 110;
 }
 
+// ---------- Window > Styles, after PhotoCraft (crates/engine/src/presets/tests.rs styles tests)
+static bool stylePresetsApplyAddClearAndNewFromLayer() {
+    std::vector<StyleGroup> g = Styles::builtin();
+    Layer a, b;
+    int gi, ii;
+    auto apply = [&](Layer& l, const char* name, bool add) { return Styles::find(g, name, gi, ii) && (Styles::applyToLayer(l, g[gi].items[ii], add), true); };
+    if (!apply(a, "Gold", false) || !apply(b, "Gold", false) || a.effects.size() != 3 || b.effects.size() != 3) return false;
+    // Shift-click adds; a plain apply replaces; Default Style clears
+    if (!apply(a, "Black Stroke", true) || a.effects.size() != 4) return false;
+    if (!apply(b, "Hollow", false) || b.effects.size() != 1 || b.fillOpacity != 0.0f) return false;
+    if (!apply(b, "Default Style (None)", false) || !b.effects.empty() || b.fillOpacity != 1.0f) return false;
+    // New Style from the layer, in a new group, applied elsewhere
+    StylePreset fromA = Styles::fromLayer(a, Styles::uniqueName(g, "From A"), true, true);
+    g[Styles::groupIndex(g, "Mine")].items.push_back(fromA);
+    if (g.back().name != "Mine" || !apply(b, "From A", false) || b.effects.size() != 4) return false;
+    if (Styles::find(g, "nope", gi, ii)) return false;
+    // the swatch: the effect reaches outside the rounded square, which is opaque in the middle
+    if (!Styles::find(g, "Outer Glow", gi, ii)) return false;
+    const std::vector<uint8_t> px = Styles::thumbnail(g[gi].items[ii], 48, GlobalLight{});
+    if (px.size() != 48 * 48 * 4) return false;
+    return px[(7 * 48 + 24) * 4 + 3] > 0 && px[(24 * 48 + 24) * 4 + 3] == 255 && px[(0 * 48 + 0) * 4 + 3] < px[(7 * 48 + 24) * 4 + 3];
+}
+static bool stylePresetBlendingOptions() {
+    // an explicit list saved with Multiply and Fill 40%, applied: the layer takes both
+    StylePreset p; p.name = "Pending";
+    LayerEffect st = defaultEffect(FX_STROKE); st.size = 6; st.color[0] = 0x12 / 255.0f; st.color[1] = 0x34 / 255.0f; st.color[2] = 0x56 / 255.0f;
+    p.effects = {st}; p.hasBlend = true; p.blend = BM_Multiply; p.hasFill = true; p.fillOpacity = 0.4f;
+    Layer l;
+    Styles::applyToLayer(l, p, false);
+    if (l.effects.size() != 1 || l.effects[0].size != 6 || l.blend != BM_Multiply || std::fabs(l.fillOpacity - 0.4f) > 1e-6f) return false;
+    // a preset with no blending options but an explicit Opacity, added: only the opacity changes
+    StylePreset faded; faded.name = "Faded"; faded.effects = {defaultEffect(FX_STROKE)}; faded.hasOpacity = true; faded.opacity = 0.4f;
+    Layer m; m.blend = BM_Multiply; m.fillOpacity = 0.7f; m.opacity = 0.9f;
+    Styles::applyToLayer(m, faded, true);
+    if (m.blend != BM_Multiply || m.fillOpacity != 0.7f || m.opacity != 0.4f || m.effects.size() != 1) return false;
+    // New Style without its blending options keeps none
+    const StylePreset bare = Styles::fromLayer(m, "Bare", true, false);
+    return !bare.hasBlend && !bare.hasFill && !bare.hasOpacity && bare.effects.size() == 1;
+}
+static bool stylePresetsFileAndGroupEdits() {
+    std::vector<StyleGroup> g = Styles::builtin();
+    StylePreset s; s.name = "Odd name = 100%"; s.hasBlend = true; s.blend = BM_Screen; s.hasOpacity = true; s.opacity = 0.25f;
+    LayerEffect fx = defaultEffect(FX_BEVEL); fx.bevelStyle = BEVEL_PILLOW; fx.size = 9; s.effects = {fx, defaultEffect(FX_SATIN)};
+    g[Styles::groupIndex(g, "My Styles")].items.push_back(s);
+    const std::string text = Styles::save(g);
+    std::vector<StyleGroup> back;
+    if (!Styles::load(text, back) || Styles::save(back) != text || back.size() != 4 || back[3].items[0].name != s.name) return false;
+    if (back[3].items[0].effects.size() != 2 || back[3].items[0].effects[0].bevelStyle != BEVEL_PILLOW || back[3].items[0].blend != BM_Screen) return false;
+    std::vector<StyleGroup> junk;
+    if (Styles::load("not styles\n", junk) || Styles::load("chimera-styles 1\nstyle orphan\n", junk)) return false;
+    // names stay unique; a taken name refuses a rename
+    if (Styles::uniqueName(g, "Gold") != "Gold 2" || Styles::uniqueName(g, "Fresh") != "Fresh") return false;
+    if (Styles::uniqueGroupName(g, "Basics") != "Basics 1") return false;
+    if (Styles::rename(g, 0, 1, "Gold") || !Styles::rename(g, 0, 1, "Big Shadow") || g[0].items[1].name != "Big Shadow") return false;
+    if (Styles::renameGroup(g, 0, "Buttons") || !Styles::renameGroup(g, 0, "Basic")) return false;
+    // move: to the end of another group, or a new group made for it
+    const size_t n = g[2].items.size();
+    if (!Styles::move(g, 0, 1, "Buttons") || g[2].items.size() != n + 1 || g[2].items.back().name != "Big Shadow") return false;
+    if (!Styles::move(g, 2, 0, "Fresh Group", 0) || g.back().name != "Fresh Group" || g.back().items[0].name != "Glass") return false;
+    return true;
+}
 int runSelfTests() {
     struct Test { const char* name; bool (*run)(); };
     static const Test tests[] = {
@@ -3678,6 +3740,9 @@ int runSelfTests() {
         {"layer comps capture, ids, duplicated layers and warnings", layerCompsCaptureIdsAndWarnings},
         {"layer comps apply by their flags, cycle, keep the Last Document State, update one property", layerCompsApplyByFlagsAndCycle},
         {"layer comps record groups and artboards, and survive the project file", layerCompsGroupsArtboardsAndProjects},
+        {"styles apply, add, clear, New Style from a layer, swatches", stylePresetsApplyAddClearAndNewFromLayer},
+        {"styles carry blending options, an Opacity on its own", stylePresetBlendingOptions},
+        {"styles file round trip, unique names, rename and move", stylePresetsFileAndGroupEdits},
     };
     int total = (int)(sizeof(tests) / sizeof(tests[0]));
     int failed = 0;

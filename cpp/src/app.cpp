@@ -23,6 +23,7 @@
 #include "lutfile.h"
 #include "vector_trace.h"
 #include "merge.h"
+#include "stylepresets.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -42,6 +43,7 @@
 #include <functional>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -9094,6 +9096,193 @@ static void layerCompsPanel() {
     }
     ImGui::End();
 }
+// ---------- Window > Styles: layer style presets, after PhotoCraft (crates/ui-egui/src/panels/preset_panels.rs and
+// engine presets/styles.rs). Click a style to apply it to the selected layers (Shift-click adds it to their effects).
+static bool showStyles = false, stylesLoaded = false;
+static std::vector<StyleGroup> styleGroups;
+static std::map<std::string, GLuint> styleThumbs;   // "<group>\x1f<name>" -> its swatch
+static float styleThumbLight[2] = {-1, -1};
+static bool styleNewAsk = false, styleNewBlend = true, styleNewFx = true;
+static char styleNewName[128] = "Style", styleNewGroup[128] = "";
+static int styleRenameG = -1, styleRenameI = -1;     // the preset (or, with I -1, the group) being renamed
+static bool styleRenameAsk = false;
+static char styleRenameBuf[128];
+static std::filesystem::path stylesFile() { return (prefs.empty() ? std::filesystem::current_path() : std::filesystem::u8path(prefs)) / "styles.txt"; }
+static void dropStyleThumbs() {
+    for (auto& t : styleThumbs) if (t.second) glDeleteTextures(1, &t.second);
+    styleThumbs.clear();
+}
+static bool stylesScratch = false;   // scripts: keep the user's presets file as it is
+static void saveStyles() {
+    if (!stylesScratch) {
+        std::ofstream f(stylesFile(), std::ios::binary);
+        if (f) f << Styles::save(styleGroups);
+    }
+    dropStyleThumbs();
+}
+static void loadStyles() {
+    stylesLoaded = true;
+    std::ifstream f(stylesFile(), std::ios::binary);
+    if (f) {
+        std::stringstream ss; ss << f.rdbuf();
+        if (Styles::load(ss.str(), styleGroups)) return;
+    }
+    styleGroups = Styles::builtin();
+}
+// the layers a style goes on: the Layers panel's selection, else the active layer
+static std::vector<int> styleTargets() {
+    std::vector<int> t;
+    for (int i : layerSelection) if (i >= 0 && i < (int)doc.layers.size()) t.push_back(i);
+    if (t.empty() && doc.active >= 0 && doc.active < (int)doc.layers.size()) t.push_back(doc.active);
+    return t;
+}
+static bool applyStylePreset(const std::string& name, bool add) {
+    int gi, ii;
+    if (noDoc || !Styles::find(styleGroups, name, gi, ii)) return false;
+    const std::vector<int> targets = styleTargets();
+    if (targets.empty()) return false;
+    remember("Apply Style: " + name);
+    for (int i : targets) Styles::applyToLayer(doc.layers[i], styleGroups[gi].items[ii], add);
+    changed();
+    return true;
+}
+static void newStyleFromLayer(const Layer& l) {
+    StylePreset s = Styles::fromLayer(l, Styles::uniqueName(styleGroups, styleNewName[0] ? styleNewName : "Style"), styleNewFx, styleNewBlend);
+    const int gi = Styles::groupIndex(styleGroups, styleNewGroup);
+    styleGroups[gi].items.push_back(std::move(s));
+    saveStyles();
+}
+// New Style (from the Styles panel or the Layer Style dialog, which saves its pending state: the layer as it is now)
+static void drawNewStyle(const Layer* l) {
+    if (styleNewAsk) {
+        styleNewAsk = false;
+        snprintf(styleNewName, sizeof styleNewName, "%s", Styles::uniqueName(styleGroups, "Style").c_str());
+        if (!styleGroups.empty() && !styleNewGroup[0]) snprintf(styleNewGroup, sizeof styleNewGroup, "%s", styleGroups[0].name.c_str());
+        ImGui::OpenPopup("New Style");
+    }
+    if (!ImGui::BeginPopupModal("New Style", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::SetNextItemWidth(240); ImGui::InputText("Name", styleNewName, sizeof styleNewName);
+    ImGui::SetNextItemWidth(240);
+    if (ImGui::BeginCombo("Group", styleNewGroup)) {
+        for (const StyleGroup& g : styleGroups) if (ImGui::Selectable(g.name.c_str(), g.name == styleNewGroup)) snprintf(styleNewGroup, sizeof styleNewGroup, "%s", g.name.c_str());
+        ImGui::EndCombo();
+    }
+    ImGui::Checkbox("Include Layer Effects", &styleNewFx);
+    ImGui::Checkbox("Include Layer Blending Options", &styleNewBlend);
+    const bool can = l && (styleNewFx || styleNewBlend);
+    ImGui::BeginDisabled(!can);
+    if (ImGui::Button("OK", ImVec2(100, 0)) || (can && ImGui::IsKeyPressed(ImGuiKey_Enter))) {
+        newStyleFromLayer(*l); say(std::string("New style: ") + styleGroups.back().name);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(100, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+static GLuint styleThumb(int gi, int ii) {
+    const float la = noDoc ? 120.0f : doc.light.angle, lal = noDoc ? 30.0f : doc.light.altitude;
+    if (la != styleThumbLight[0] || lal != styleThumbLight[1]) { dropStyleThumbs(); styleThumbLight[0] = la; styleThumbLight[1] = lal; }
+    const StylePreset& s = styleGroups[gi].items[ii];
+    const std::string key = styleGroups[gi].name + "\x1f" + s.name;
+    auto it = styleThumbs.find(key);
+    if (it != styleThumbs.end()) return it->second;
+    GlobalLight light; light.angle = la; light.altitude = lal;
+    const std::vector<uint8_t> px = Styles::thumbnail(s, 48, light);
+    return styleThumbs[key] = makeTex(48, 48, px.data(), false, false);
+}
+static void stylesPanel() {
+    if (!showStyles) return;
+    if (!stylesLoaded) loadStyles();
+    ImGui::SetNextWindowSize(ImVec2(300, 420), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Styles", &showStyles)) { ImGui::End(); return; }
+    ImGui::BeginChild("styles", ImVec2(0, -34), true);
+    const float cell = 52;
+    const int cols = std::max(1, (int)(ImGui::GetContentRegionAvail().x / (cell + 4)));
+    int delG = -1, delI = -1, delGroup = -1, moveG = -1, moveI = -1; std::string moveTo;
+    for (int gi = 0; gi < (int)styleGroups.size(); ++gi) {
+        StyleGroup& g = styleGroups[gi];
+        ImGui::PushID(gi);
+        const bool open = ImGui::CollapsingHeader(g.name.c_str(), ImGuiTreeNodeFlags_DefaultOpen);
+        if (ImGui::BeginPopupContextItem("group")) {
+            if (ImGui::MenuItem("Rename Group...")) { styleRenameG = gi; styleRenameI = -1; snprintf(styleRenameBuf, sizeof styleRenameBuf, "%s", g.name.c_str()); styleRenameAsk = true; }
+            if (ImGui::MenuItem("Delete Group")) delGroup = gi;
+            ImGui::EndPopup();
+        }
+        if (open) {
+            for (int ii = 0; ii < (int)g.items.size(); ++ii) {
+                ImGui::PushID(ii);
+                if (ii % cols) ImGui::SameLine(0, 4);
+                const GLuint tex = styleThumb(gi, ii);
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.16f, 0.16f, 1));
+                if (ImGui::ImageButton("s", (ImTextureID)(intptr_t)tex, ImVec2(cell - 8, cell - 8))) {
+                    if (noDoc) say("Open a picture first");
+                    else if (!applyStylePreset(g.items[ii].name, ImGui::GetIO().KeyShift)) say("Select a layer first");
+                }
+                ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\nClick: apply; Shift-click: add to the layer's effects", g.items[ii].name.c_str());
+                if (ImGui::BeginPopupContextItem("item")) {
+                    if (ImGui::MenuItem("Apply Style", nullptr, false, !noDoc)) applyStylePreset(g.items[ii].name, false);
+                    if (ImGui::MenuItem("Add to Layer's Effects", nullptr, false, !noDoc)) applyStylePreset(g.items[ii].name, true);
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Rename Style...")) { styleRenameG = gi; styleRenameI = ii; snprintf(styleRenameBuf, sizeof styleRenameBuf, "%s", g.items[ii].name.c_str()); styleRenameAsk = true; }
+                    if (ImGui::BeginMenu("Move to Group")) {
+                        for (const StyleGroup& o : styleGroups) if (&o != &g && ImGui::MenuItem(o.name.c_str())) { moveG = gi; moveI = ii; moveTo = o.name; }
+                        ImGui::EndMenu();
+                    }
+                    if (ImGui::MenuItem("Delete Style")) { delG = gi; delI = ii; }
+                    ImGui::EndPopup();
+                }
+                ImGui::PopID();
+            }
+            if (g.items.empty()) ImGui::TextDisabled("Empty: New Style saves the layer's style here");
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    if (delI >= 0) { styleGroups[delG].items.erase(styleGroups[delG].items.begin() + delI); saveStyles(); }
+    if (delGroup >= 0) { styleGroups.erase(styleGroups.begin() + delGroup); saveStyles(); }
+    if (moveI >= 0 && Styles::move(styleGroups, moveG, moveI, moveTo)) saveStyles();
+    const bool hasLayer = !noDoc && doc.active >= 0 && doc.active < (int)doc.layers.size();
+    ImGui::BeginDisabled(!hasLayer);
+    if (ImGui::Button("Clear Style")) {   // Photoshop's Clear Style: the Default Style (None), presets or not
+        const std::vector<int> t = styleTargets();
+        if (!t.empty()) { remember("Clear Style"); const StylePreset none; for (int i : t) Styles::applyToLayer(doc.layers[i], none, false); changed(); }
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Remove the selected layers' effects");
+    ImGui::SameLine(0, 4);
+    if (ImGui::Button("New Style...")) styleNewAsk = true;
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Save the active layer's effects and blending as a style");
+    ImGui::EndDisabled();
+    ImGui::SameLine(0, 4);
+    if (ImGui::Button("New Group")) { styleGroups.push_back({Styles::uniqueGroupName(styleGroups, "Group"), {}}); saveStyles(); }
+    ImGui::SameLine(0, 4);
+    if (ImGui::Button("...")) ImGui::OpenPopup("stylesMenu");
+    if (ImGui::BeginPopup("stylesMenu")) {
+        if (ImGui::MenuItem("Restore Default Styles")) { styleGroups = Styles::builtin(); saveStyles(); }
+        if (ImGui::MenuItem("Append Default Styles")) {
+            for (StyleGroup g : Styles::builtin()) { g.name = Styles::uniqueGroupName(styleGroups, g.name); styleGroups.push_back(std::move(g)); }
+            saveStyles();
+        }
+        ImGui::EndPopup();
+    }
+    drawNewStyle(hasLayer ? &doc.layers[doc.active] : nullptr);
+    if (styleRenameAsk) { styleRenameAsk = false; ImGui::OpenPopup("Rename Style"); }
+    if (ImGui::BeginPopupModal("Rename Style", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SetNextItemWidth(240);
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        ImGui::InputText("Name", styleRenameBuf, sizeof styleRenameBuf);
+        if (ImGui::Button("OK", ImVec2(100, 0)) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+            const bool ok = styleRenameI < 0 ? Styles::renameGroup(styleGroups, styleRenameG, styleRenameBuf) : Styles::rename(styleGroups, styleRenameG, styleRenameI, styleRenameBuf);
+            if (ok) saveStyles(); else say("That name is taken");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(100, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::End();
+}
 static void drawLayerStyle() {
     syncFxPatterns();
     if (lsAsk) {
@@ -9194,6 +9383,10 @@ static void drawLayerStyle() {
     if (ImGui::Button("OK", ImVec2(100, 0)) || ImGui::IsKeyPressed(ImGuiKey_Enter)) close(true);
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(100, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) close(false);
+    ImGui::SameLine();
+    if (ImGui::Button("New Style...", ImVec2(110, 0))) { if (!stylesLoaded) loadStyles(); styleNewAsk = true; }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save these effects as a style in the Styles panel");
+    drawNewStyle(&l);
     ImGui::SameLine(0, 20);
     ImGui::TextDisabled("Double-click a layer's thumbnail to open this; the fx badge switches its effects on and off");
     ImGui::EndPopup();
@@ -12070,6 +12263,7 @@ static void menus() {
         ImGui::Separator();
         if (ImGui::MenuItem("Contextual Task Bar", nullptr, showContextualTaskBar)) showContextualTaskBar = !showContextualTaskBar;
         if (ImGui::MenuItem("Layer Comps", nullptr, showLayerComps)) showLayerComps = !showLayerComps;
+        if (ImGui::MenuItem("Styles", nullptr, showStyles)) showStyles = !showStyles;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) { if (item("About Chimera")) openDlg(D_ABOUT); ImGui::EndMenu(); }
@@ -12439,6 +12633,7 @@ void frame() {
     drawWarpText();
     drawLayerStyle();
     layerCompsPanel();
+    stylesPanel();
     drawMergeDialogs();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
@@ -13523,6 +13718,35 @@ void script(const std::string& what) {
             fprintf(stderr, "layer-comps: %s; %d comps, star shown=%d\n", doc.layers[2].visible && doc.lastAppliedComp == doc.comps[0].id ? "passed" : "failed", (int)doc.comps.size(), (int)doc.layers[2].visible);
         }
         if (what == "layer-style-blending") { doc.active = 1; doc.layers[1].blendIf[0][1][2] = 150; doc.layers[1].blendIf[0][1][3] = 220; changed(); openLayerStyle(-1); }
+        changed();
+        return;
+    }
+    if (what == "styles") {
+        // after PhotoCraft's Styles panel: three shapes over a mid grey, styled Gold, Neon Pink and Glass from the
+        // presets, a Black Stroke added to the first; a New Style saved from it; the panel open
+        Fill grey; grey.kind = FILL_SOLID; grey.colour[0] = grey.colour[1] = grey.colour[2] = 0.45f;
+        doc.layers[0].fill = grey; renderFill(doc, doc.layers[0]);
+        stylesScratch = true; styleGroups = Styles::builtin(); stylesLoaded = true;
+        const float W = (float)doc.w, H = (float)doc.h;
+        const char* looks[3] = {"Gold", "Neon Pink", "Glass"};
+        bool ok = true;
+        for (int i = 0; i < 3; ++i) {
+            Shape sh; sh.kind = i == 1 ? SHAPE_ELLIPSE : SHAPE_RECT; sh.radius = 30;
+            sh.x0 = W * (0.06f + 0.31f * i); sh.x1 = sh.x0 + W * 0.25f; sh.y0 = H * 0.3f; sh.y1 = H * 0.7f;
+            Fill f; f.kind = FILL_SOLID; f.colour[0] = 0.8f; f.colour[1] = 0.3f; f.colour[2] = 0.5f;
+            addShapeLayer(doc, sh, f);
+            layerSelection = {doc.active};
+            ok = applyStylePreset(looks[i], false) && ok;
+        }
+        layerSelection = {1}; doc.active = 1;
+        ok = applyStylePreset("Black Stroke", true) && doc.layers[1].effects.size() == 4 && ok;
+        snprintf(styleNewName, sizeof styleNewName, "Gold Outlined"); snprintf(styleNewGroup, sizeof styleNewGroup, "My Styles");
+        newStyleFromLayer(doc.layers[1]);
+        int gi, ii;
+        ok = Styles::find(styleGroups, "Gold Outlined", gi, ii) && styleGroups[gi].items[ii].effects.size() == 4 && ok;
+        Image out; composite(doc, out, {0, 0, doc.w, doc.h}, false);
+        showStyles = true;
+        fprintf(stderr, "styles: %s; %d groups, %d effects on the first shape\n", ok ? "passed" : "failed", (int)styleGroups.size(), (int)doc.layers[1].effects.size());
         changed();
         return;
     }
