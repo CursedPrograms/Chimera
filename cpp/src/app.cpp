@@ -12291,6 +12291,7 @@ static void menus() {
         if (item(lastLabel.c_str(), "Ctrl+F", lastFilter.valid())) repeatLastFilter(false);
         ImGui::Separator();
         if (item("Filter Gallery...")) openFilterDlg("filter.filterGallery");
+        if (item("Liquify...", "Shift+Ctrl+X")) openFilterDlg("filter.liquify");
         ImGui::Separator();
         if (ImGui::BeginMenu("Blur")) {
             if (item("Average")) runOneShotFilter("filter.blur.average");

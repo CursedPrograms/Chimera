@@ -357,6 +357,60 @@ void packGalleryStack(FilterRecord& r, const std::vector<FxGalleryEffect>& stack
 std::vector<FxGalleryEffect> unpackGalleryStack(const FilterRecord& r);
 bool drawFilterGalleryUI(FilterRecord& r);
 
+// ---------- Group 11b: Liquify (filter_liquify.cpp) ----------
+// after PhotoCraft (crates/algo/src/liquify.rs)
+enum FxLiquifyTool {
+    FX_LIQ_FORWARD_WARP = 0,
+    FX_LIQ_RECONSTRUCT = 1,
+    FX_LIQ_SMOOTH = 2,
+    FX_LIQ_TWIRL_CW = 3,
+    FX_LIQ_TWIRL_CCW = 4,
+    FX_LIQ_PUCKER = 5,
+    FX_LIQ_BLOAT = 6,
+    FX_LIQ_PUSH_LEFT = 7,
+    FX_LIQ_FREEZE = 8,
+    FX_LIQ_THAW = 9,
+    FX_LIQ_LASSO_MASK = 10,
+    FX_LIQ_RECONSTRUCT_ALL = 11,
+    FX_LIQ_FREEZE_ALL = 12,
+    FX_LIQ_THAW_ALL = 13,
+    FX_LIQ_INVERT_FREEZE = 14
+};
+
+struct FxLiquifyStroke {
+    int tool = FX_LIQ_FORWARD_WARP;
+    double size = 100.0;
+    double density = 50.0;
+    double pressure = 100.0;
+    double rate = 80.0;
+    double amount = 100.0;
+    std::vector<std::array<double, 3>> points; // [x, y, pressure]
+};
+
+struct FxLiquifyField {
+    FxBox bounds = {0, 0, 0, 0};
+    double cell = 2.0;
+    int w = 0, h = 0;
+    std::vector<std::array<float, 2>> d;
+    std::vector<float> freeze;
+
+    static double autoCell(FxBox b);
+    FxLiquifyField(FxBox b, double cellSize);
+    bool isIdentity() const;
+    float maxDisplacement() const;
+    std::array<double, 2> sample(double x, double y) const;
+    float freezeAt(double x, double y) const;
+    void applyLasso(const FxLiquifyStroke& s);
+    void dab(const FxLiquifyStroke& s, double cx, double cy, double ddx, double ddy, double pointPressure, double weight);
+    void applyStroke(const FxLiquifyStroke& s);
+};
+
+double fxLiquifyFalloff(double t2, double density);
+void fxLiquifyApply(Work& w, const FxLiquifyField& field);
+void packLiquifyStrokes(FilterRecord& r, const std::vector<FxLiquifyStroke>& strokes);
+std::vector<FxLiquifyStroke> unpackLiquifyStrokes(const FilterRecord& r);
+bool drawLiquifyDialogUI(FilterRecord& r, const Doc& doc);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);

@@ -337,6 +337,16 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pi[0] = 0; // active layer in effect stack
         packGalleryStack(r, {fxGalleryDefaultEffect(0, r.fg, r.bg)});
     }
+    // ---- Liquify ----
+    else if (id == "filter.liquify") {
+        r.label = "Liquify";
+        r.pi[0] = FX_LIQ_FORWARD_WARP;
+        r.pf[0] = 100.0f; // size
+        r.pf[1] = 50.0f;  // density
+        r.pf[2] = 100.0f; // pressure
+        r.pf[3] = 80.0f;  // rate
+        r.pf[4] = 100.0f; // reconstruct amount
+    }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -646,6 +656,17 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
     // ---- Filter Gallery ----
     if (id == "filter.filterGallery") {
         fxFilterGallery(w, b, unpackGalleryStack(r));
+        return true;
+    }
+
+    // ---- Liquify ----
+    if (id == "filter.liquify") {
+        const auto strokes = unpackLiquifyStrokes(r);
+        if (!strokes.empty()) {
+            FxLiquifyField field(b, FxLiquifyField::autoCell(b));
+            for (const auto& s : strokes) field.applyStroke(s);
+            fxLiquifyApply(w, field);
+        }
         return true;
     }
 
@@ -1158,6 +1179,9 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
     }
     else if (id == "filter.filterGallery") {
         ch |= drawFilterGalleryUI(r);
+    }
+    else if (id == "filter.liquify") {
+        ch |= drawLiquifyDialogUI(r, doc);
     }
 
     return ch;

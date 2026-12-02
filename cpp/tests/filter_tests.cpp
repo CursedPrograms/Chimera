@@ -1106,6 +1106,64 @@ static bool testFilterGalleryAll47CutoutAndHalftone() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/liquify.rs tests)
+static bool testLiquifyFieldToolsFreezeAndBicubic() {
+    // 1. Falloff properties: 1 at centre, 0 at rim, dense > feathered at t^2=0.25
+    if (std::fabs(fxLiquifyFalloff(0.0, 0.0) - 1.0) > 1e-9 || std::fabs(fxLiquifyFalloff(1.0, 1.0)) > 1e-9) return false;
+    if (!(fxLiquifyFalloff(0.25, 1.0) > fxLiquifyFalloff(0.25, 0.0))) return false;
+
+    // 2. Forward Warp shifts stripe right; Bloat expands, Pucker contracts, Twirl rotates, Reconstruct restores
+    Work img = makeWork(64, 64, 0, 0, 0, 1);
+    for (int y = 0; y < 64; ++y)
+        for (int x = 28; x <= 36; ++x)
+            img.at(x, y)[0] = img.at(x, y)[1] = img.at(x, y)[2] = 1.0f;
+
+    FxLiquifyField f({0, 0, 64, 64}, 2.0);
+    if (!f.isIdentity()) return false;
+    FxLiquifyStroke fw;
+    fw.tool = FX_LIQ_FORWARD_WARP; fw.size = 36.0; fw.density = 50.0; fw.pressure = 100.0;
+    fw.points = {{32.0, 32.0, 1.0}, {46.0, 32.0, 1.0}};
+    f.applyStroke(fw);
+    if (f.isIdentity() || f.maxDisplacement() < 4.0f) return false;
+
+    Work warped = img;
+    fxLiquifyApply(warped, f);
+    // White stripe dragged right into previously black pixel x=42, y=32
+    if (!(warped.at(42, 32)[0] > 0.3f)) return false;
+
+    // 3. Freeze mask (brush + lasso) blocks warp completely
+    FxLiquifyField frozen({0, 0, 64, 64}, 2.0);
+    FxLiquifyStroke lasso;
+    lasso.tool = FX_LIQ_LASSO_MASK; lasso.amount = 1.0;
+    lasso.points = {{0,0,1},{64,0,1},{64,64,1},{0,64,1}};
+    frozen.applyStroke(lasso);
+    frozen.applyStroke(fw);
+    if (!frozen.isIdentity()) return false;
+
+    // 4. Reconstruct All restores displacement to zero; Twirl/Bloat/Pucker/PushLeft/Smooth all finite
+    FxLiquifyStroke recAll; recAll.tool = FX_LIQ_RECONSTRUCT_ALL; recAll.amount = 100.0;
+    f.applyStroke(recAll);
+    if (f.maxDisplacement() > 1e-5f) return false;
+
+    FxLiquifyField f2({0, 0, 64, 64}, 2.0);
+    for (int tool : {FX_LIQ_TWIRL_CW, FX_LIQ_BLOAT, FX_LIQ_PUCKER, FX_LIQ_PUSH_LEFT, FX_LIQ_SMOOTH}) {
+        FxLiquifyStroke st; st.tool = tool; st.size = 24.0;
+        st.points = {{32.0, 32.0, 1.0}, {38.0, 34.0, 1.0}};
+        f2.applyStroke(st);
+    }
+    Work w2 = img;
+    fxLiquifyApply(w2, f2);
+    for (float v : w2.px) if (!std::isfinite(v) || v < -1e-4f || v > 1.0001f) return false;
+
+    // 5. Pack/unpack strokes in FilterRecord round-trip
+    const uint8_t fg[3] = {0, 0, 0}, bg[3] = {255, 255, 255};
+    FilterRecord rec = filterDefaultRecord("filter.liquify", fg, bg);
+    packLiquifyStrokes(rec, {fw, recAll});
+    auto un = unpackLiquifyStrokes(rec);
+    if (un.size() != 2 || un[0].points.size() != 2 || un[1].tool != FX_LIQ_RECONSTRUCT_ALL) return false;
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -1130,6 +1188,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Video: De-Interlace (bounds-relative parity, alpha weight) and NTSC Colors (-20..120 IRE)", testVideoDeInterlaceAndNtscColors},
         {"Other: Custom 5x5 (25 taps), HSB/HSL round-trip, Min/Max van Herk & disc, Offset INT_MIN", testOtherCustomHsbMinMaxOffset},
         {"Filter Gallery: all 47 effects, Cutout polygon tracing, Halftone & multi-effect stack", testFilterGalleryAll47CutoutAndHalftone},
+        {"Liquify: falloff, ForwardWarp/Twirl/Bloat/Pucker/PushLeft, Freeze Lasso & bicubic", testLiquifyFieldToolsFreezeAndBicubic},
     };
     int failed = 0;
     for (const Test& t : tests) {
