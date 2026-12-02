@@ -30,6 +30,7 @@
 #include "menu_edit.h"
 #include "menu_image.h"
 #include "menu_layer.h"
+#include "menu_type.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -4764,6 +4765,55 @@ static void drawLayerDialogs() {
         ImGui::EndPopup();
     }
 }
+
+// ---------- Type menu state & dialogs (after PhotoCraft crates/engine/src/cmd/type_extra_cmds.rs) ----------
+static int fontPreviewSize = 2;                  // 0 None, 1 Small, 2 Medium, 3 Large, 4 Extra Large, 5 Huge
+static int typeLangOption = 0;                   // 0 Default, 1 East Asian, 2 Middle Eastern
+static bool resolveFontsDlgAsk = false;
+static std::vector<std::string> resolveFontsList;
+static int resolveFontPick = 0;
+static MenuType::DefaultTypeStyle savedTypeDefault;
+static bool hasSavedTypeDefault = false;
+
+static void drawTypeDialogs() {
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    if (resolveFontsDlgAsk) {
+        resolveFontsList = MenuType::findMissingFonts(doc);
+        ImGui::OpenPopup("Resolve Missing Fonts");
+        resolveFontsDlgAsk = false;
+    }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Resolve Missing Fonts", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (resolveFontsList.empty()) {
+            ImGui::TextUnformatted("All fonts used in this document are installed.");
+        } else {
+            ImGui::Text("Missing fonts (%zu):", resolveFontsList.size());
+            for (const auto& f : resolveFontsList) ImGui::BulletText("%s", f.c_str());
+            const auto& fonts = systemFonts();
+            if (!fonts.empty()) {
+                resolveFontPick = std::clamp(resolveFontPick, 0, (int)fonts.size() - 1);
+                if (ImGui::BeginCombo("Replace With", fonts[resolveFontPick].name.c_str())) {
+                    for (int i = 0; i < (int)fonts.size(); ++i)
+                        if (ImGui::Selectable(fonts[i].name.c_str(), i == resolveFontPick)) resolveFontPick = i;
+                    ImGui::EndCombo();
+                }
+            }
+            ImGui::Separator();
+            if (ImGui::Button("Replace All", ImVec2(110, 0))) {
+                remember("Replace Missing Fonts");
+                std::string rep = !fonts.empty() ? fonts[resolveFontPick].path : defaultFont();
+                int n = MenuType::replaceMissingFonts(doc, rep);
+                if (n > 0) { changed(); say("Replaced missing fonts on " + std::to_string(n) + " layer(s)"); }
+                else hist.doUndo(doc);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+        }
+        if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
 // ---------- Filter > Style Transfer: repainted in a painting's style (four ready styles, or any picture's) ----------
 static bool stAsk = false;
 static int stSource = 0;                         // 0 the whole picture (merged), 1 this layer
@@ -15073,15 +15123,55 @@ static void menus() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Type", !noDoc)) {
-        if (item("Warp Text...", nullptr, canWarpText())) openWarpText();
-        const bool canRelease = !noDoc && doc.cur().isText() && (doc.cur().text.pathText || doc.cur().text.areaText);
-        if (item("Release from Path", nullptr, canRelease)) {
-            typeRemember("Release Type from Path");
-            if (typeDetachFromPath(doc.cur().text)) { renderFill(doc, doc.cur()); changed(); }
+        const bool hasText = !noDoc && doc.cur().isText();
+        const bool isPointText = hasText && doc.cur().text.boxWidth <= 0.0f && !doc.cur().text.pathText && !doc.cur().text.areaText;
+        const bool isParaText = hasText && doc.cur().text.boxWidth > 0.0f && !doc.cur().text.pathText && !doc.cur().text.areaText;
+        if (ImGui::BeginMenu("Panels")) {
+            if (ImGui::MenuItem("Character Panel", nullptr, showTypePanels)) showTypePanels = !showTypePanels;
+            if (ImGui::MenuItem("Paragraph Panel", nullptr, showTypePanels)) showTypePanels = !showTypePanels;
+            if (ImGui::MenuItem("Glyphs Panel", nullptr, showTypePanels)) showTypePanels = !showTypePanels;
+            if (ImGui::MenuItem("Character Styles Panel", nullptr, showTypePanels)) showTypePanels = !showTypePanels;
+            if (ImGui::MenuItem("Paragraph Styles Panel", nullptr, showTypePanels)) showTypePanels = !showTypePanels;
+            ImGui::EndMenu();
+        }
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Anti-Alias", hasText)) {
+            for (int k = 0; k < 5; ++k) {
+                const auto aa = (TextAntiAlias)k;
+                if (ImGui::MenuItem(textAntiAliasName(aa), nullptr, doc.cur().text.antiAlias == aa)) {
+                    typeRememberDiscrete("Anti-Aliasing");
+                    doc.cur().text.antiAlias = aa;
+                    renderFill(doc, doc.cur()); changed();
+                }
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Windows LCD", nullptr, doc.cur().text.antiAlias == TextAntiAlias::Sharp)) {
+                typeRememberDiscrete("Anti-Aliasing");
+                doc.cur().text.antiAlias = TextAntiAlias::Sharp;
+                renderFill(doc, doc.cur()); changed();
+            }
+            if (ImGui::MenuItem("Windows", nullptr, doc.cur().text.antiAlias == TextAntiAlias::Crisp)) {
+                typeRememberDiscrete("Anti-Aliasing");
+                doc.cur().text.antiAlias = TextAntiAlias::Crisp;
+                renderFill(doc, doc.cur()); changed();
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Orientation", hasText)) {
+            if (ImGui::MenuItem("Horizontal", nullptr, !doc.cur().text.vertical)) {
+                typeRememberDiscrete("Type Orientation");
+                doc.cur().text.vertical = false;
+                renderFill(doc, doc.cur()); changed();
+            }
+            if (ImGui::MenuItem("Vertical", nullptr, doc.cur().text.vertical)) {
+                typeRememberDiscrete("Type Orientation");
+                doc.cur().text.vertical = true;
+                renderFill(doc, doc.cur()); changed();
+            }
+            ImGui::EndMenu();
         }
         // after PhotoCraft (crates/ui-egui/src/menu_catalog.rs, crates/engine/src/cmd/type_extra_cmds.rs):
         // Type > OpenType menu: 10 toggles, Numerals radio set, and Stylistic Sets 1..20.
-        const bool hasText = !noDoc && doc.cur().isText();
         if (ImGui::BeginMenu("OpenType", hasText)) {
             Text& tx = doc.cur().text;
             const auto styles = tx.characterStyles();
@@ -15141,31 +15231,86 @@ static void menus() {
             }
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Anti-Alias", hasText)) {
-            for (int k = 0; k < 5; ++k) {
-                const auto aa = (TextAntiAlias)k;
-                if (ImGui::MenuItem(textAntiAliasName(aa), nullptr, doc.cur().text.antiAlias == aa)) {
-                    typeRememberDiscrete("Anti-Aliasing");
-                    doc.cur().text.antiAlias = aa;
-                    renderFill(doc, doc.cur()); changed();
-                }
-            }
+        ImGui::Separator();
+        if (item("Create Work Path", nullptr, hasText)) {
+            remember("Create Work Path from Type");
+            int n = MenuType::createWorkPathFromText(doc, doc.active, 0.5);
+            if (n > 0) { changed(); say("Created work path (" + std::to_string(n) + " subpaths)"); }
+            else { hist.doUndo(doc); say("Could not trace text outline"); }
+        }
+        if (item("Convert to Shape", nullptr, hasText)) {
+            remember("Convert Type to Shape");
+            if (MenuType::convertTextToShape(doc, doc.active, 0.5)) changed();
+            else { hist.doUndo(doc); say("Could not convert type to shape"); }
+        }
+        if (item("Rasterize Type Layer", nullptr, hasText)) {
+            remember("Rasterize Type");
+            if (MenuLayer::rasterizeLayers(doc, {doc.active}, MenuLayer::RAST_TYPE) > 0) changed();
+            else hist.doUndo(doc);
+        }
+        if (item(isParaText ? "Convert to Point Text" : "Convert to Paragraph Text", nullptr, isPointText || isParaText)) {
+            remember(isParaText ? "Convert to Point Text" : "Convert to Paragraph Text");
+            bool ok = isParaText ? MenuType::convertToPointText(doc, doc.active)
+                                 : MenuType::convertToParagraphText(doc, doc.active);
+            if (ok) changed();
+            else hist.doUndo(doc);
+        }
+        if (item("Warp Text...", nullptr, canWarpText())) openWarpText();
+        const bool canRelease = !noDoc && doc.cur().isText() && (doc.cur().text.pathText || doc.cur().text.areaText);
+        if (item("Release from Path", nullptr, canRelease)) {
+            typeRemember("Release Type from Path");
+            if (typeDetachFromPath(doc.cur().text)) { renderFill(doc, doc.cur()); changed(); }
+        }
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Font Preview Size")) {
+            const char* szNames[] = {"None", "Small", "Medium", "Large", "Extra Large", "Huge"};
+            for (int i = 0; i < 6; ++i)
+                if (ImGui::MenuItem(szNames[i], nullptr, fontPreviewSize == i)) fontPreviewSize = i;
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Orientation", hasText)) {
-            if (ImGui::MenuItem("Horizontal", nullptr, !doc.cur().text.vertical)) {
-                typeRememberDiscrete("Type Orientation");
-                doc.cur().text.vertical = false;
-                renderFill(doc, doc.cur()); changed();
-            }
-            if (ImGui::MenuItem("Vertical", nullptr, doc.cur().text.vertical)) {
-                typeRememberDiscrete("Type Orientation");
-                doc.cur().text.vertical = true;
-                renderFill(doc, doc.cur()); changed();
-            }
+        if (ImGui::BeginMenu("Language Options")) {
+            const char* lgNames[] = {"Default Features", "East Asian Features", "Middle Eastern Features"};
+            for (int i = 0; i < 3; ++i)
+                if (ImGui::MenuItem(lgNames[i], nullptr, typeLangOption == i)) typeLangOption = i;
             ImGui::EndMenu();
         }
-        if (ImGui::MenuItem("Character and Paragraph Panels", nullptr, showTypePanels)) showTypePanels = !showTypePanels;
+        if (item("Update All Text Layers")) {
+            remember("Update All Text Layers");
+            int n = MenuType::updateAllTextLayers(doc);
+            if (n > 0) { changed(); say("Updated " + std::to_string(n) + " text layer(s)"); }
+            else { hist.doUndo(doc); say("No text layers in document"); }
+        }
+        if (item("Replace All Missing Fonts")) {
+            remember("Replace All Missing Fonts");
+            int n = MenuType::replaceMissingFonts(doc, defaultFont());
+            if (n > 0) { changed(); say("Replaced missing fonts on " + std::to_string(n) + " layer(s)"); }
+            else { hist.doUndo(doc); say("No missing fonts found"); }
+        }
+        if (item("Resolve Missing Fonts...")) resolveFontsDlgAsk = true;
+        ImGui::Separator();
+        if (item("Paste Lorem Ipsum")) {
+            remember("Paste Lorem Ipsum");
+            float fgF[3] = {fg[0] / 255.0f, fg[1] / 255.0f, fg[2] / 255.0f};
+            MenuType::pasteLoremIpsum(doc, fgF, false);
+            changed();
+        }
+        if (item("Load Default Type Styles", nullptr, hasText)) {
+            if (!hasSavedTypeDefault && !prefs.empty()) {
+                hasSavedTypeDefault = MenuType::loadDefaultTypeStyle(savedTypeDefault, prefs + "/type_defaults.txt");
+            }
+            if (hasSavedTypeDefault) {
+                remember("Load Default Type Styles");
+                MenuType::applyTypeStyle(doc.cur().text, savedTypeDefault);
+                renderFill(doc, doc.cur());
+                changed();
+            } else say("No default type styles saved yet");
+        }
+        if (item("Save Default Type Styles", nullptr, hasText)) {
+            savedTypeDefault = MenuType::captureTypeStyle(doc.cur().text);
+            hasSavedTypeDefault = true;
+            if (!prefs.empty()) MenuType::saveDefaultTypeStyle(savedTypeDefault, prefs + "/type_defaults.txt");
+            say("Saved default type styles");
+        }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Select", !noDoc)) {
@@ -15702,6 +15847,7 @@ void frame() {
     drawEditDialogs();
     drawImageDialogs();
     drawLayerDialogs();
+    drawTypeDialogs();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -17967,6 +18113,38 @@ void script(const std::string& what) {
         copyCssText = MenuLayer::copyCssForLayers(doc, {1, doc.active});
         copyCssDlgAsk = true;
         fprintf(stderr, "layer: layers=%zu fxCreated=%d cssLen=%zu\n", doc.layers.size(), fxMade, copyCssText.size());
+    }
+    if (what == "type") {
+        // Type menu verification: Heading converted to Shape (with stroke), Paragraph Lorem Ipsum box,
+        // Work Path traced from heading, and Resolve Missing Fonts check.
+        Doc d = newDoc(560, 420, true);
+        for (int y = 0; y < d.h; ++y)
+            for (int x = 0; x < d.w; ++x) {
+                uint8_t* p = d.layers[0].img.at(x, y);
+                p[0] = 28; p[1] = 32; p[2] = 38; p[3] = 255;
+            }
+        Text head; head.str = "CHIMERA TYPE"; head.font = defaultFont(); head.size = 54.0f; head.x = 40; head.y = 32;
+        Fill hf; hf.kind = FILL_SOLID; hf.colour[0] = 0.0f; hf.colour[1] = 0.482f; hf.colour[2] = 0.718f;
+        addTextLayer(d, head, hf);
+        int wpSub = MenuType::createWorkPathFromText(d, d.active, 0.8);
+        bool toShape = MenuType::convertTextToShape(d, d.active, 0.8);
+        if (toShape) {
+            d.cur().shape.strokeOn = true;
+            d.cur().shape.strokeWidth = 2.0f;
+            d.cur().shape.stroke[0] = 0.9f; d.cur().shape.stroke[1] = 0.95f; d.cur().shape.stroke[2] = 1.0f;
+            renderFill(d, d.cur());
+        }
+        float whiteCol[3] = {0.92f, 0.94f, 0.96f};
+        MenuType::pasteLoremIpsum(d, whiteCol, true);
+        d.cur().text.x = 40.0f; d.cur().text.y = 130.0f;
+        d.cur().text.boxWidth = 480.0f; d.cur().text.boxHeight = 250.0f;
+        d.cur().text.size = 18.0f;
+        renderFill(d, d.cur());
+
+        doc = std::move(d);
+        fresh(); changed(); fitNext = true;
+        showTypePanels = true;
+        fprintf(stderr, "type: workPathSubpaths=%d toShape=%d layers=%zu\n", wpSub, toShape ? 1 : 0, doc.layers.size());
     }
 }
 

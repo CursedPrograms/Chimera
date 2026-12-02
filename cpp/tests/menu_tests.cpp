@@ -9,6 +9,7 @@
 #include "menu_edit.h"
 #include "menu_image.h"
 #include "menu_layer.h"
+#include "menu_type.h"
 #include "util.h"
 #include <algorithm>
 #include <cmath>
@@ -755,6 +756,49 @@ static bool testLayerAlignDistributeArrangeAndMatting() {
     return true;
 }
 
+// 14. Type: Create Work Path, Convert to Shape, Point<->Paragraph, Lorem Ipsum, Missing Fonts & Defaults
+// after PhotoCraft (crates/engine/src/cmd/type_extra_cmds.rs)
+static bool testTypeWorkPathShapeParagraphLoremAndFonts() {
+    Doc d = newDoc(220, 120, false);
+    Text tx; tx.str = "Hi"; tx.font = defaultFont(); tx.size = 42.0f; tx.x = 20; tx.y = 20;
+    Fill fl; fl.kind = FILL_SOLID; fl.colour[0] = 0.0f; fl.colour[1] = 0.48f; fl.colour[2] = 0.72f;
+    addTextLayer(d, tx, fl);
+
+    // Point <-> Paragraph conversion
+    if (!MenuType::convertToParagraphText(d, d.active) || d.cur().text.boxWidth <= 0.0f) return false;
+    if (!MenuType::convertToPointText(d, d.active) || d.cur().text.boxWidth != 0.0f) return false;
+
+    // Create Work Path & Convert to Shape
+    int wp = MenuType::createWorkPathFromText(d, d.active, 1.0);
+    if (wp <= 0 || d.workPath.empty()) return false;
+    if (!MenuType::convertTextToShape(d, d.active, 1.0)) return false;
+    if (d.cur().isText() || !d.cur().isShape() || d.cur().shape.kind != SHAPE_PATH) return false;
+
+    // Paste Lorem Ipsum creates a new paragraph box when active layer is not text
+    float white[3] = {1, 1, 1};
+    if (!MenuType::pasteLoremIpsum(d, white, false)) return false;
+    if (!d.cur().isText() || d.cur().text.boxWidth <= 0.0f || d.cur().text.str.find("Lorem ipsum") == std::string::npos) return false;
+
+    // Update All Text Layers & Missing Fonts detection + replacement
+    d.cur().text.font = "C:/nonexistent/MissingDisplayFont.ttf";
+    auto missing = MenuType::findMissingFonts(d);
+    if (missing.size() != 1 || missing[0] != "C:/nonexistent/MissingDisplayFont.ttf") return false;
+    if (MenuType::replaceMissingFonts(d, defaultFont()) != 1) return false;
+    if (!MenuType::findMissingFonts(d).empty()) return false;
+    if (MenuType::updateAllTextLayers(d) != 1) return false;
+
+    // Default Type Style save/load round-trip
+    MenuType::DefaultTypeStyle def = MenuType::captureTypeStyle(d.cur().text);
+    def.size = 33.5f; def.tracking = 40.0f; def.align = 1;
+    std::string p = (std::filesystem::temp_directory_path() / "chimera_type_defaults_test.txt").string();
+    if (!MenuType::saveDefaultTypeStyle(def, p)) return false;
+    MenuType::DefaultTypeStyle loaded;
+    if (!MenuType::loadDefaultTypeStyle(loaded, p)) return false;
+    std::error_code ec; std::filesystem::remove(p, ec);
+    if (std::abs(loaded.size - 33.5f) > 0.01f || std::abs(loaded.tracking - 40.0f) > 0.01f || loaded.align != 1) return false;
+    return true;
+}
+
 } // namespace
 
 int runMenuSelfTests(int& totalOut) {
@@ -773,6 +817,7 @@ int runMenuSelfTests(int& totalOut) {
         {"Image: Trim, Reveal All, Rotate, Duplicate, Apply Image, Calculations, Variables, Trap & Analysis", testImageCanvasChannelVariablesTrapAndAnalysis},
         {"Layer: Copy CSS, Create Layer from Style, Mask From Transparency, Vector Mask & Combine Shapes", testLayerCssStyleMaskSmartAndCombine},
         {"Layer: Align, Distribute, Link, Reverse, Delete Hidden, Slice & Matting (Defringe/Decontaminate)", testLayerAlignDistributeArrangeAndMatting},
+        {"Type: Work Path, Convert to Shape, Point<->Paragraph, Lorem Ipsum, Missing Fonts & Defaults", testTypeWorkPathShapeParagraphLoremAndFonts},
     };
     int failed = 0;
     for (const Test& t : tests) {
