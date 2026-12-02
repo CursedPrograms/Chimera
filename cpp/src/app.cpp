@@ -34,6 +34,7 @@
 #include "menu_select.h"
 #include "menu_view.h"
 #include "panels_window.h"
+#include "tools_parity.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -245,6 +246,52 @@ static void resetArtboardTool() {
     artboardCustomColor[0] = artboardCustomColor[1] = artboardCustomColor[2] = 1.0f;
     artboardAutoNest = artboardAutoSizeCanvas = artboardKeepRelPos = artboardShrinkwrapOnSave = true;
 }
+
+// ---- Tools parity options state (after PhotoCraft crates/ui-egui/src/state.rs ToolOptions & panels/options_bar.rs)
+static bool moveAutoSelect = false, moveAutoSelectGroup = false, moveShowTransform = false;
+static bool selAntiAlias = true;
+static int marqueeStyle = ToolsParity::MARQUEE_NORMAL;
+static float marqueeFixedW = 1.0f, marqueeFixedH = 1.0f;
+static int eyedropperSize = 1;                   // 1, 3, 5, 11, 31, 51, 101
+static int eyedropperSample = ToolsParity::SAMPLE_ALL;
+static bool eyedropperRing = true;
+static uint8_t eyedropperBeforeFg[3] = {0, 0, 0};
+static int brushBlendMode = BM_Normal, pencilBlendMode = BM_Normal;
+static float brushFlow = 1.0f, brushSmoothing = 0.0f;
+static float pencilSmoothing = 0.0f;
+static bool pencilAutoErase = false, pencilAutoErasing = false;
+static int eraserMode = ToolsParity::ERASER_BRUSH;
+static float eraserFlow = 1.0f, eraserSmoothing = 0.0f;
+static bool eraserToHistory = false, eraserActiveHistory = false;
+static float magicEraserOpacity = 1.0f;
+static int symMode = ToolsParity::SYM_OFF, symRadialCount = 6;
+static std::vector<Stroke> symStrokes;
+static bool bucketFillPattern = false;
+static int bucketBlendMode = BM_Normal;
+static bool gradClassic = true, gradDither = true;
+static int gradBlendMode = BM_Normal;
+static int rtBlendMode = BM_Normal, rtSmudgeMode = BM_Normal, rtSampleLayer = 2;
+static float rtFlow = 1.0f, patScalePct = 100.0f, patAngleDeg = 0.0f, artTolerance = 0.0f;
+static bool rtProtectDetail = false, rtFingerPainting = false, rtProtectTones = true, rtVibrance = false;
+static int bgEraserSampling = 1, bgEraserLimits = 0;
+static bool bgEraserProtectFg = false;
+static int crSampling = 1, crLimits = 0;
+static bool crAntiAlias = true;
+static bool patAligned = true, patImpressionist = false;
+static int mixerCombo = 0;
+static bool mixerLoadAfter = true, mixerCleanAfter = false;
+static int spotHealType = 0, patchModeOpt = 0, patchStructure = 4, patchColor = 4;
+static bool removeNewLayer = false, removeAfterStroke = true, patchContentAware = false;
+static int camModeOpt = 0, camStructure = 4, camColor = 4;
+static bool camTransformOnDrop = false, quickEnhanceEdge = false, objectFinderOpt = true;
+static bool zoomToolIn = true, zoomResizeWindow = false, zoomScrubby = true, handScrollAll = false;
+static float zoomScrubStart = 1.0f, zoomScrubStartX = 0.0f;
+static bool rulerUseScale = false;
+static int countMarkerSize = 4, countLabelSize = 12;
+static char noteAuthorBuf[64] = "";
+static float noteColorOpt[3] = {1.0f, 0.90f, 0.25f};
+static void resetCurrentToolOptions();
+static void resetAllToolOptions();
 // Keep multi-selection contiguous when Shift-clicking because groups own a range in the flat stack.
 static void selectLayer(int index) {
     layerSelection.erase(std::remove_if(layerSelection.begin(), layerSelection.end(), [](int i) { return i < 0 || i >= (int)doc.layers.size(); }), layerSelection.end());
@@ -317,6 +364,39 @@ static bool pathRenameOpen = false;
 static char pathRenameText[256] = "";
 static std::string pathRenameSource;
 static int tolerance = 32; static bool contiguous = true, sampleAll = false; static float bucketOpacity = 1.0f;
+static void resetCurrentToolOptions() {
+    switch (tool) {
+    case T_MOVE: moveAutoSelect = false; moveAutoSelectGroup = false; moveShowTransform = false; break;
+    case T_ARTBOARD: resetArtboardTool(); break;
+    case T_RECT: case T_ELLIPSE: case T_ROW: case T_COL:
+        selMode = SEL_NEW; selFeather = 0; selAntiAlias = true;
+        marqueeStyle = ToolsParity::MARQUEE_NORMAL; marqueeFixedW = 1.0f; marqueeFixedH = 1.0f;
+        break;
+    case T_LASSO: case T_POLY: case T_MAGNETIC:
+        selMode = SEL_NEW; selFeather = 0; selAntiAlias = true;
+        magneticWidth = 10; magneticContrast = 10; magneticFrequency = 57;
+        break;
+    case T_WAND: selMode = SEL_NEW; tolerance = 32; selAntiAlias = true; contiguous = true; sampleAll = false; break;
+    case T_QUICK: quickSize = 30; sampleAll = false; quickEnhanceEdge = false; break;
+    case T_OBJECT: selMode = SEL_NEW; sampleAll = false; objectFinderOpt = true; break;
+    case T_DROPPER: eyedropperSize = 1; eyedropperSample = ToolsParity::SAMPLE_ALL; eyedropperRing = true; break;
+    case T_BRUSH: brushSize = 40; brushHard = 0.8f; brushOpacity = 1.0f; brushFlow = 1.0f; brushSmoothing = 0.0f; brushBlendMode = BM_Normal; symMode = ToolsParity::SYM_OFF; break;
+    case T_PENCIL: pencilSize = 4; pencilOpacity = 1.0f; pencilSmoothing = 0.0f; pencilBlendMode = BM_Normal; pencilAutoErase = false; symMode = ToolsParity::SYM_OFF; break;
+    case T_ERASER: eraserSize = 40; eraserHard = 0.8f; eraserOpacity = 1.0f; eraserFlow = 1.0f; eraserSmoothing = 0.0f; eraserMode = ToolsParity::ERASER_BRUSH; eraserToHistory = false; symMode = ToolsParity::SYM_OFF; break;
+    case T_MAGIC_ERASER: tolerance = 32; selAntiAlias = true; contiguous = true; sampleAll = false; magicEraserOpacity = 1.0f; break;
+    case T_BUCKET: bucketFillPattern = false; bucketBlendMode = BM_Normal; bucketOpacity = 1.0f; tolerance = 32; selAntiAlias = true; contiguous = true; sampleAll = false; break;
+    case T_GRADIENT: gradClassic = true; gradToolStyle = GRAD_LINEAR; gradBlendMode = BM_Normal; gradToolOpacity = 1.0f; gradToolReverse = false; gradDither = true; break;
+    case T_ZOOM: zoomToolIn = true; zoomResizeWindow = false; zoomScrubby = true; break;
+    case T_HAND: handScrollAll = false; break;
+    default: break;
+    }
+}
+static void resetAllToolOptions() {
+    const int saved = tool;
+    for (int t = 0; t < T_COUNT; ++t) { tool = t; resetCurrentToolOptions(); }
+    tool = saved;
+    resetArtboardTool();
+}
 
 // view: canvas pixel (x, y) is at screen origin + (x, y) * zoom
 static float zoom = 1.0f, viewRotation = 0.0f; static ImVec2 origin(0, 0); static ImVec2 canvasPos, canvasSize; static bool fitNext = true;
@@ -7037,10 +7117,13 @@ static void finishShape(std::vector<uint8_t> shape, int mode, const char* what) 
     selChanged();
 }
 
+// after PhotoCraft (crates/ui-egui/src/tools/eyedropper_ui.rs & sample_cmds.rs):
+// N×N sample averaging + layer source filtering + mask grayscale sampling
 static void pickColour(ImVec2 c, bool toBg) {
-    const int x = (int)c.x, y = (int)c.y;
-    if (x < 0 || y < 0 || x >= doc.w || y >= doc.h) return;
-    memcpy(toBg ? bgc : fg, view.at(x, y), 3);
+    uint8_t sampledRgb[3];
+    if (ToolsParity::sampleColorAt(doc, (double)c.x, (double)c.y, eyedropperSize, eyedropperSample, doc.editMask, (double)zoom, sampledRgb)) {
+        memcpy(toBg ? bgc : fg, sampledRgb, 3);
+    }
 }
 
 static uint8_t* brushColour() { return fg; }
@@ -7060,7 +7143,19 @@ static RetouchOpts retouchOpts(int mode) {
     const int slot = o.mode == RT_SPONGE_DESAT ? RT_SPONGE_SAT : o.mode;
     o.strength = rtStrength[slot]; o.range = rtRange; o.srcDX = cloneDX; o.srcDY = cloneDY; o.tolerance = rtStrength[RT_BG_ERASE];
     if (o.mode == RT_REPLACE) o.tolerance = replaceTol;
-    o.fg = fg; o.replaceMode = replaceMode; o.wet = mixWet; o.load = mixLoad; o.mix = mixMix; o.artStyle = artStyle; o.artArea = artArea;
+    o.fg = fg; o.bg = bgc; o.replaceMode = replaceMode; o.wet = mixWet; o.load = mixLoad; o.mix = mixMix;
+    o.artStyle = artStyle; o.artArea = artArea; o.artTolerance = artTolerance;
+    o.blendMode = (o.mode == RT_SMUDGE) ? rtSmudgeMode : rtBlendMode;
+    o.flow = rtFlow;
+    o.protectDetail = rtProtectDetail;
+    o.fingerPainting = rtFingerPainting;
+    o.protectTones = rtProtectTones;
+    o.vibrance = rtVibrance;
+    o.bgSampling = (o.mode == RT_REPLACE) ? crSampling : bgEraserSampling;
+    o.limits = (o.mode == RT_REPLACE) ? crLimits : bgEraserLimits;
+    o.protectFg = bgEraserProtectFg;
+    o.patScale = patScalePct / 100.0f;
+    o.patAngle = patAngleDeg;
     if (o.mode == RT_PATTERN) {
         ensureBuiltinPatterns();
         patternPick = std::clamp(patternPick, 0, (int)patterns.size() - 1);
@@ -10956,6 +11051,58 @@ static bool insideSel(ImVec2 c) {
 }
 static bool cropTurnCursorActive = false;
 static ImVec2 cropTurnCursorPos(0, 0), cropTurnCursorToward(0, 0);
+static int activeRetouchMode = RT_BLUR;
+static bool zoomDidScrub = false;
+static void paintSymStroke(int toolKind, float x, float y, bool first) {
+    const auto pts = ToolsParity::symmetryPoints(x, y, doc.w * 0.5f, doc.h * 0.5f, symMode, symRadialCount);
+    if (first) {
+        symStrokes.clear();
+        symStrokes.resize(pts.size());
+        for (auto& st : symStrokes) strokeBegin(doc, st);
+    }
+    const size_t n = std::min(pts.size(), symStrokes.size());
+    Rect dirty;
+    for (size_t i = 0; i < n; ++i) {
+        const float px = pts[i].first, py = pts[i].second;
+        Rect r;
+        if (toolKind == T_BRUSH) {
+            r = ToolsParity::strokeToEx(doc, symStrokes[i], px, py, brushSize, brushHard, brushOpacity, brushFlow,
+                                        brushBlendMode, brushColour(), false, false, first);
+        } else if (toolKind == T_PENCIL) {
+            const uint8_t* col = pencilAutoErasing ? bgc : brushColour();
+            if (pencilBlendMode == BM_Normal)
+                r = pencilTo(doc, symStrokes[i], px, py, pencilSize, pencilOpacity, col, false, first);
+            else
+                r = ToolsParity::strokeToEx(doc, symStrokes[i], px, py, pencilSize, 1.0f, pencilOpacity, 1.0f,
+                                            pencilBlendMode, col, false, false, first);
+        } else if (toolKind == T_ERASER) {
+            if (eraserActiveHistory) {
+                RetouchOpts ho = retouchOpts(RT_HISTORY);
+                ho.strength = eraserOpacity;
+                ho.flow = eraserFlow;
+                ho.blendMode = BM_Normal;
+                const float sz = (eraserMode == ToolsParity::ERASER_BLOCK) ? ToolsParity::eraserBlockSize(zoom) : eraserSize;
+                const float hd = (eraserMode == ToolsParity::ERASER_BRUSH) ? eraserHard : 1.0f;
+                r = retouchTo(doc, symStrokes[i], px, py, sz, hd, ho, first);
+            } else if (eraserMode == ToolsParity::ERASER_PENCIL) {
+                r = pencilTo(doc, symStrokes[i], px, py, eraserSize, eraserOpacity, brushColour(), true, first);
+            } else if (eraserMode == ToolsParity::ERASER_BLOCK) {
+                r = ToolsParity::strokeToEx(doc, symStrokes[i], px, py, ToolsParity::eraserBlockSize(zoom), 1.0f, eraserOpacity, 1.0f,
+                                            BM_Normal, brushColour(), true, true, first);
+            } else {
+                r = ToolsParity::strokeToEx(doc, symStrokes[i], px, py, eraserSize, eraserHard, eraserOpacity, eraserFlow,
+                                            BM_Normal, brushColour(), true, false, first);
+            }
+        }
+        if (!r.empty()) dirty = dirty.empty() ? r : dirty.unite(r);
+    }
+    if (!dirty.empty()) changed(dirty);
+}
+static void endSymStrokes() {
+    for (auto& st : symStrokes) strokeEnd(st);
+    symStrokes.clear();
+}
+
 static void canvasInput() {
     ImGuiIO& io = ImGui::GetIO();
     BezierPath& activePath = penTargetPath();
@@ -11077,14 +11224,33 @@ static void canvasInput() {
                 moveEditTextAt(c);dragging=false;break;
             }
             if (textHit >= 0) selectLayer(textHit);
+            else if (moveAutoSelect) {
+                int hitGid = 0;
+                const int hit = ToolsParity::autoSelectLayerAt(doc, (int)std::floor(c.x), (int)std::floor(c.y), moveAutoSelectGroup, hitGid);
+                if (hit >= 0) {
+                    selectLayer(hit);
+                    if (moveAutoSelectGroup && hitGid > 0) activeGroupId = hitGid;
+                }
+            }
             if (groupLocked(doc, doc.cur().groupId)) { say("This layer is locked by its group"); dragging = false; break; }
             remember("Move");
             if (doc.cur().isText()) {
                 moveTextLayer = true; moveTextStartX = doc.cur().text.x; moveTextStartY = doc.cur().text.y;
                 moveStartX = (int)std::lround(moveTextStartX); moveStartY = (int)std::lround(moveTextStartY); moveGroupId = 0;
-            } else { moveStartX = doc.cur().x; moveStartY = doc.cur().y; moveGroupId = doc.cur().groupId; }
+            } else { moveStartX = doc.cur().x; moveStartY = doc.cur().y; moveGroupId = (moveAutoSelectGroup && activeGroupId > 0) ? activeGroupId : doc.cur().groupId; }
             break;
         }
+        case T_RECT: case T_ELLIPSE:
+            if (marqueeStyle == ToolsParity::MARQUEE_FIXED_SIZE) {
+                const Rect mr = ToolsParity::computeMarqueeRect(c.x, c.y, c.x, c.y, marqueeStyle, marqueeFixedW, marqueeFixedH, io.KeyShift, io.KeyAlt);
+                if (!mr.empty()) {
+                    finishShape(t == T_RECT ? shapeRect(doc, mr.x0, mr.y0, mr.x1, mr.y1)
+                                            : shapeEllipse(doc, mr.x0, mr.y0, mr.x1, mr.y1),
+                                modeFromKeys(), t == T_RECT ? "Rectangle Select" : "Ellipse Select");
+                }
+                dragging = false;
+            }
+            break;
         case T_LASSO: lasso = {c.x, c.y}; break;
         case T_MAGNETIC:
             magneticClick({c.x, c.y}, ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left));
@@ -11099,11 +11265,34 @@ static void canvasInput() {
             break;
         case T_WAND: finishShape(shapeWand(doc, (int)c.x, (int)c.y, tolerance, contiguous, sampleAll), modeFromKeys(), "Magic Wand"); dragging = false; break;
         case T_BUCKET:
-            if (c.x >= 0 && c.y >= 0 && c.x < doc.w && c.y < doc.h) { remember("Paint Bucket"); bucketFill(doc, (int)c.x, (int)c.y, fg, tolerance, contiguous, sampleAll, bucketOpacity); changed(); }
+            if (c.x >= 0 && c.y >= 0 && c.x < doc.w && c.y < doc.h) {
+                remember("Paint Bucket");
+                const Image* pat = nullptr;
+                if (bucketFillPattern) {
+                    ensureBuiltinPatterns();
+                    patternPick = std::clamp(patternPick, 0, (int)patterns.size() - 1);
+                    pat = &patterns[patternPick].second;
+                }
+                ToolsParity::bucketFillEx(doc, (int)c.x, (int)c.y, fg, pat, tolerance, contiguous, sampleAll, selAntiAlias, bucketOpacity, bucketBlendMode);
+                changed();
+            }
             dragging = false;
             break;
-        case T_DROPPER: pickColour(c, io.KeyAlt); dragging = true; break;
-        case T_ZOOM: zoomAt(zoom * (io.KeyAlt ? 1 / 1.5f : 1.5f), m); dragging = false; break;
+        case T_DROPPER:
+            memcpy(eyedropperBeforeFg, io.KeyAlt ? bgc : fg, 3);
+            pickColour(c, io.KeyAlt);
+            dragging = true;
+            break;
+        case T_ZOOM:
+            zoomScrubStart = zoom;
+            zoomScrubStartX = m.x;
+            zoomDidScrub = false;
+            if (!zoomScrubby) {
+                const bool zoomIn = io.KeyAlt ? !zoomToolIn : zoomToolIn;
+                zoomAt(zoom * (zoomIn ? 1.5f : 1.0f / 1.5f), m);
+                dragging = false;
+            }
+            break;
         case T_ROW: case T_COL: {
             const int y = std::clamp((int)c.y, 0, doc.h - 1), x = std::clamp((int)c.x, 0, doc.w - 1);
             finishShape(t == T_ROW ? shapeRect(doc, 0, y, doc.w, y + 1) : shapeRect(doc, x, 0, x + 1, doc.h), modeFromKeys(), t == T_ROW ? "Single Row" : "Single Column");
@@ -11172,22 +11361,29 @@ static void canvasInput() {
             if (redEye(doc, (int)c.x, (int)c.y, pupilSize, redDarken)) changed(); else { hist.doUndo(doc); say("No red pupil there: click in the middle of the eye"); }
             dragging = false; break;
         case T_MAGIC_ERASER:
-            if (c.x >= 0 && c.y >= 0 && c.x < doc.w && c.y < doc.h) { remember("Magic Eraser"); magicErase(doc, (int)c.x, (int)c.y, tolerance, contiguous, sampleAll, 1.0f); changed(); }
+            if (c.x >= 0 && c.y >= 0 && c.x < doc.w && c.y < doc.h) {
+                remember("Magic Eraser");
+                magicErase(doc, (int)c.x, (int)c.y, tolerance, contiguous, sampleAll, magicEraserOpacity);
+                changed();
+            }
             dragging = false; break;
         case T_PENCIL:
             if (io.KeyAlt) { pickColour(c, false); dragging = false; break; }
             if (!doc.cur().visible) { say("The layer is hidden: show it to paint"); dragging = false; break; }
-            remember("Pencil"); strokeBegin(doc, stroke);
-            changed(pencilTo(doc, stroke, c.x, c.y, pencilSize, pencilOpacity, brushColour(), false, true));
+            pencilAutoErasing = pencilAutoErase && !doc.editMask &&
+                                ToolsParity::shouldPencilAutoErase(doc, (int)std::floor(c.x), (int)std::floor(c.y), fg);
+            remember("Pencil");
+            paintSymStroke(T_PENCIL, c.x, c.y, true);
             break;
         case T_RETOUCH: {
-            const int mode = retouchMode();
-            if (mode == RT_CLONE && io.KeyAlt) { cloneSet = true; cloneHaveOffset = false; cloneSrcX = c.x; cloneSrcY = c.y; say("Clone source set: paint to copy from it"); dragging = false; break; }
-            if (mode == RT_CLONE && !cloneSet) { say("Alt+click where to copy from first"); dragging = false; break; }
+            const int baseMode = retouchMode();
+            if (baseMode == RT_CLONE && io.KeyAlt) { cloneSet = true; cloneHaveOffset = false; cloneSrcX = c.x; cloneSrcY = c.y; say("Clone source set: paint to copy from it"); dragging = false; break; }
+            if (baseMode == RT_CLONE && !cloneSet) { say("Alt+click where to copy from first"); dragging = false; break; }
             if (doc.cur().isAdjust() || doc.cur().isFill() || doc.editMask) { say("Retouching works on a layer's pixels"); dragging = false; break; }
-            if (mode == RT_CLONE && (!cloneAligned || !cloneHaveOffset)) { cloneDX = cloneSrcX - c.x; cloneDY = cloneSrcY - c.y; cloneHaveOffset = true; }
+            activeRetouchMode = ToolsParity::altFlippedRetouch(baseMode, io.KeyAlt);
+            if (activeRetouchMode == RT_CLONE && (!cloneAligned || !cloneHaveOffset)) { cloneDX = cloneSrcX - c.x; cloneDY = cloneSrcY - c.y; cloneHaveOffset = true; }
             remember(Toolbar::label(Toolbar::current())); strokeBegin(doc, stroke);
-            changed(retouchTo(doc, stroke, c.x, c.y, rtSize, rtHard, retouchOpts(), true));
+            changed(retouchTo(doc, stroke, c.x, c.y, rtSize, rtHard, retouchOpts(activeRetouchMode), true));
             break;
         }
         case T_PEN: {
@@ -11474,9 +11670,9 @@ static void canvasInput() {
         case T_BRUSH: case T_ERASER:
             if (io.KeyAlt && t == T_BRUSH) { pickColour(c, false); dragging = false; break; }
             if (!doc.cur().visible) { say("The layer is hidden: show it to paint"); dragging = false; break; }
-            remember(t == T_BRUSH ? "Brush" : "Eraser");
-            strokeBegin(doc, stroke);
-            changed(strokeTo(doc, stroke, c.x, c.y, t == T_BRUSH ? brushSize : eraserSize, t == T_BRUSH ? brushHard : eraserHard, t == T_BRUSH ? brushOpacity : eraserOpacity, brushColour(), t == T_ERASER, true));
+            eraserActiveHistory = (t == T_ERASER) && ToolsParity::shouldEraseToHistory(eraserToHistory, io.KeyAlt) && !doc.editMask;
+            remember(t == T_BRUSH ? "Brush" : (eraserActiveHistory ? "Erase to History" : "Eraser"));
+            paintSymStroke(t, c.x, c.y, true);
             break;
         default: break;
         }
@@ -11517,6 +11713,13 @@ static void canvasInput() {
         case T_ARTBOARD: break;   // the overlay previews the board; it changes when the drag ends
         case T_LASSO: if (std::hypot(c.x - lasso[lasso.size() - 2], c.y - lasso.back()) * zoom > 2) { lasso.push_back(c.x); lasso.push_back(c.y); } break;
         case T_DROPPER: pickColour(c, io.KeyAlt); break;
+        case T_ZOOM:
+            if (zoomScrubby && std::fabs(m.x - zoomScrubStartX) >= 3.0f) {
+                zoomDidScrub = true;
+                zoomAt(ToolsParity::computeScrubbyZoom(zoomScrubStart, m.x - zoomScrubStartX),
+                       ImVec2(canvasPos.x + canvasSize.x * 0.5f, canvasPos.y + canvasSize.y * 0.5f));
+            }
+            break;
         case T_CROP: if(straightenLine)straightenEnd=c;else if(cropMoveImage)cropImageMoveTo(m);else cropDragTo(c, io.KeyShift, io.KeyAlt, io.KeyCtrl); break;
         case T_PCROP: {
             const Crop::Modifiers pmods{io.KeyShift, io.KeyAlt, io.KeyCtrl};
@@ -11536,8 +11739,8 @@ static void canvasInput() {
         case T_FRAME:
             break;
         case T_QUICK: if (std::hypot(c.x - quickPts[quickPts.size() - 2], c.y - quickPts.back()) * zoom > 3) { quickPts.push_back(c.x); quickPts.push_back(c.y); } break;
-        case T_PENCIL: if (stroke.on) changed(pencilTo(doc, stroke, c.x, c.y, pencilSize, pencilOpacity, brushColour(), false, false)); break;
-        case T_RETOUCH: if (stroke.on) changed(retouchTo(doc, stroke, c.x, c.y, rtSize, rtHard, retouchOpts(), false)); break;
+        case T_PENCIL: if (!symStrokes.empty()) paintSymStroke(T_PENCIL, c.x, c.y, false); break;
+        case T_RETOUCH: if (stroke.on) changed(retouchTo(doc, stroke, c.x, c.y, rtSize, rtHard, retouchOpts(activeRetouchMode), false)); break;
         case T_PEN: {
             if (penAnchorMarquee) { penAnchorMarqueeEnd = c; break; }
             if (typePathDragPart >= 0) { typePathDragTo(c); break; }
@@ -11592,9 +11795,10 @@ static void canvasInput() {
             break;
         }
         case T_MARK:
-            if (markMode() == MK_RULER) { doc.ruler[2] = c.x; doc.ruler[3] = c.y; if (io.KeyShift) {   // in 45-degree steps
-                const float dx = c.x - doc.ruler[0], dy = c.y - doc.ruler[1], l = std::hypot(dx, dy), a = std::round(std::atan2(dy, dx) / 0.785398f) * 0.785398f;
-                doc.ruler[2] = doc.ruler[0] + std::cos(a) * l; doc.ruler[3] = doc.ruler[1] + std::sin(a) * l; } }
+            if (markMode() == MK_RULER) {
+                const auto endPt = ToolsParity::constrainRuler45(doc.ruler[0], doc.ruler[1], c.x, c.y, io.KeyShift);
+                doc.ruler[2] = (float)endPt.first; doc.ruler[3] = (float)endPt.second;
+            }
             else if (markDrag >= 0) { auto& v = markList(markMode()); if (markDrag < (int)v.size()) { v[markDrag].x = std::clamp(c.x, 0.0f, (float)doc.w - 1); v[markDrag].y = std::clamp(c.y, 0.0f, (float)doc.h - 1); } }
             break;
         case T_HEAL:
@@ -11602,7 +11806,7 @@ static void canvasInput() {
             else if (healPts.size() >= 2 && std::hypot(c.x - healPts[healPts.size() - 2], c.y - healPts.back()) * zoom > 2) { healPts.push_back(c.x); healPts.push_back(c.y); }
             break;
         case T_BRUSH: case T_ERASER:
-            if (stroke.on) changed(strokeTo(doc, stroke, c.x, c.y, t == T_BRUSH ? brushSize : eraserSize, t == T_BRUSH ? brushHard : eraserHard, t == T_BRUSH ? brushOpacity : eraserOpacity, brushColour(), t == T_ERASER, false));
+            if (!symStrokes.empty()) paintSymStroke(t, c.x, c.y, false);
             break;
         default: break;
         }
@@ -11627,14 +11831,27 @@ static void canvasInput() {
             viewRotation = std::remainder(angle, 360.0f);
             break;
         }
+        case T_ZOOM:
+            if (!zoomDidScrub) {
+                const bool zoomIn = io.KeyAlt ? !zoomToolIn : zoomToolIn;
+                zoomAt(zoom * (zoomIn ? 1.5f : 1.0f / 1.5f), m);
+            }
+            zoomDidScrub = false;
+            break;
         case T_RECT: case T_ELLIPSE:
             if (std::fabs(c.x - dragStart.x) < 1 && std::fabs(c.y - dragStart.y) < 1) { if (modeFromKeys() == SEL_NEW) { remember("Deselect"); deselect(); } }
-            else finishShape(t == T_RECT ? shapeRect(doc, (int)std::lround(dragStart.x), (int)std::lround(dragStart.y), (int)std::lround(c.x), (int)std::lround(c.y))
-                                         : shapeEllipse(doc, (int)std::lround(dragStart.x), (int)std::lround(dragStart.y), (int)std::lround(c.x), (int)std::lround(c.y)),
-                             modeFromKeys(), t == T_RECT ? "Rectangle Select" : "Ellipse Select");
+            else {
+                const Rect mr = ToolsParity::computeMarqueeRect(dragStart.x, dragStart.y, c.x, c.y, marqueeStyle, marqueeFixedW, marqueeFixedH, io.KeyShift, io.KeyAlt);
+                if (!mr.empty()) {
+                    finishShape(t == T_RECT ? shapeRect(doc, mr.x0, mr.y0, mr.x1, mr.y1)
+                                            : shapeEllipse(doc, mr.x0, mr.y0, mr.x1, mr.y1),
+                                modeFromKeys(), t == T_RECT ? "Rectangle Select" : "Ellipse Select");
+                }
+            }
             break;
         case T_LASSO: if (lasso.size() >= 6) finishShape(shapePolygon(doc, lasso), modeFromKeys(), "Lasso"); lasso.clear(); break;
-        case T_BRUSH: case T_ERASER: case T_PENCIL: case T_RETOUCH: strokeEnd(stroke); break;
+        case T_BRUSH: case T_ERASER: case T_PENCIL: endSymStrokes(); pencilAutoErasing = false; eraserActiveHistory = false; break;
+        case T_RETOUCH: strokeEnd(stroke); break;
         case T_CROP:
             if(straightenLine){straightenCrop(straightenStart,c,straightenFit);straightenLine=false;if(straightenFit)straightenArmed=false;}
             else {
@@ -11781,8 +11998,28 @@ static void canvasInput() {
         case T_OBJECT: objectSelect(dragStart.x, dragStart.y, c.x, c.y); break;
         case T_GRADIENT:
             if (std::hypot(c.x - dragStart.x, c.y - dragStart.y) * zoom >= 3) {
-                if (doc.cur().isAdjust() || doc.cur().isFill()) { say("The Gradient tool paints a layer's pixels (or its mask)"); break; }
-                remember("Gradient"); gradientFill(doc, dragStart.x, dragStart.y, c.x, c.y, fg, bgc, gradToolStyle, gradToolReverse, gradToolOpacity); changed();
+                if (!gradClassic && !doc.editMask) {
+                    // after PhotoCraft (options_bar.rs GradientMode::Gradient): live Gradient Fill layer
+                    remember("Gradient Fill");
+                    Fill f;
+                    f.kind = FILL_GRADIENT;
+                    for (int k = 0; k < 3; ++k) { f.colour[k] = fg[k] / 255.0f; f.colour2[k] = bgc[k] / 255.0f; }
+                    f.style = gradToolStyle;
+                    f.reverse = gradToolReverse;
+                    f.angle = (float)(-std::atan2(c.y - dragStart.y, c.x - dragStart.x) * 57.29577951308232);
+                    const float dist = std::hypot(c.x - dragStart.x, c.y - dragStart.y);
+                    const float ref = std::max(1.0f, (float)std::max(doc.w, doc.h));
+                    f.scale = std::clamp(dist / ref, 0.1f, 10.0f);
+                    addFillLayer(doc, f);
+                    doc.cur().opacity = gradToolOpacity;
+                    doc.cur().blend = gradBlendMode;
+                    changed();
+                } else {
+                    if (doc.cur().isAdjust() || doc.cur().isFill()) { say("The Gradient tool paints a layer's pixels (or its mask)"); break; }
+                    remember("Gradient");
+                    ToolsParity::gradientFillEx(doc, dragStart.x, dragStart.y, c.x, c.y, fg, bgc, gradToolStyle, gradToolReverse, gradToolOpacity, gradBlendMode, gradDither);
+                    changed();
+                }
             }
             break;
         default: break;
@@ -11995,15 +12232,19 @@ static void drawCanvas() {
     // what's being drawn right now
     const ImGuiIO& io = ImGui::GetIO();
     if (dragging && (tool == T_RECT || tool == T_ELLIPSE)) {
-        const ImVec2 p0 = toScreen(dragStart.x, dragStart.y), p1 = toScreen(dragNow.x, dragNow.y);
-        if (tool == T_RECT) {
-            const ImVec2 q[4] = {p0, toScreen(dragNow.x, dragStart.y), p1, toScreen(dragStart.x, dragNow.y)};
-            dl->AddPolyline(q, 4, C_PINK, ImDrawFlags_Closed, 1.5f);
-        } else {
-            const float cx = (dragStart.x + dragNow.x) * 0.5f, cy = (dragStart.y + dragNow.y) * 0.5f;
-            std::vector<ImVec2> q; q.reserve(64);
-            for (int i = 0; i < 64; ++i) { const float a = i * 6.28318530718f / 64; q.push_back(toScreen(cx + (dragNow.x - dragStart.x) * 0.5f * std::cos(a), cy + (dragNow.y - dragStart.y) * 0.5f * std::sin(a))); }
-            dl->AddPolyline(q.data(), (int)q.size(), C_PINK, ImDrawFlags_Closed, 1.5f);
+        const Rect mr = ToolsParity::computeMarqueeRect(dragStart.x, dragStart.y, dragNow.x, dragNow.y, marqueeStyle, marqueeFixedW, marqueeFixedH, io.KeyShift, io.KeyAlt);
+        if (!mr.empty()) {
+            const float x0 = (float)mr.x0, y0 = (float)mr.y0, x1 = (float)mr.x1, y1 = (float)mr.y1;
+            if (tool == T_RECT) {
+                const ImVec2 q[4] = {toScreen(x0, y0), toScreen(x1, y0), toScreen(x1, y1), toScreen(x0, y1)};
+                dl->AddPolyline(q, 4, C_PINK, ImDrawFlags_Closed, 1.5f);
+            } else {
+                const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+                const float rx = (x1 - x0) * 0.5f, ry = (y1 - y0) * 0.5f;
+                std::vector<ImVec2> q; q.reserve(64);
+                for (int i = 0; i < 64; ++i) { const float a = i * 6.28318530718f / 64; q.push_back(toScreen(cx + rx * std::cos(a), cy + ry * std::sin(a))); }
+                dl->AddPolyline(q.data(), (int)q.size(), C_PINK, ImDrawFlags_Closed, 1.5f);
+            }
         }
     }
     auto path = [&](const std::vector<float>& v, bool toMouse) {
@@ -12561,12 +12802,73 @@ static void drawCanvas() {
         dl->AddLine(ImVec2(sp.x - 7, sp.y), ImVec2(sp.x + 7, sp.y), IM_COL32(255, 255, 255, 220), 1.5f);
         dl->AddLine(ImVec2(sp.x, sp.y - 7), ImVec2(sp.x, sp.y + 7), IM_COL32(255, 255, 255, 220), 1.5f);
     }
+    if ((tool == T_BRUSH || tool == T_ERASER || tool == T_PENCIL) && symMode != ToolsParity::SYM_OFF) {
+        // after PhotoCraft (crates/ui-egui/src/tools/symmetry_ui.rs): paint symmetry axes overlay
+        const float cx = doc.w * 0.5f, cy = doc.h * 0.5f;
+        const ImU32 symCol = IM_COL32(0, 123, 183, 190);
+        if (symMode == ToolsParity::SYM_VERTICAL || symMode == ToolsParity::SYM_DUAL_AXIS)
+            dl->AddLine(toScreen(cx, 0), toScreen(cx, (float)doc.h), symCol, 1.25f);
+        if (symMode == ToolsParity::SYM_HORIZONTAL || symMode == ToolsParity::SYM_DUAL_AXIS)
+            dl->AddLine(toScreen(0, cy), toScreen((float)doc.w, cy), symCol, 1.25f);
+        if (symMode == ToolsParity::SYM_DIAGONAL) {
+            const float rad = std::hypot(cx, cy);
+            dl->AddLine(toScreen(cx - rad, cy - rad), toScreen(cx + rad, cy + rad), symCol, 1.25f);
+        }
+        if (symMode == ToolsParity::SYM_RADIAL || symMode == ToolsParity::SYM_MANDALA) {
+            const int n = std::clamp(symRadialCount, 2, 12);
+            const float rad = std::hypot(cx, cy);
+            for (int i = 0; i < n; ++i) {
+                const float a = (float)(i * 6.28318530718 / n);
+                dl->AddLine(toScreen(cx, cy), toScreen(cx + std::cos(a) * rad, cy + std::sin(a) * rad), symCol, 1.0f);
+            }
+            dl->AddCircle(toScreen(cx, cy), 4.0f, symCol, 16, 1.25f);
+        }
+    }
+    if (tool == T_MOVE && moveShowTransform && !doc.layers.empty() && doc.active >= 0 && doc.active < (int)doc.layers.size()) {
+        // after PhotoCraft (crates/ui-egui/src/canvas/move_ui.rs): Show Transform Controls bounding box + 8 handles
+        const Rect b = MenuLayer::layerContentBounds(doc, doc.cur());
+        if (!b.empty()) {
+            const ImVec2 q[4] = {toScreen((float)b.x0, (float)b.y0), toScreen((float)b.x1, (float)b.y0),
+                                 toScreen((float)b.x1, (float)b.y1), toScreen((float)b.x0, (float)b.y1)};
+            dl->AddPolyline(q, 4, C_PINK, ImDrawFlags_Closed, 1.25f);
+            for (int i = 0; i < 4; ++i) {
+                const ImVec2 mid((q[i].x + q[(i + 1) % 4].x) * 0.5f, (q[i].y + q[(i + 1) % 4].y) * 0.5f);
+                const ImVec2 hs[2] = {q[i], mid};
+                for (const ImVec2& hpt : hs) {
+                    dl->AddRectFilled(ImVec2(hpt.x - 3.5f, hpt.y - 3.5f), ImVec2(hpt.x + 3.5f, hpt.y + 3.5f), IM_COL32(255, 255, 255, 255));
+                    dl->AddRect(ImVec2(hpt.x - 3.5f, hpt.y - 3.5f), ImVec2(hpt.x + 3.5f, hpt.y + 3.5f), C_PINK, 0, 0, 1.25f);
+                }
+            }
+        }
+    }
+    if (tool == T_DROPPER && dragging && eyedropperRing) {
+        // after PhotoCraft (crates/ui-egui/src/tools/eyedropper_ui.rs): sampling ring (top = new, bottom = previous)
+        const ImVec2 p = io.MousePos;
+        const float rOuter = 44.0f, rInner = 30.0f, rMid = (rOuter + rInner) * 0.5f, thick = rOuter - rInner;
+        const uint8_t* curCol = io.KeyAlt ? bgc : fg;
+        const ImU32 topCol = IM_COL32(curCol[0], curCol[1], curCol[2], 255);
+        const ImU32 botCol = IM_COL32(eyedropperBeforeFg[0], eyedropperBeforeFg[1], eyedropperBeforeFg[2], 255);
+        dl->PathClear();
+        dl->PathArcTo(p, rMid, 3.14159265f, 6.2831853f, 32);
+        dl->PathStroke(topCol, 0, thick);
+        dl->PathClear();
+        dl->PathArcTo(p, rMid, 0.0f, 3.14159265f, 32);
+        dl->PathStroke(botCol, 0, thick);
+        dl->AddCircle(p, rOuter + 1.0f, IM_COL32(128, 128, 128, 220), 48, 2.0f);
+        dl->AddCircle(p, rInner, IM_COL32(0, 0, 0, 180), 48, 1.0f);
+    }
     if ((tool == T_BRUSH || tool == T_ERASER || tool == T_PENCIL || tool == T_RETOUCH) && ImGui::IsWindowHovered()) {
-        const float r = (tool == T_BRUSH ? brushSize : tool == T_ERASER ? eraserSize : tool == T_PENCIL ? pencilSize : rtSize) * 0.5f * zoom;
-        const float h = (tool == T_BRUSH ? brushHard : tool == T_ERASER ? eraserHard : tool == T_PENCIL ? 1.0f : rtHard);
-        dl->AddCircle(io.MousePos, r, IM_COL32(255, 255, 255, 200), 48, 1.0f);
-        dl->AddCircle(io.MousePos, r + 1, IM_COL32(0, 0, 0, 160), 48, 1.0f);
-        if (h < 0.98f) dl->AddCircle(io.MousePos, std::max(1.0f, r * h), IM_COL32(255, 255, 255, 90), 48, 1.0f);   // the solid core
+        if (tool == T_ERASER && eraserMode == ToolsParity::ERASER_BLOCK) {
+            const float half = 8.0f;
+            dl->AddRect(ImVec2(io.MousePos.x - half, io.MousePos.y - half), ImVec2(io.MousePos.x + half, io.MousePos.y + half), IM_COL32(255, 255, 255, 220), 0, 0, 1.0f);
+            dl->AddRect(ImVec2(io.MousePos.x - half - 1, io.MousePos.y - half - 1), ImVec2(io.MousePos.x + half + 1, io.MousePos.y + half + 1), IM_COL32(0, 0, 0, 160), 0, 0, 1.0f);
+        } else {
+            const float r = (tool == T_BRUSH ? brushSize : tool == T_ERASER ? eraserSize : tool == T_PENCIL ? pencilSize : rtSize) * 0.5f * zoom;
+            const float h = (tool == T_BRUSH ? brushHard : tool == T_ERASER ? (eraserMode == ToolsParity::ERASER_PENCIL ? 1.0f : eraserHard) : tool == T_PENCIL ? 1.0f : rtHard);
+            dl->AddCircle(io.MousePos, r, IM_COL32(255, 255, 255, 200), 48, 1.0f);
+            dl->AddCircle(io.MousePos, r + 1, IM_COL32(0, 0, 0, 160), 48, 1.0f);
+            if (h < 0.98f) dl->AddCircle(io.MousePos, std::max(1.0f, r * h), IM_COL32(255, 255, 255, 90), 48, 1.0f);   // the solid core
+        }
     }
     if (pathTransform.active) {
         ImVec2 points[4];
@@ -14474,20 +14776,31 @@ static void optionsBar() {
         return;
     }
     ImGui::AlignTextToFramePadding();
-    {   // the tool: its icon and name
+    {   // the tool: its icon and name (right-click for Reset Tool / Reset All Tools, after PhotoCraft options_bar.rs)
         const ImVec2 at = ImGui::GetCursorScreenPos();
         Toolbar::icon(ImGui::GetWindowDrawList(), Toolbar::current(), at.x + 10, at.y + ImGui::GetFrameHeight() / 2, 18, C_PINK);
-        ImGui::Dummy(ImVec2(24, ImGui::GetFrameHeight())); ImGui::SameLine(0, 4);
+        ImGui::Dummy(ImVec2(24, ImGui::GetFrameHeight()));
+        if (ImGui::BeginPopupContextItem("##toolResetMenu")) {
+            if (ImGui::MenuItem("Reset Tool")) { resetCurrentToolOptions(); say("Tool options reset"); }
+            if (ImGui::MenuItem("Reset All Tools")) { resetAllToolOptions(); say("All tool options reset"); }
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine(0, 4);
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(col4(C_PINK), "%s", Toolbar::label(Toolbar::current()));
+        if (ImGui::BeginPopupContextItem("##toolResetMenuLbl")) {
+            if (ImGui::MenuItem("Reset Tool")) { resetCurrentToolOptions(); say("Tool options reset"); }
+            if (ImGui::MenuItem("Reset All Tools")) { resetAllToolOptions(); say("All tool options reset"); }
+            ImGui::EndPopup();
+        }
     }
     if (tool == T_NONE) {
         ImGui::SameLine(0, 18);
         ImGui::TextDisabled("Not in Chimera yet: it comes as PhotoCraft's tools are ported. Pick another tool to work on the picture.");
         return;
     }
-    ImGui::SameLine(0, 18);
-    ImGui::PushItemWidth(120);
+    ImGui::SameLine(0, 14);
+    ImGui::PushItemWidth(105);
     auto selModes = [&]() {
         const char* names[] = {"New", "Add", "Subtract", "Intersect"};
         for (int i = 0; i < 4; ++i) {
@@ -14497,90 +14810,300 @@ static void optionsBar() {
             if (ImGui::Button(names[i])) selMode = i;
             if (on) ImGui::PopStyleColor();
         }
-        ImGui::SameLine(0, 14);
-        ImGui::TextDisabled("Shift adds, Alt subtracts");
+    };
+    auto blendCombo = [&](const char* id, int& mode, float w = 108.0f) {
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Mode:"); ImGui::SameLine(0, 4);
+        ImGui::SetNextItemWidth(w);
+        if (ImGui::BeginCombo(id, blendName(mode))) {
+            for (int m = 0; m < BM_Count; ++m)
+                if (ImGui::Selectable(blendName(m), m == mode)) mode = m;
+            ImGui::EndCombo();
+        }
+    };
+    auto symmetryCombo = [&]() {
+        static const char* kSymNames[ToolsParity::SYM_COUNT] = {
+            "Symmetry: Off", "Vertical", "Horizontal", "Dual Axis", "Diagonal", "Radial", "Mandala"
+        };
+        ImGui::SetNextItemWidth(116);
+        ImGui::Combo("##symMode", &symMode, kSymNames, ToolsParity::SYM_COUNT);
+        if (symMode == ToolsParity::SYM_RADIAL || symMode == ToolsParity::SYM_MANDALA) {
+            ImGui::SameLine(0, 6);
+            ImGui::SetNextItemWidth(76);
+            sliderI("Axes", &symRadialCount, 2, 12);
+        }
+    };
+    auto sampleSizeCombo = [&](const char* id, int& sz) {
+        static const char* kSzNames[7] = {
+            "Point Sample", "3 by 3 Average", "5 by 5 Average", "11 by 11 Average",
+            "31 by 31 Average", "51 by 51 Average", "101 by 101 Average"
+        };
+        int idx = 0;
+        for (int i = 0; i < 7; ++i) if (ToolsParity::SAMPLE_SIZES[i] == sz) { idx = i; break; }
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Sample Size:"); ImGui::SameLine(0, 4);
+        ImGui::SetNextItemWidth(134);
+        if (ImGui::Combo(id, &idx, kSzNames, 7)) sz = ToolsParity::SAMPLE_SIZES[idx];
+    };
+    auto viewZoomButtons = [&]() {
+        if (ImGui::Button("100%")) {
+            zoomAt(1.0f, ImVec2(canvasPos.x + canvasSize.x * 0.5f, canvasPos.y + canvasSize.y * 0.5f));
+        }
+        ImGui::SameLine(0, 4);
+        if (ImGui::Button("Fit Screen")) {
+            zoom = ToolsParity::computeFitZoom(canvasSize.x, canvasSize.y, doc.w, doc.h);
+            origin = ImVec2((canvasSize.x - doc.w * zoom) * 0.5f, (canvasSize.y - doc.h * zoom) * 0.5f);
+        }
+        ImGui::SameLine(0, 4);
+        if (ImGui::Button("Fill Screen")) {
+            zoom = ToolsParity::computeFillZoom(canvasSize.x, canvasSize.y, doc.w, doc.h);
+            origin = ImVec2((canvasSize.x - doc.w * zoom) * 0.5f, (canvasSize.y - doc.h * zoom) * 0.5f);
+        }
     };
     switch (tool) {
-    case T_BRUSH: case T_ERASER: {
-        float& sz = tool == T_BRUSH ? brushSize : eraserSize;
-        float& hd = tool == T_BRUSH ? brushHard : eraserHard;
-        float& op = tool == T_BRUSH ? brushOpacity : eraserOpacity;
-        sliderF("Size", &sz, 1, 1000, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 14);
-        float h = hd * 100; if (sliderF("Hardness", &h, 0, 100, "%.0f%%")) hd = h / 100; ImGui::SameLine(0, 14);
-        float o = op * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) op = o / 100; ImGui::SameLine(0, 14);
-        ImGui::TextDisabled(doc.editMask && doc.cur().hasMask ? "Painting the MASK: black hides, white reveals" : "[ ] size, Shift+[ ] hardness, Alt picks a colour");
+    case T_BRUSH: {
+        sliderF("Size", &brushSize, 1, 1000, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 8);
+        float h = brushHard * 100; if (sliderF("Hardness", &h, 0, 100, "%.0f%%")) brushHard = h / 100; ImGui::SameLine(0, 8);
+        blendCombo("##brushMode", brushBlendMode); ImGui::SameLine(0, 8);
+        float o = brushOpacity * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) brushOpacity = o / 100; ImGui::SameLine(0, 8);
+        float fl = brushFlow * 100; if (sliderF("Flow", &fl, 1, 100, "%.0f%%")) brushFlow = fl / 100; ImGui::SameLine(0, 8);
+        float sm = brushSmoothing * 100; if (sliderF("Smoothing", &sm, 0, 100, "%.0f%%")) brushSmoothing = sm / 100; ImGui::SameLine(0, 8);
+        symmetryCombo();
+        if (doc.editMask && doc.cur().hasMask) { ImGui::SameLine(0, 10); ImGui::TextDisabled("MASK"); }
         break;
     }
-    case T_RECT: case T_ELLIPSE: case T_LASSO: case T_POLY:
-        selModes(); ImGui::SameLine(0, 14);
-        sliderF("Feather", &selFeather, 0, 100, "%.0f px");
-        if (tool == T_POLY) { ImGui::SameLine(0, 14); ImGui::TextDisabled("Click points, double-click or Enter closes"); }
+    case T_ERASER: {
+        // after PhotoCraft (crates/ui-egui/src/tools/eraser_ui.rs): Mode (Brush/Pencil/Block), Opacity, Flow, Smoothing, Erase to History, Symmetry
+        static const char* kEmNames[3] = {"Brush", "Pencil", "Block"};
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Mode:"); ImGui::SameLine(0, 4);
+        ImGui::SetNextItemWidth(82);
+        ImGui::Combo("##eraserMode", &eraserMode, kEmNames, 3);
+        if (eraserMode != ToolsParity::ERASER_BLOCK) {
+            ImGui::SameLine(0, 8);
+            sliderF("Size", &eraserSize, 1, 1000, "%.0f px", ImGuiSliderFlags_Logarithmic);
+            if (eraserMode == ToolsParity::ERASER_BRUSH) {
+                ImGui::SameLine(0, 8);
+                float h = eraserHard * 100; if (sliderF("Hardness", &h, 0, 100, "%.0f%%")) eraserHard = h / 100;
+            }
+            ImGui::SameLine(0, 8);
+            float o = eraserOpacity * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) eraserOpacity = o / 100;
+            if (eraserMode == ToolsParity::ERASER_BRUSH) {
+                ImGui::SameLine(0, 8);
+                float fl = eraserFlow * 100; if (sliderF("Flow", &fl, 1, 100, "%.0f%%")) eraserFlow = fl / 100;
+            }
+            ImGui::SameLine(0, 8);
+            float sm = eraserSmoothing * 100; if (sliderF("Smoothing", &sm, 0, 100, "%.0f%%")) eraserSmoothing = sm / 100;
+        }
+        ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Erase to History", &eraserToHistory);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Restores pixels from the initial/history state (Alt toggles per stroke)");
+        ImGui::SameLine(0, 8);
+        symmetryCombo();
+        break;
+    }
+    case T_RECT: case T_ELLIPSE: {
+        // after PhotoCraft (options_bar.rs marquee_options): SelMode, Feather, Anti-alias, Style (Normal/Fixed Ratio/Fixed Size), W/H, Select and Mask...
+        selModes(); ImGui::SameLine(0, 10);
+        sliderF("Feather", &selFeather, 0, 250, "%.0f px");
+        if (tool == T_ELLIPSE) { ImGui::SameLine(0, 8); ImGui::Checkbox("Anti-alias", &selAntiAlias); }
+        ImGui::SameLine(0, 10);
+        static const char* kMStyles[3] = {"Normal", "Fixed Ratio", "Fixed Size"};
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Style:"); ImGui::SameLine(0, 4);
+        ImGui::SetNextItemWidth(104);
+        ImGui::Combo("##mStyle", &marqueeStyle, kMStyles, 3);
+        if (marqueeStyle != ToolsParity::MARQUEE_NORMAL) {
+            const bool isSize = (marqueeStyle == ToolsParity::MARQUEE_FIXED_SIZE);
+            ImGui::SameLine(0, 6);
+            ImGui::SetNextItemWidth(76);
+            sliderF("W", &marqueeFixedW, 1.0f, isSize ? 4096.0f : 100.0f, isSize ? "%.0f px" : "%.2f");
+            ImGui::SameLine(0, 3);
+            if (ImGui::SmallButton("<->##mSwap")) std::swap(marqueeFixedW, marqueeFixedH);
+            ImGui::SameLine(0, 3);
+            ImGui::SetNextItemWidth(76);
+            sliderF("H", &marqueeFixedH, 1.0f, isSize ? 4096.0f : 100.0f, isSize ? "%.0f px" : "%.2f");
+        }
+        ImGui::SameLine(0, 10);
+        if (ImGui::Button("Select and Mask...")) openDlg(D_REFINE);
+        break;
+    }
+    case T_LASSO: case T_POLY:
+        selModes(); ImGui::SameLine(0, 10);
+        sliderF("Feather", &selFeather, 0, 250, "%.0f px"); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Anti-alias", &selAntiAlias); ImGui::SameLine(0, 10);
+        if (ImGui::Button("Select and Mask...")) openDlg(D_REFINE);
+        if (tool == T_POLY) { ImGui::SameLine(0, 10); ImGui::TextDisabled("Click points, double-click/Enter closes"); }
         break;
     case T_MAGNETIC:
-        selModes(); ImGui::SameLine(0, 10);
-        sliderF("Width", &magneticWidth, 1, 256, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 10);
-        sliderF("Contrast", &magneticContrast, 1, 100, "%.0f%%"); ImGui::SameLine(0, 10);
-        sliderF("Frequency", &magneticFrequency, 0, 100, "%.0f"); ImGui::SameLine(0, 10);
-        sliderF("Feather", &selFeather, 0, 100, "%.0f px"); ImGui::SameLine(0, 10);
-        ImGui::TextDisabled("Click anchors on an edge; double-click or Enter closes; Escape cancels");
+        selModes(); ImGui::SameLine(0, 8);
+        sliderF("Feather", &selFeather, 0, 250, "%.0f px"); ImGui::SameLine(0, 6);
+        ImGui::Checkbox("Anti-alias", &selAntiAlias); ImGui::SameLine(0, 8);
+        sliderF("Width", &magneticWidth, 1, 256, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 8);
+        sliderF("Contrast", &magneticContrast, 1, 100, "%.0f%%"); ImGui::SameLine(0, 8);
+        sliderF("Frequency", &magneticFrequency, 0, 100, "%.0f"); ImGui::SameLine(0, 8);
+        if (ImGui::Button("Select and Mask...")) openDlg(D_REFINE);
         break;
-    case T_WAND: case T_BUCKET:
-        if (tool == T_WAND) { selModes(); ImGui::SameLine(0, 14); }
-        sliderI("Tolerance", &tolerance, 0, 255); ImGui::SameLine(0, 10);
-        ImGui::Checkbox("Contiguous", &contiguous); ImGui::SameLine(0, 10);
-        ImGui::Checkbox("Sample all layers", &sampleAll);
-        if (tool == T_BUCKET) { ImGui::SameLine(0, 10); float o = bucketOpacity * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) bucketOpacity = o / 100; }
+    case T_WAND:
+        selModes(); ImGui::SameLine(0, 8);
+        sampleSizeCombo("##wandSample", eyedropperSize); ImGui::SameLine(0, 8);
+        sliderI("Tolerance", &tolerance, 0, 255); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Anti-alias", &selAntiAlias); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Contiguous", &contiguous); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Sample All Layers", &sampleAll); ImGui::SameLine(0, 8);
+        if (ImGui::Button("Select Subject")) selectSubject(false);
+        ImGui::SameLine(0, 4);
+        if (ImGui::Button("Select and Mask...")) openDlg(D_REFINE);
         break;
+    case T_BUCKET: {
+        // after PhotoCraft (options_bar.rs paint_bucket_options): Fill (Foreground/Pattern), Pattern picker, Mode, Opacity, Tolerance, Anti-alias, Contiguous, All Layers
+        static const char* kFillSrc[2] = {"Foreground", "Pattern"};
+        int fsrc = bucketFillPattern ? 1 : 0;
+        ImGui::SetNextItemWidth(96);
+        if (ImGui::Combo("##bucketSrc", &fsrc, kFillSrc, 2)) bucketFillPattern = (fsrc == 1);
+        if (bucketFillPattern) {
+            ImGui::SameLine(0, 6);
+            ensureBuiltinPatterns();
+            patternPick = std::clamp(patternPick, 0, (int)patterns.size() - 1);
+            std::vector<const char*> pnames; for (auto& pt : patterns) pnames.push_back(pt.first.c_str());
+            ImGui::SetNextItemWidth(115); ImGui::Combo("##bpat", &patternPick, pnames.data(), (int)pnames.size());
+        }
+        ImGui::SameLine(0, 8);
+        blendCombo("##bucketMode", bucketBlendMode); ImGui::SameLine(0, 8);
+        float o = bucketOpacity * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) bucketOpacity = o / 100; ImGui::SameLine(0, 8);
+        sliderI("Tolerance", &tolerance, 0, 255); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Anti-alias", &selAntiAlias); ImGui::SameLine(0, 6);
+        ImGui::Checkbox("Contiguous", &contiguous); ImGui::SameLine(0, 6);
+        ImGui::Checkbox("All Layers", &sampleAll);
+        break;
+    }
     case T_PENCIL: {
-        sliderF("Size", &pencilSize, 1, 200, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 14);
-        float o = pencilOpacity * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) pencilOpacity = o / 100; ImGui::SameLine(0, 14);
-        ImGui::TextDisabled("Hard-edged, every pixel all or nothing; Alt picks a colour");
+        sliderF("Size", &pencilSize, 1, 200, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 8);
+        blendCombo("##pencilMode", pencilBlendMode); ImGui::SameLine(0, 8);
+        float o = pencilOpacity * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) pencilOpacity = o / 100; ImGui::SameLine(0, 8);
+        float sm = pencilSmoothing * 100; if (sliderF("Smoothing", &sm, 0, 100, "%.0f%%")) pencilSmoothing = sm / 100; ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Auto Erase", &pencilAutoErase); ImGui::SameLine(0, 8);
+        symmetryCombo();
         break;
     }
     case T_RETOUCH: {
+        // after PhotoCraft (retouch_ui.rs, brush_controls.rs, options_bar.rs)
         const int mode = retouchMode(), slot = mode == RT_SPONGE_DESAT ? RT_SPONGE_SAT : mode;
-        sliderF("Size", &rtSize, 1, 1000, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 14);
-        float h = rtHard * 100; if (sliderF("Hardness", &h, 0, 100, "%.0f%%")) rtHard = h / 100; ImGui::SameLine(0, 14);
+        sliderF("Size", &rtSize, 1, 1000, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 8);
+        float h = rtHard * 100; if (sliderF("Hardness", &h, 0, 100, "%.0f%%")) rtHard = h / 100; ImGui::SameLine(0, 8);
         const char* what = mode == RT_DODGE || mode == RT_BURN ? "Exposure" : mode == RT_SPONGE_SAT || mode == RT_SPONGE_DESAT || mode == RT_MIXER ? "Flow" : mode == RT_CLONE || mode == RT_PATTERN || mode == RT_HISTORY || mode == RT_ART_HISTORY || mode == RT_REPLACE ? "Opacity" : mode == RT_BG_ERASE ? "Tolerance" : "Strength";
+        if (mode == RT_BLUR || mode == RT_SHARPEN) {
+            blendCombo("##rtMode", rtBlendMode, 96.0f); ImGui::SameLine(0, 8);
+        } else if (mode == RT_SMUDGE) {
+            blendCombo("##smudgeMode", rtSmudgeMode, 96.0f); ImGui::SameLine(0, 8);
+        } else if (mode == RT_CLONE || mode == RT_PATTERN || mode == RT_HISTORY || mode == RT_ART_HISTORY) {
+            blendCombo("##stampMode", rtBlendMode, 96.0f); ImGui::SameLine(0, 8);
+        }
         float s = rtStrength[slot] * 100; if (sliderF(what, &s, 1, 100, "%.0f%%")) rtStrength[slot] = s / 100;
-        if (mode == RT_DODGE || mode == RT_BURN) { ImGui::SameLine(0, 14); const char* rs[] = {"Shadows", "Midtones", "Highlights"}; ImGui::SetNextItemWidth(110); ImGui::Combo("##range", &rtRange, rs, 3); }
-        if (mode == RT_SPONGE_SAT || mode == RT_SPONGE_DESAT) { ImGui::SameLine(0, 14); int m2 = spongeDesat ? 1 : 0; const char* ms[] = {"Saturate", "Desaturate"}; ImGui::SetNextItemWidth(110); if (ImGui::Combo("##sp", &m2, ms, 2)) spongeDesat = m2 == 1; }
-        if (mode == RT_CLONE) { ImGui::SameLine(0, 14); ImGui::Checkbox("Aligned", &cloneAligned); ImGui::SameLine(0, 14); ImGui::TextDisabled(cloneSet ? "Alt+click sets a new source" : "Alt+click where to copy from"); }
-        if (mode == RT_BG_ERASE) { ImGui::SameLine(0, 14); ImGui::TextDisabled("Erases the colour under the brush's centre where you start"); }
+        if (mode == RT_BLUR || mode == RT_SHARPEN) {
+            ImGui::SameLine(0, 8); ImGui::Checkbox("Sample All Layers", &sampleAll);
+            if (mode == RT_SHARPEN) { ImGui::SameLine(0, 8); ImGui::Checkbox("Protect Detail", &rtProtectDetail); }
+        }
+        if (mode == RT_SMUDGE) {
+            ImGui::SameLine(0, 8); ImGui::Checkbox("Sample All Layers", &sampleAll);
+            ImGui::SameLine(0, 8); ImGui::Checkbox("Finger Painting", &rtFingerPainting);
+        }
+        if (mode == RT_DODGE || mode == RT_BURN) {
+            ImGui::SameLine(0, 8);
+            const char* rs[] = {"Shadows", "Midtones", "Highlights"};
+            ImGui::SetNextItemWidth(98); ImGui::Combo("##range", &rtRange, rs, 3);
+            ImGui::SameLine(0, 8); ImGui::Checkbox("Protect Tones", &rtProtectTones);
+        }
+        if (mode == RT_SPONGE_SAT || mode == RT_SPONGE_DESAT) {
+            ImGui::SameLine(0, 8);
+            int m2 = spongeDesat ? 1 : 0; const char* ms[] = {"Saturate", "Desaturate"};
+            ImGui::SetNextItemWidth(98); if (ImGui::Combo("##sp", &m2, ms, 2)) spongeDesat = m2 == 1;
+            ImGui::SameLine(0, 8); ImGui::Checkbox("Vibrance", &rtVibrance);
+        }
+        if (mode == RT_CLONE) {
+            ImGui::SameLine(0, 8); float fl = rtFlow * 100; if (sliderF("Flow", &fl, 1, 100, "%.0f%%")) rtFlow = fl / 100;
+            ImGui::SameLine(0, 8); ImGui::Checkbox("Aligned", &cloneAligned);
+            ImGui::SameLine(0, 8);
+            static const char* kCSamp[3] = {"Current Layer", "Current & Below", "All Layers"};
+            ImGui::SetNextItemWidth(118); ImGui::Combo("##csamp", &rtSampleLayer, kCSamp, 3);
+        }
+        if (mode == RT_BG_ERASE) {
+            static const char* kBgS[3] = {"Continuous", "Once", "Background Swatch"};
+            static const char* kBgL[3] = {"Discontiguous", "Contiguous", "Find Edges"};
+            ImGui::SameLine(0, 8); ImGui::SetNextItemWidth(116); ImGui::Combo("##bgSamp", &bgEraserSampling, kBgS, 3);
+            ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(106); ImGui::Combo("##bgLim", &bgEraserLimits, kBgL, 3);
+            ImGui::SameLine(0, 8); ImGui::Checkbox("Protect Foreground Color", &bgEraserProtectFg);
+        }
         if (mode == RT_PATTERN) {
-            ImGui::SameLine(0, 14); retouchOpts();   // (makes the built-in patterns)
+            ImGui::SameLine(0, 8); float fl = rtFlow * 100; if (sliderF("Flow", &fl, 1, 100, "%.0f%%")) rtFlow = fl / 100;
+            ImGui::SameLine(0, 8); ensureBuiltinPatterns();
+            patternPick = std::clamp(patternPick, 0, (int)patterns.size() - 1);
             std::vector<const char*> names; for (auto& pt : patterns) names.push_back(pt.first.c_str());
-            ImGui::SetNextItemWidth(140); ImGui::Combo("##pat", &patternPick, names.data(), (int)names.size());
-            ImGui::SameLine(0, 14); ImGui::TextDisabled("Edit > Define Pattern makes one from the selection");
+            ImGui::SetNextItemWidth(115); ImGui::Combo("##pat", &patternPick, names.data(), (int)names.size());
+            ImGui::SameLine(0, 6); ImGui::Checkbox("Aligned", &patAligned);
+            ImGui::SameLine(0, 6); ImGui::Checkbox("Impressionist", &patImpressionist);
+            ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(76); sliderF("Scale", &patScalePct, 10, 400, "%.0f%%");
+            ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(76); sliderF("Angle", &patAngleDeg, -180, 180, "%.0f\xc2\xb0");
         }
         if (mode == RT_HISTORY || mode == RT_ART_HISTORY) {
-            ImGui::SameLine(0, 14);
-            if (ImGui::Button("Set Source to Now")) { doc.historyState = std::make_shared<const std::vector<Layer>>(doc.layers); say("The History Brush paints back to the picture as it is now"); }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("It paints back to the picture as it was when it opened (or when you press this)");
+            if (mode == RT_HISTORY) { ImGui::SameLine(0, 8); float fl = rtFlow * 100; if (sliderF("Flow", &fl, 1, 100, "%.0f%%")) rtFlow = fl / 100; }
+            ImGui::SameLine(0, 8);
+            if (ImGui::Button("Set Source")) { doc.historyState = std::make_shared<const std::vector<Layer>>(doc.layers); say("History source set to current state"); }
             if (mode == RT_ART_HISTORY) {
-                ImGui::SameLine(0, 14); const char* st[] = {"Tight Short", "Loose Medium", "Dab", "Tight Curl"}; ImGui::SetNextItemWidth(120); ImGui::Combo("##art", &artStyle, st, 4);
-                ImGui::SameLine(0, 14); sliderF("Area", &artArea, 5, 200, "%.0f px");
+                ImGui::SameLine(0, 8);
+                static const char* st[8] = {"Tight Short", "Tight Medium", "Tight Long", "Loose Medium", "Loose Long", "Dab", "Tight Curl", "Loose Curl"};
+                ImGui::SetNextItemWidth(112); ImGui::Combo("##art", &artStyle, st, 8);
+                ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(82); sliderF("Area", &artArea, 5, 200, "%.0f px");
+                ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(82); float at = artTolerance * 100; if (sliderF("Tolerance", &at, 0, 100, "%.0f%%")) artTolerance = at / 100;
             }
         }
         if (mode == RT_REPLACE) {
-            ImGui::SameLine(0, 14); const char* rm[] = {"Hue", "Saturation", "Color", "Luminosity"}; ImGui::SetNextItemWidth(110); ImGui::Combo("##rmode", &replaceMode, rm, 4);
-            float t = replaceTol * 100; ImGui::SameLine(0, 14); if (sliderF("Tolerance", &t, 1, 100, "%.0f%%")) replaceTol = t / 100;
-            ImGui::SameLine(0, 14); ImGui::TextDisabled("Recolours what's like the colour where you start, with the foreground");
+            ImGui::SameLine(0, 8); const char* rm[] = {"Hue", "Saturation", "Color", "Luminosity"}; ImGui::SetNextItemWidth(96); ImGui::Combo("##rmode", &replaceMode, rm, 4);
+            static const char* kCrS[3] = {"Continuous", "Once", "Background Swatch"};
+            static const char* kCrL[3] = {"Contiguous", "Discontiguous", "Find Edges"};
+            ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(108); ImGui::Combo("##crS", &crSampling, kCrS, 3);
+            ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(100); ImGui::Combo("##crL", &crLimits, kCrL, 3);
+            float t = replaceTol * 100; ImGui::SameLine(0, 6); if (sliderF("Tolerance", &t, 1, 100, "%.0f%%")) replaceTol = t / 100;
+            ImGui::SameLine(0, 6); ImGui::Checkbox("Anti-alias", &crAntiAlias);
         }
         if (mode == RT_MIXER) {
+            // after PhotoCraft (brush_controls.rs MIXER_COMBINATIONS): 13 presets + Load/Clean toggles + Wet/Load/Mix/Sample All
+            ImGui::SameLine(0, 8);
+            ImGui::SetNextItemWidth(132);
+            if (ImGui::BeginCombo("##mixCombo", ToolsParity::MIXER_COMBINATIONS[mixerCombo].name)) {
+                for (int i = 0; i < 13; ++i) {
+                    if (ImGui::Selectable(ToolsParity::MIXER_COMBINATIONS[i].name, i == mixerCombo)) {
+                        mixerCombo = i;
+                        if (ToolsParity::MIXER_COMBINATIONS[i].hasValues) {
+                            mixWet = ToolsParity::MIXER_COMBINATIONS[i].wet;
+                            mixLoad = ToolsParity::MIXER_COMBINATIONS[i].load;
+                            mixMix = ToolsParity::MIXER_COMBINATIONS[i].mix;
+                        }
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine(0, 6); ImGui::Checkbox("Load", &mixerLoadAfter);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Load the brush after each stroke");
+            ImGui::SameLine(0, 4); ImGui::Checkbox("Clean", &mixerCleanAfter);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Clean the brush after each stroke");
             float w = mixWet * 100, l2 = mixLoad * 100, m2 = mixMix * 100;
-            ImGui::SameLine(0, 14); if (sliderF("Wet", &w, 0, 100, "%.0f%%")) mixWet = w / 100;
-            ImGui::SameLine(0, 14); if (sliderF("Load", &l2, 1, 100, "%.0f%%")) mixLoad = l2 / 100;
-            ImGui::SameLine(0, 14); if (sliderF("Mix", &m2, 0, 100, "%.0f%%")) mixMix = m2 / 100;
+            ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(76); if (sliderF("Wet", &w, 0, 100, "%.0f%%")) { mixWet = w / 100; mixerCombo = 0; }
+            ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(76); if (sliderF("Load", &l2, 1, 100, "%.0f%%")) { mixLoad = l2 / 100; mixerCombo = 0; }
+            ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(76); if (sliderF("Mix", &m2, 0, 100, "%.0f%%")) { mixMix = m2 / 100; mixerCombo = 0; }
+            ImGui::SameLine(0, 6); ImGui::Checkbox("Sample All", &sampleAll);
         }
         break;
     }
     case T_GRADIENT: {
+        // after PhotoCraft (options_bar.rs gradient_options): Gradient/Classic mode, Style, Blend Mode, Opacity, Reverse, Dither
+        static const char* kGMode[2] = {"Gradient", "Classic Gradient"};
+        int gm = gradClassic ? 1 : 0;
+        ImGui::SetNextItemWidth(122);
+        if (ImGui::Combo("##gradKind", &gm, kGMode, 2)) gradClassic = (gm == 1);
+        ImGui::SameLine(0, 8);
         const char* names[GRAD_COUNT]; for (int k = 0; k < GRAD_COUNT; ++k) names[k] = gradStyleName(k);
-        ImGui::SetNextItemWidth(120); ImGui::Combo("##gstyle", &gradToolStyle, names, GRAD_COUNT); ImGui::SameLine(0, 14);
-        ImGui::Checkbox("Reverse", &gradToolReverse); ImGui::SameLine(0, 14);
-        float o = gradToolOpacity * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) gradToolOpacity = o / 100; ImGui::SameLine(0, 14);
-        ImGui::TextDisabled("Drag across the picture: foreground to background colour, in the selection");
+        ImGui::SetNextItemWidth(98); ImGui::Combo("##gstyle", &gradToolStyle, names, GRAD_COUNT); ImGui::SameLine(0, 8);
+        blendCombo("##gradBlend", gradBlendMode, 102.0f); ImGui::SameLine(0, 8);
+        float o = gradToolOpacity * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) gradToolOpacity = o / 100; ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Reverse", &gradToolReverse); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Dither", &gradDither);
         break;
     }
     case T_CROP: {
@@ -15110,19 +15633,43 @@ static void optionsBar() {
         }
         break;
     }
-    case T_ZOOM: ImGui::TextDisabled("Click zooms in, Alt+click zooms out; the wheel zooms too"); break;
+    case T_ZOOM: {
+        // after PhotoCraft (options_bar.rs zoom_options): Zoom In / Zoom Out, Resize Windows to Fit, Scrubby Zoom, 100%, Fit Screen, Fill Screen
+        if (zoomToolIn) ImGui::PushStyleColor(ImGuiCol_Button, col4(C_PINK));
+        if (ImGui::Button("Zoom In")) zoomToolIn = true;
+        if (zoomToolIn) ImGui::PopStyleColor();
+        ImGui::SameLine(0, 3);
+        if (!zoomToolIn) ImGui::PushStyleColor(ImGuiCol_Button, col4(C_PINK));
+        if (ImGui::Button("Zoom Out")) zoomToolIn = false;
+        if (!zoomToolIn) ImGui::PopStyleColor();
+        ImGui::SameLine(0, 10); ImGui::Checkbox("Resize Windows to Fit", &zoomResizeWindow);
+        ImGui::SameLine(0, 10); ImGui::Checkbox("Scrubby Zoom", &zoomScrubby);
+        ImGui::SameLine(0, 12); viewZoomButtons();
+        break;
+    }
     case T_ROTATE:
-        ImGui::TextDisabled("Drag around the canvas centre to rotate the view; Shift snaps to 15 degrees; double-click or Escape resets");
-        if (std::fabs(viewRotation) > 0.05f) { ImGui::SameLine(0, 14); if (ImGui::Button("Reset View")) viewRotation = 0.0f; ImGui::SameLine(0, 8); ImGui::TextDisabled("%.1f degrees", viewRotation); }
+        sliderF("Rotation Angle", &viewRotation, -180.0f, 180.0f, "%.1f\xc2\xb0");
+        ImGui::SameLine(0, 10);
+        if (ImGui::Button("Reset View")) viewRotation = 0.0f;
+        ImGui::SameLine(0, 12);
+        ImGui::TextDisabled("Drag to rotate; Shift snaps 15\xc2\xb0; double-click resets");
         break;
     case T_QUICK:
-        sliderF("Size", &quickSize, 1, 500, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 14);
-        ImGui::Checkbox("Sample all layers", &sampleAll); ImGui::SameLine(0, 14);
-        ImGui::TextDisabled("Paint over what you want: it grows to the edges. Strokes add; Alt takes away");
+        selModes(); ImGui::SameLine(0, 8);
+        sliderF("Size", &quickSize, 1, 500, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Sample All Layers", &sampleAll); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Enhance Edge", &quickEnhanceEdge); ImGui::SameLine(0, 8);
+        if (ImGui::Button("Select Subject")) selectSubject(false);
+        ImGui::SameLine(0, 4);
+        if (ImGui::Button("Select and Mask...")) openDlg(D_REFINE);
         break;
     case T_OBJECT:
-        selModes(); ImGui::SameLine(0, 14); ImGui::Checkbox("Sample all layers", &sampleAll); ImGui::SameLine(0, 14);
-        ImGui::TextDisabled("Drag a box round an object: it's found inside the box");
+        selModes(); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Object Finder", &objectFinderOpt); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Sample All Layers", &sampleAll); ImGui::SameLine(0, 8);
+        if (ImGui::Button("Select Subject")) selectSubject(false);
+        ImGui::SameLine(0, 4);
+        if (ImGui::Button("Select and Mask...")) openDlg(D_REFINE);
         break;
     case T_PEN: {
         const bool any = !activePenPath.empty();
@@ -15443,22 +15990,31 @@ static void optionsBar() {
         break;
     }
     case T_MARK: {
+        // after PhotoCraft (crates/ui-egui/src/tools/analysis_ui.rs)
         const int mm = markMode();
         if (mm == MK_SAMPLER) {
-            if (doc.samplers.empty()) ImGui::TextDisabled("Click to place a sampler (up to ten), drag one to move it, Alt+click takes it away");
+            sampleSizeCombo("##samplerSz", eyedropperSize);
+            ImGui::SameLine(0, 10);
+            if (doc.samplers.empty()) ImGui::TextDisabled("Click to place a sampler (up to 10); Alt+click removes");
             for (size_t i = 0; i < doc.samplers.size(); ++i) {
-                uint8_t c[3]; sampledColour(doc.samplers[i].x, doc.samplers[i].y, c);
-                if (i) ImGui::SameLine(0, 14);
+                uint8_t c[3];
+                if (!ToolsParity::sampleColorAt(doc, doc.samplers[i].x, doc.samplers[i].y, eyedropperSize, eyedropperSample, doc.editMask, (double)zoom, c))
+                    sampledColour(doc.samplers[i].x, doc.samplers[i].y, c);
+                if (i) ImGui::SameLine(0, 10);
                 ImGui::ColorButton(("##smp" + std::to_string(i)).c_str(), ImVec4(c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, 1), ImGuiColorEditFlags_NoTooltip, ImVec2(14, 14));
-                ImGui::SameLine(0, 4); ImGui::Text("#%d  %d %d %d", (int)i + 1, c[0], c[1], c[2]);
+                ImGui::SameLine(0, 4); ImGui::Text("#%d %d,%d,%d", (int)i + 1, c[0], c[1], c[2]);
             }
-            if (!doc.samplers.empty()) { ImGui::SameLine(0, 18); if (ImGui::Button("Clear All")) { remember("Clear Samplers"); doc.samplers.clear(); } }
+            if (!doc.samplers.empty()) { ImGui::SameLine(0, 12); if (ImGui::Button("Clear All")) { remember("Clear Samplers"); doc.samplers.clear(); } }
         } else if (mm == MK_RULER) {
-            if (!doc.hasRuler) ImGui::TextDisabled("Drag to measure; Shift keeps it to 45-degree steps");
+            if (!doc.hasRuler) ImGui::TextDisabled("Drag to measure; Shift snaps to 45\xc2\xb0");
             else {
                 const float* r = doc.ruler;
-                ImGui::Text("X %.0f  Y %.0f   W %.0f  H %.0f   A %.1f\xc2\xb0   L %.1f px", r[0], r[1], r[2] - r[0], r[3] - r[1], rulerAngle(), std::hypot(r[2] - r[0], r[3] - r[1]));
-                ImGui::SameLine(0, 18);
+                const double lenPx = std::hypot((double)(r[2] - r[0]), (double)(r[3] - r[1]));
+                const std::string lenStr = ToolsParity::formatMeasuredLength(lenPx, doc.measureScale, rulerUseScale);
+                ImGui::Text("X %.0f  Y %.0f   W %.0f  H %.0f   A %.1f\xc2\xb0   L1 %s", r[0], r[1], r[2] - r[0], r[3] - r[1], rulerAngle(), lenStr.c_str());
+                ImGui::SameLine(0, 10);
+                ImGui::Checkbox("Use Measurement Scale", &rulerUseScale);
+                ImGui::SameLine(0, 10);
                 if (ImGui::Button("Straighten Layer")) {   // the line made level: the layer turned by the ruler's angle
                     float a = rulerAngle();
                     while (a > 45) a -= 90;
@@ -15471,17 +16027,22 @@ static void optionsBar() {
             }
         } else if (mm == MK_COUNT) {
             ImGui::Text("Count: %d", (int)doc.counts.size());
-            ImGui::SameLine(0, 14); ImGui::ColorEdit3("##cc", countColour, ImGuiColorEditFlags_NoInputs);
-            ImGui::SameLine(0, 14); if (ImGui::Button("Clear")) { remember("Clear Count"); doc.counts.clear(); }
-            ImGui::SameLine(0, 14); ImGui::TextDisabled("Click adds a number, Alt+click takes one away");
+            ImGui::SameLine(0, 8); ImGui::ColorEdit3("##cc", countColour, ImGuiColorEditFlags_NoInputs);
+            ImGui::SameLine(0, 8); ImGui::SetNextItemWidth(76); sliderI("Marker", &countMarkerSize, 1, 10);
+            ImGui::SameLine(0, 8); ImGui::SetNextItemWidth(76); sliderI("Label", &countLabelSize, 8, 72);
+            ImGui::SameLine(0, 8); if (ImGui::Button("Clear")) { remember("Clear Count"); doc.counts.clear(); }
         } else {
+            ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Author:"); ImGui::SameLine(0, 4);
+            ImGui::SetNextItemWidth(100); ImGui::InputText("##noteAuth", noteAuthorBuf, sizeof(noteAuthorBuf));
+            ImGui::SameLine(0, 6); ImGui::ColorEdit3("##noteCol", noteColorOpt, ImGuiColorEditFlags_NoInputs);
+            ImGui::SameLine(0, 8);
             if (noteSel >= 0 && noteSel < (int)doc.notes.size()) {
                 char t[1024]; snprintf(t, sizeof t, "%s", doc.notes[noteSel].text.c_str());
-                ImGui::SetNextItemWidth(420);
+                ImGui::SetNextItemWidth(300);
                 if (ImGui::InputTextWithHint("##note", "Write the note here", t, sizeof t)) { doc.notes[noteSel].text = t; doc.dirty = true; }
-                ImGui::SameLine(0, 8); if (ImGui::Button("Delete")) { remember("Delete Note"); doc.notes.erase(doc.notes.begin() + noteSel); noteSel = -1; }
-            } else ImGui::TextDisabled("Click to add a note, click one to read and change it, Alt+click takes it away");
-            if (!doc.notes.empty()) { ImGui::SameLine(0, 14); if (ImGui::Button("Clear All")) { remember("Clear Notes"); doc.notes.clear(); noteSel = -1; } }
+                ImGui::SameLine(0, 6); if (ImGui::Button("Delete")) { remember("Delete Note"); doc.notes.erase(doc.notes.begin() + noteSel); noteSel = -1; }
+            } else ImGui::TextDisabled("Click to add a note; Alt+click removes");
+            if (!doc.notes.empty()) { ImGui::SameLine(0, 10); if (ImGui::Button("Clear All")) { remember("Clear Notes"); doc.notes.clear(); noteSel = -1; } }
         }
         break;
     }
@@ -15536,33 +16097,134 @@ static void optionsBar() {
         break;
     }
     case T_HEAL: {
+        // after PhotoCraft (options_bar.rs healing tools)
         const int hm = healMode();
-        if (hm < HM_PATCH) { sliderF("Size", &healSizes[hm], 1, 1000, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 14); }
-        if (hm == HM_HEALING) { ImGui::Checkbox("Aligned", &healAligned); ImGui::SameLine(0, 14); }
-        if (hm >= HM_PATCH) { selModes(); ImGui::SameLine(0, 14); }
-        const char* tips[] = {"Paint over a spot: it's filled from what's round it",
-                              "Paint over what should go (a person, a wire, a sign): it's filled from what's round it",
-                              healSrcSet ? "Paint over what to fix: texture from the source, colour from round it; Alt+click sets a new source" : "Alt+click where to copy from, then paint over what to fix",
-                              "Draw round what to fix, then drag the selection onto good texture",
-                              "Draw round an object, then drag it: it moves and where it was is filled"};
-        ImGui::TextDisabled("%s", tips[hm]);
+        if (hm < HM_PATCH) {
+            sliderF("Size", &healSizes[hm], 1, 1000, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 8);
+        }
+        if (hm == HM_SPOT) {
+            static const char* kSpotType[3] = {"Content-Aware", "Create Texture", "Proximity Match"};
+            ImGui::SetNextItemWidth(122); ImGui::Combo("##spotType", &spotHealType, kSpotType, 3);
+            ImGui::SameLine(0, 8); ImGui::Checkbox("Sample All Layers", &sampleAll);
+        } else if (hm == HM_REMOVE) {
+            ImGui::Checkbox("Sample All Layers", &sampleAll);
+            ImGui::SameLine(0, 8); ImGui::Checkbox("Create New Layer", &removeNewLayer);
+            ImGui::SameLine(0, 8); ImGui::Checkbox("Remove After Each Stroke", &removeAfterStroke);
+        } else if (hm == HM_HEALING) {
+            blendCombo("##healMode", rtBlendMode, 96.0f); ImGui::SameLine(0, 8);
+            ImGui::Checkbox("Aligned", &healAligned); ImGui::SameLine(0, 8);
+            static const char* kHSamp[3] = {"Current Layer", "Current & Below", "All Layers"};
+            ImGui::SetNextItemWidth(116); ImGui::Combo("##hSamp", &rtSampleLayer, kHSamp, 3);
+        } else if (hm == HM_PATCH) {
+            selModes(); ImGui::SameLine(0, 8);
+            static const char* kPType[2] = {"Normal", "Content-Aware"};
+            int pt = patchContentAware ? 1 : 0;
+            ImGui::SetNextItemWidth(112); if (ImGui::Combo("##pType", &pt, kPType, 2)) patchContentAware = (pt == 1);
+            ImGui::SameLine(0, 6);
+            static const char* kPSrc[2] = {"Source", "Destination"};
+            ImGui::SetNextItemWidth(92); ImGui::Combo("##pSrc", &patchModeOpt, kPSrc, 2);
+            if (patchContentAware) {
+                ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(76); sliderI("Structure", &patchStructure, 1, 7);
+                ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(76); sliderI("Color", &patchColor, 0, 10);
+            }
+        } else if (hm == HM_MOVE) {
+            selModes(); ImGui::SameLine(0, 8);
+            static const char* kCamM[2] = {"Move", "Extend"};
+            ImGui::SetNextItemWidth(78); ImGui::Combo("##camM", &camModeOpt, kCamM, 2);
+            ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(76); sliderI("Structure", &camStructure, 1, 7);
+            ImGui::SameLine(0, 6); ImGui::SetNextItemWidth(76); sliderI("Color", &camColor, 0, 10);
+            ImGui::SameLine(0, 6); ImGui::Checkbox("Sample All", &sampleAll);
+            ImGui::SameLine(0, 6); ImGui::Checkbox("Transform On Drop", &camTransformOnDrop);
+        }
         break;
     }
     case T_REDEYE:
         sliderF("Pupil Size", &pupilSize, 1, 100, "%.0f%%"); ImGui::SameLine(0, 14);
-        sliderF("Darken", &redDarken, 1, 100, "%.0f%%"); ImGui::SameLine(0, 14);
+        sliderF("Darken Amount", &redDarken, 1, 100, "%.0f%%"); ImGui::SameLine(0, 14);
         ImGui::TextDisabled("Click a red pupil");
         break;
-    case T_ROW: case T_COL: selModes(); ImGui::SameLine(0, 14); ImGui::TextDisabled("Click: a selection one pixel %s", tool == T_ROW ? "high, across the picture" : "wide, down the picture"); break;
-    case T_MAGIC_ERASER:
-        sliderI("Tolerance", &tolerance, 0, 255); ImGui::SameLine(0, 10);
-        ImGui::Checkbox("Contiguous", &contiguous); ImGui::SameLine(0, 10);
-        ImGui::Checkbox("Sample all layers", &sampleAll); ImGui::SameLine(0, 10);
-        ImGui::TextDisabled("Click: what the Magic Wand would pick goes transparent");
+    case T_ROW: case T_COL: selModes(); ImGui::SameLine(0, 10); sliderF("Feather", &selFeather, 0, 250, "%.0f px"); break;
+    case T_MAGIC_ERASER: {
+        // after PhotoCraft (options_bar.rs magic_eraser_options): Tolerance, Anti-alias, Contiguous, Sample All Layers, Opacity
+        sliderI("Tolerance", &tolerance, 0, 255); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Anti-alias", &selAntiAlias); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Contiguous", &contiguous); ImGui::SameLine(0, 8);
+        ImGui::Checkbox("Sample All Layers", &sampleAll); ImGui::SameLine(0, 8);
+        float o = magicEraserOpacity * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) magicEraserOpacity = o / 100;
         break;
-    case T_MOVE: ImGui::TextDisabled("Drag to move the layer (and its mask); arrow keys nudge, Shift+arrows by 10"); break;
-    case T_DROPPER: ImGui::TextDisabled("Click picks the foreground colour, Alt+click the background"); break;
-    case T_HAND: ImGui::TextDisabled("Drag to pan; the wheel zooms; Ctrl+0 fits, Ctrl+1 is 100%%"); break;
+    }
+    case T_MOVE: {
+        // after PhotoCraft (options_bar.rs move_options & align_bar.rs): Auto-Select, Layer/Group, Show Transform Controls, Align/Distribute
+        ImGui::Checkbox("Auto-Select", &moveAutoSelect); ImGui::SameLine(0, 6);
+        static const char* kAsTarget[2] = {"Layer", "Group"};
+        int ast = moveAutoSelectGroup ? 1 : 0;
+        ImGui::SetNextItemWidth(72);
+        if (ImGui::Combo("##mvAutoTarget", &ast, kAsTarget, 2)) moveAutoSelectGroup = (ast == 1);
+        ImGui::SameLine(0, 10);
+        ImGui::Checkbox("Show Transform Controls", &moveShowTransform);
+        ImGui::SameLine(0, 12);
+        const auto selLayers = currentSelectedLayers();
+        const bool canAlign = !noDoc && (selLayers.size() >= 2 || doc.hasSel() || !doc.layers.empty());
+        const bool canDist = !noDoc && selLayers.size() >= 3;
+        auto doAlignBtn = [&](const char* lbl, const char* tip, MenuLayer::AlignEdge e) {
+            ImGui::BeginDisabled(!canAlign);
+            if (ImGui::SmallButton(lbl)) {
+                remember(tip);
+                if (MenuLayer::alignLayers(doc, selLayers, e) > 0) changed();
+                else hist.doUndo(doc);
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tip);
+            ImGui::EndDisabled();
+        };
+        doAlignBtn("L##alL", "Align Left Edges", MenuLayer::ALIGN_LEFT); ImGui::SameLine(0, 2);
+        doAlignBtn("HC##alHC", "Align Horizontal Centers", MenuLayer::ALIGN_HCENTER); ImGui::SameLine(0, 2);
+        doAlignBtn("R##alR", "Align Right Edges", MenuLayer::ALIGN_RIGHT); ImGui::SameLine(0, 6);
+        doAlignBtn("T##alT", "Align Top Edges", MenuLayer::ALIGN_TOP); ImGui::SameLine(0, 2);
+        doAlignBtn("VC##alVC", "Align Vertical Centers", MenuLayer::ALIGN_VCENTER); ImGui::SameLine(0, 2);
+        doAlignBtn("B##alB", "Align Bottom Edges", MenuLayer::ALIGN_BOTTOM); ImGui::SameLine(0, 6);
+        if (ImGui::SmallButton("...##mvAlignMore")) ImGui::OpenPopup("MoveAlignMorePopup");
+        if (ImGui::BeginPopup("MoveAlignMorePopup")) {
+            auto distItem = [&](const char* name, MenuLayer::DistributeKind k) {
+                if (ImGui::MenuItem(name, nullptr, false, canDist)) {
+                    remember(name);
+                    if (MenuLayer::distributeLayers(doc, selLayers, k) > 0) changed();
+                    else hist.doUndo(doc);
+                }
+            };
+            distItem("Distribute Horizontally", MenuLayer::DIST_HORIZONTALLY);
+            distItem("Distribute Vertically", MenuLayer::DIST_VERTICALLY);
+            ImGui::Separator();
+            distItem("Distribute Left Edges", MenuLayer::DIST_LEFT);
+            distItem("Distribute Horizontal Centers", MenuLayer::DIST_HCENTER);
+            distItem("Distribute Right Edges", MenuLayer::DIST_RIGHT);
+            ImGui::Separator();
+            distItem("Distribute Top Edges", MenuLayer::DIST_TOP);
+            distItem("Distribute Vertical Centers", MenuLayer::DIST_VCENTER);
+            distItem("Distribute Bottom Edges", MenuLayer::DIST_BOTTOM);
+            ImGui::EndPopup();
+        }
+        break;
+    }
+    case T_DROPPER: {
+        // after PhotoCraft (crates/ui-egui/src/tools/eyedropper_ui.rs): Sample Size, Sample Layers, Show Sampling Ring
+        sampleSizeCombo("##edSampleSz", eyedropperSize);
+        ImGui::SameLine(0, 10);
+        static const char* kEdLayers[ToolsParity::SAMPLE_LAYERS_COUNT] = {
+            "Current Layer", "Current & Below", "All Layers", "All Layers No Adjustments", "Current & Below No Adjustments"
+        };
+        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Sample:"); ImGui::SameLine(0, 4);
+        ImGui::SetNextItemWidth(175);
+        ImGui::Combo("##edSampleLayers", &eyedropperSample, kEdLayers, ToolsParity::SAMPLE_LAYERS_COUNT);
+        ImGui::SameLine(0, 10);
+        ImGui::Checkbox("Show Sampling Ring", &eyedropperRing);
+        break;
+    }
+    case T_HAND:
+        // after PhotoCraft (options_bar.rs hand_options): Scroll All Windows, 100%, Fit Screen, Fill Screen
+        ImGui::Checkbox("Scroll All Windows", &handScrollAll);
+        ImGui::SameLine(0, 12);
+        viewZoomButtons();
+        break;
     }
     ImGui::PopItemWidth();
 }
@@ -20882,6 +21544,46 @@ void script(const std::string& what) {
         changed(); fitNext = true;
         fprintf(stderr, "artboards-full: boards=%zu b0=%d b1=%d b2=%d filesOk=%d(%zu) pdfOk=%d(%d)\n",
                 doc.artboards.size(), b0, b1, b2, filesOk ? 1 : 0, outFiles.size(), pdfOk ? 1 : 0, pdfPages);
+    }
+    if (what == "tools-parity") {
+        // Tools parity showcase: Eyedropper 5x5 average, Fixed Size Marquee + Dithered Gradient,
+        // Paint Bucket Pattern fill, Brush Symmetry (Mandala) with Flow & Blend Mode, Move Auto-Select.
+        Toolbar::select(Toolbar::EYEDROPPER); syncTool();
+        eyedropperSize = 5; eyedropperSample = ToolsParity::SAMPLE_ALL;
+        pickColour(ImVec2(doc.w * 0.5f, doc.h * 0.5f), false);
+        const uint8_t sampledR = fg[0], sampledG = fg[1], sampledB = fg[2];
+
+        // Fixed Size Marquee + Dithered Gradient in corner
+        Toolbar::select(Toolbar::RECT_MARQUEE); syncTool();
+        marqueeStyle = ToolsParity::MARQUEE_FIXED_SIZE;
+        marqueeFixedW = (float)std::max(40, doc.w / 4);
+        marqueeFixedH = (float)std::max(40, doc.h / 4);
+        const Rect mr = ToolsParity::computeMarqueeRect(24.0f, 24.0f, 24.0f, 24.0f, marqueeStyle, marqueeFixedW, marqueeFixedH, false, false);
+        finishShape(shapeRect(doc, mr.x0, mr.y0, mr.x1, mr.y1), SEL_NEW, "Fixed Size Marquee");
+        Toolbar::select(Toolbar::GRADIENT); syncTool();
+        const uint8_t gFrom[3] = {0, 123, 183}, gTo[3] = {255, 220, 80};
+        ToolsParity::gradientFillEx(doc, (float)mr.x0, (float)mr.y0, (float)mr.x1, (float)mr.y1, gFrom, gTo, GRAD_LINEAR, false, 0.85f, BM_Normal, true);
+        deselect();
+
+        // Symmetry Mandala brush stroke in atelier blue on a new layer
+        addLayer(doc, emptyLayer(doc, "Symmetry Strokes"));
+        Toolbar::select(Toolbar::BRUSH); syncTool();
+        fg[0] = 0; fg[1] = 123; fg[2] = 183;
+        brushSize = 18.0f; brushHard = 0.85f; brushOpacity = 0.9f; brushFlow = 0.8f;
+        brushBlendMode = BM_Normal; symMode = ToolsParity::SYM_MANDALA; symRadialCount = 6;
+        const float cx = doc.w * 0.5f, cy = doc.h * 0.5f;
+        const float rad = std::min(doc.w, doc.h) * 0.28f;
+        paintSymStroke(T_BRUSH, cx + rad * 0.35f, cy - rad * 0.15f, true);
+        for (int i = 1; i <= 18; ++i) {
+            const float t = i / 18.0f;
+            paintSymStroke(T_BRUSH, cx + rad * (0.35f + 0.55f * t), cy - rad * 0.15f + std::sin(t * 3.14159f) * rad * 0.25f, false);
+        }
+        endSymStrokes();
+        int autoGid = 0;
+        const int hit = ToolsParity::autoSelectLayerAt(doc, (int)(cx + rad * 0.35f), (int)(cy - rad * 0.15f), false, autoGid);
+        changed(); fitNext = true;
+        fprintf(stderr, "tools-parity: sampled=(%d,%d,%d) marquee=(%d,%d,%d,%d) symHit=%d layers=%zu\n",
+                sampledR, sampledG, sampledB, mr.x0, mr.y0, mr.x1, mr.y1, hit, doc.layers.size());
     }
 }
 

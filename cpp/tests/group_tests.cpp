@@ -3908,6 +3908,8 @@ int runSelfTests() {
     failed += runMenuSelfTests(total);
     extern int runArtboardSelfTests(int& totalOut);
     failed += runArtboardSelfTests(total);
+    extern int runToolsSelfTests(int& totalOut);
+    failed += runToolsSelfTests(total);
     fprintf(stderr, "selftest: %d/%d passed\n", total - failed, total);
     return failed ? 1 : 0;
 }

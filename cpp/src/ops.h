@@ -88,14 +88,27 @@ struct RetouchOpts {
     int range = 1;                               // Dodge/Burn: 0 shadows, 1 midtones, 2 highlights
     float srcDX = 0, srcDY = 0;                  // Clone Stamp: where it copies from, as an offset from the brush
     float tolerance = 0.25f;                     // Background Eraser, Color Replacement: how far from the sampled colour still goes
-    const uint8_t* fg = nullptr;                 // Color Replacement, Mixer Brush: the foreground colour
+    const uint8_t* fg = nullptr;                 // Color Replacement, Mixer Brush, Smudge Finger Painting: the foreground colour
+    const uint8_t* bg = nullptr;                 // Background Eraser, Color Replacement (Background Swatch): background colour
     const Image* pattern = nullptr;              // Pattern Stamp: the pattern (tiled from the canvas's top left)
     const Image* history = nullptr;              // History Brush, Art History: the layer as it was (its canvas place below)
     int histX = 0, histY = 0;
     int replaceMode = 2;                         // Color Replacement: 0 hue, 1 saturation, 2 colour, 3 luminosity
     float wet = 0.5f, load = 0.5f, mix = 0.5f;   // Mixer Brush: how much paint it picks up, holds, mixes in
-    int artStyle = 0;                            // Art History: 0 tight short, 1 loose medium, 2 dab, 3 tight curl
+    int artStyle = 0;                            // Art History: 0..7 (Tight Short..Loose Curl)
     float artArea = 50;                          // Art History: how far round the brush its strokes land, pixels
+    float artTolerance = 0;                      // Art History: tolerance 0..100
+    int blendMode = 0;                           // Clone/Pattern/History/Smudge blend mode
+    float flow = 1.0f;                           // Clone/History flow 0..1
+    bool protectDetail = false;                  // Sharpen: Protect Detail
+    bool fingerPainting = false;                 // Smudge: Finger Painting with foreground color
+    bool protectTones = true;                    // Dodge/Burn: Protect Tones
+    bool vibrance = false;                       // Sponge: Vibrance mode
+    int bgSampling = 1;                          // 0 Continuous, 1 Once, 2 Background Swatch
+    int limits = 0;                              // 0 Discontiguous, 1 Contiguous, 2 Find Edges
+    bool protectFg = false;                      // Background Eraser: Protect Foreground Color
+    float patScale = 1.0f;                       // Pattern Stamp scale (0.01..10.0)
+    float patAngle = 0.0f;                       // Pattern Stamp angle in degrees
 };
 Rect retouchTo(Doc& d, Stroke& s, float x, float y, float size, float hardness, const RetouchOpts& o, bool first);
 

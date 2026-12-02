@@ -772,8 +772,12 @@ Rect retouchTo(Doc& d, Stroke& s, float x, float y, float size, float hardness, 
     static float reservoir[4] = {0, 0, 0, 1}, loaded = 1;   // Mixer Brush: the paint on the brush, and how much
     if (first && op.mode == RT_MIXER && op.fg) { for (int c = 0; c < 3; ++c) reservoir[c] = op.fg[c] / 255.0f; reservoir[3] = 1; loaded = 1; }
     if (first && (op.mode == RT_BG_ERASE || op.mode == RT_REPLACE)) {
-        const int sx = (int)x - o.ox, sy = (int)y - o.oy;
-        if (sx >= 0 && sy >= 0 && sx < o.w && sy < o.h) { const float* p = o.at(sx, sy); sampled[0] = p[0]; sampled[1] = p[1]; sampled[2] = p[2]; }
+        if (op.bgSampling == 2 && op.bg) {
+            sampled[0] = op.bg[0] / 255.0f; sampled[1] = op.bg[1] / 255.0f; sampled[2] = op.bg[2] / 255.0f;
+        } else {
+            const int sx = (int)x - o.ox, sy = (int)y - o.oy;
+            if (sx >= 0 && sy >= 0 && sx < o.w && sy < o.h) { const float* p = o.at(sx, sy); sampled[0] = p[0]; sampled[1] = p[1]; sampled[2] = p[2]; }
+        }
     }
     float prevX = first ? x : px0, prevY = first ? y : py0;
     auto get = [&](int px, int py, float out[4]) {   // the layer as it is now (straight RGBA 0..1)
@@ -785,6 +789,11 @@ Rect retouchTo(Doc& d, Stroke& s, float x, float y, float size, float hardness, 
         const float cx = dabs[k] - o.ox, cy = dabs[k + 1] - o.oy;
         const float mdx = dabs[k] - prevX, mdy = dabs[k + 1] - prevY;   // Smudge: how far the brush moved since the last dab
         prevX = dabs[k]; prevY = dabs[k + 1];
+        if (op.bgSampling == 0 && (op.mode == RT_BG_ERASE || op.mode == RT_REPLACE)) {
+            const int scx = std::clamp((int)cx, 0, o.w - 1), scy = std::clamp((int)cy, 0, o.h - 1);
+            float c4[4]; get(scx, scy, c4);
+            sampled[0] = c4[0]; sampled[1] = c4[1]; sampled[2] = c4[2];
+        }
         const int x0 = std::max(0, (int)std::floor(cx - r)), y0 = std::max(0, (int)std::floor(cy - r));
         const int x1 = std::min(o.w, (int)std::ceil(cx + r) + 1), y1 = std::min(o.h, (int)std::ceil(cy + r) + 1);
         if (x1 <= x0 || y1 <= y0) continue;
@@ -812,25 +821,42 @@ Rect retouchTo(Doc& d, Stroke& s, float x, float y, float size, float hardness, 
                 switch (op.mode) {
                 case RT_BLUR: case RT_SHARPEN: {   // a 3x3 neighbourhood (premultiplied), towards it or away from it
                     float n[4] = {0, 0, 0, 0}, w = 0;
+                    float loC[3] = {1, 1, 1}, hiC[3] = {0, 0, 0};
                     for (int oy = -1; oy <= 1; ++oy) for (int ox = -1; ox <= 1; ++ox) {
                         float s4[4]; get(px + ox, py + oy, s4);
                         const float kw = (ox == 0 && oy == 0) ? 4.0f : (ox == 0 || oy == 0) ? 2.0f : 1.0f;
-                        for (int c = 0; c < 3; ++c) n[c] += s4[c] * s4[3] * kw;
+                        for (int c = 0; c < 3; ++c) {
+                            n[c] += s4[c] * s4[3] * kw;
+                            loC[c] = std::min(loC[c], s4[c]);
+                            hiC[c] = std::max(hiC[c], s4[c]);
+                        }
                         n[3] += s4[3] * kw; w += kw;
                     }
                     const float na = n[3] / w;
                     const float t = a * st * (op.mode == RT_BLUR ? 1.0f : 0.5f);
                     for (int c = 0; c < 3; ++c) {
                         const float nc = n[3] > 1e-6f ? n[c] / n[3] : p[c];
-                        q[c] = op.mode == RT_BLUR ? p[c] + (nc - p[c]) * t : std::clamp(p[c] + (p[c] - nc) * t, 0.0f, 1.0f);
+                        float nv = op.mode == RT_BLUR ? p[c] + (nc - p[c]) * t : std::clamp(p[c] + (p[c] - nc) * t, 0.0f, 1.0f);
+                        if (op.mode == RT_SHARPEN && op.protectDetail) nv = std::clamp(nv, loC[c], hiC[c]);
+                        q[c] = nv;
                     }
                     if (op.mode == RT_BLUR) q[3] = p[3] + (na - p[3]) * t;
                     break;
                 }
-                case RT_SMUDGE: {   // the colour the brush dragged here from where it was
+                case RT_SMUDGE: {   // the colour the brush dragged here from where it was (or FG on Finger Painting)
                     float b[4]; get((int)std::floor(px + 0.5f - mdx), (int)std::floor(py + 0.5f - mdy), b);
+                    if (first && k == 0 && op.fingerPainting && op.fg) {
+                        b[0] = op.fg[0] / 255.0f; b[1] = op.fg[1] / 255.0f; b[2] = op.fg[2] / 255.0f; b[3] = 1.0f;
+                    }
                     const float t = a * st;
-                    for (int c = 0; c < 4; ++c) q[c] = p[c] + (b[c] - p[c]) * t;
+                    if (op.blendMode != BM_Normal) {
+                        float tmp[4] = {p[0], p[1], p[2], p[3]};
+                        const float src[4] = {b[0], b[1], b[2], b[3] * t};
+                        compositePixel(op.blendMode, tmp, src, canvasX, canvasY);
+                        for (int c = 0; c < 4; ++c) q[c] = tmp[c];
+                    } else {
+                        for (int c = 0; c < 4; ++c) q[c] = p[c] + (b[c] - p[c]) * t;
+                    }
                     break;
                 }
                 case RT_DODGE: case RT_BURN: case RT_SPONGE_SAT: case RT_SPONGE_DESAT: {
@@ -844,9 +870,18 @@ Rect retouchTo(Doc& d, Stroke& s, float x, float y, float size, float hardness, 
                     if (op.mode == RT_DODGE || op.mode == RT_BURN) {
                         const float rw = op.range == 0 ? (1 - L) * (1 - L) : op.range == 2 ? L * L : 1 - std::fabs(2 * L - 1) * 0.6f;
                         const float t = cv * st * rw * 0.6f;
-                        for (int c = 0; c < 3; ++c) q[c] = op.mode == RT_DODGE ? p0[c] + (1 - p0[c]) * t : p0[c] * (1 - t);
+                        if (op.protectTones) {
+                            const float nL = op.mode == RT_DODGE ? L + (1 - L) * t : L * (1 - t);
+                            const float sc = L > 1e-4f ? nL / L : 1.0f;
+                            for (int c = 0; c < 3; ++c) q[c] = std::clamp(op.mode == RT_DODGE ? (L > 1e-4f ? p0[c] * sc : nL) : p0[c] * (1 - t), 0.0f, 1.0f);
+                        } else {
+                            for (int c = 0; c < 3; ++c) q[c] = op.mode == RT_DODGE ? p0[c] + (1 - p0[c]) * t : p0[c] * (1 - t);
+                        }
                     } else {
-                        const float t = cv * st, k2 = op.mode == RT_SPONGE_SAT ? 1 + t : 1 - t;
+                        const float mx = std::max({p0[0], p0[1], p0[2]}), mn = std::min({p0[0], p0[1], p0[2]});
+                        const float sat = mx > 1e-5f ? (mx - mn) / mx : 0.0f;
+                        const float vScale = op.vibrance ? (1.0f - sat * 0.75f) : 1.0f;
+                        const float t = cv * st * vScale, k2 = op.mode == RT_SPONGE_SAT ? 1 + t : 1 - t;
                         for (int c = 0; c < 3; ++c) q[c] = std::clamp(L + (p0[c] - L) * k2, 0.0f, 1.0f);
                     }
                     q[3] = p0[3];
@@ -858,20 +893,26 @@ Rect retouchTo(Doc& d, Stroke& s, float x, float y, float size, float hardness, 
                     if (sx < 0 || sy < 0 || sx >= o.w || sy >= o.h) { a = 0; break; }
                     const float* src = o.at(sx, sy);
                     float b[4] = {p[0], p[1], p[2], p[3]};
-                    const float sp[4] = {src[0], src[1], src[2], src[3] * a * st};
-                    compositePixel(BM_Normal, b, sp, canvasX, canvasY);
+                    const float sp[4] = {src[0], src[1], src[2], src[3] * a * st * std::clamp(op.flow, 0.01f, 1.0f)};
+                    compositePixel(op.blendMode, b, sp, canvasX, canvasY);
                     for (int c = 0; c < 4; ++c) q[c] = b[c];
                     a = 1;
                     break;
                 }
-                case RT_PATTERN: {   // the pattern, tiled from the canvas's corner (Aligned), over the pixels
+                case RT_PATTERN: {   // the pattern, tiled with scale & angle, over the pixels
                     if (!op.pattern || op.pattern->w <= 0) { a = 0; break; }
                     const Image& pt = *op.pattern;
-                    const int tx = ((canvasX % pt.w) + pt.w) % pt.w, ty = ((canvasY % pt.h) + pt.h) % pt.h;
+                    const float sc = std::max(0.01f, op.patScale);
+                    const float rad = -op.patAngle * 0.0174532925f;
+                    const float ca = std::cos(rad), sa = std::sin(rad);
+                    const float u = (canvasX * ca - canvasY * sa) / sc;
+                    const float v = (canvasX * sa + canvasY * ca) / sc;
+                    const int tx = (((int)std::floor(u) % pt.w) + pt.w) % pt.w;
+                    const int ty = (((int)std::floor(v) % pt.h) + pt.h) % pt.h;
                     const uint8_t* sp8 = pt.at(tx, ty);
                     float b[4] = {p[0], p[1], p[2], p[3]};
                     const float sp[4] = {sp8[0] / 255.0f, sp8[1] / 255.0f, sp8[2] / 255.0f, sp8[3] / 255.0f * a * st};
-                    compositePixel(BM_Normal, b, sp, canvasX, canvasY);
+                    compositePixel(op.blendMode, b, sp, canvasX, canvasY);
                     for (int c = 0; c < 4; ++c) q[c] = b[c];
                     a = 1;
                     break;
@@ -881,8 +922,15 @@ Rect retouchTo(Doc& d, Stroke& s, float x, float y, float size, float hardness, 
                     const int hx = canvasX - op.histX, hy = canvasY - op.histY;
                     if (hx < 0 || hy < 0 || hx >= op.history->w || hy >= op.history->h) { a = 0; break; }
                     const uint8_t* h8 = op.history->at(hx, hy);
-                    const float t = a * st;
-                    for (int c = 0; c < 4; ++c) q[c] = p[c] + (h8[c] / 255.0f - p[c]) * t;
+                    const float t = a * st * std::clamp(op.flow, 0.01f, 1.0f);
+                    if (op.blendMode != BM_Normal) {
+                        float b[4] = {p[0], p[1], p[2], p[3]};
+                        const float sp[4] = {h8[0] / 255.0f, h8[1] / 255.0f, h8[2] / 255.0f, (h8[3] / 255.0f) * t};
+                        compositePixel(op.blendMode, b, sp, canvasX, canvasY);
+                        for (int c = 0; c < 4; ++c) q[c] = b[c];
+                    } else {
+                        for (int c = 0; c < 4; ++c) q[c] = p[c] + (h8[c] / 255.0f - p[c]) * t;
+                    }
                     a = 1;
                     break;
                 }
@@ -920,7 +968,13 @@ Rect retouchTo(Doc& d, Stroke& s, float x, float y, float size, float hardness, 
                     a = 1;
                     break;
                 }
-                case RT_BG_ERASE: {   // pixels near the sampled colour go transparent
+                case RT_BG_ERASE: {   // pixels near the sampled colour go transparent (protecting FG if enabled)
+                    if (op.protectFg && op.fg) {
+                        const float fgDist = std::sqrt((p[0] - op.fg[0] / 255.0f) * (p[0] - op.fg[0] / 255.0f) +
+                                                       (p[1] - op.fg[1] / 255.0f) * (p[1] - op.fg[1] / 255.0f) +
+                                                       (p[2] - op.fg[2] / 255.0f) * (p[2] - op.fg[2] / 255.0f)) / 1.732f;
+                        if (fgDist < op.tolerance * 0.5f) { a = 0; break; }
+                    }
                     const float dist = std::sqrt((p[0] - sampled[0]) * (p[0] - sampled[0]) + (p[1] - sampled[1]) * (p[1] - sampled[1]) + (p[2] - sampled[2]) * (p[2] - sampled[2])) / 1.732f;
                     const float keep = std::clamp((dist - op.tolerance) / 0.08f + 0.5f, 0.0f, 1.0f);
                     q[3] = p[3] * (1 - a * (1 - keep));
