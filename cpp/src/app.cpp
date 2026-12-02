@@ -16553,16 +16553,46 @@ static void propertiesPanel() {
     ImGui::Separator();
 }
 
-// a fill layer's settings (Properties): its colour, or its gradient's colours, style, angle and scale
+// a fill layer's settings (Properties): its colour, gradient, or pattern settings
 static void fillPanel() {
     Layer& l = doc.cur();
     Fill& f = l.fill;
+    const char* fillSuffix = (f.kind == FILL_SOLID) ? " (colour)" : (f.kind == FILL_PATTERN ? " (pattern)" : " (gradient)");
+    const char* fillTitle  = (f.kind == FILL_SOLID) ? "Color Fill" : (f.kind == FILL_PATTERN ? "Pattern Fill" : "Gradient Fill");
     ImGui::TextColored(col4(C_PINK), "PROPERTIES");
-    ImGui::SameLine(); ImGui::TextDisabled("%s", l.isText() ? (f.kind == FILL_SOLID ? "Text (colour)" : "Text (gradient)") : l.isShape() ? (std::string(shapeName(l.shape.kind)) + (f.kind == FILL_SOLID ? " (colour)" : " (gradient)")).c_str() : f.kind == FILL_SOLID ? "Color Fill" : "Gradient Fill");
+    ImGui::SameLine(); ImGui::TextDisabled("%s", l.isText() ? (std::string("Text") + fillSuffix).c_str() : l.isShape() ? (std::string(shapeName(l.shape.kind)) + fillSuffix).c_str() : fillTitle);
     ImGui::PushItemWidth(-1);
     bool ch = false;
     if (f.kind == FILL_SOLID) ch |= adjColor("##fc", f.colour);
-    else {
+    else if (f.kind == FILL_PATTERN) {
+        // after PhotoCraft (crates/ui-egui/src/dialogs/fill_dialog.rs pattern fill controls)
+        syncFxPatterns();
+        if (f.pattern.empty() && !patterns.empty()) { f.pattern = patterns[0].first; ch = true; }
+        const char* curPat = f.pattern.empty() ? "(Checkerboard)" : f.pattern.c_str();
+        if (ImGui::BeginCombo("Pattern##fp", curPat)) {
+            for (size_t i = 0; i < patterns.size(); ++i) {
+                const bool sel = (patterns[i].first == f.pattern);
+                if (ImGui::Selectable(patterns[i].first.c_str(), sel)) {
+                    remember("Pattern Fill");
+                    f.pattern = patterns[i].first;
+                    ch = true;
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ch |= adjSlider("##fpa", &f.angle, -180.0f, 180.0f, "Angle %.0f\xc2\xb0");
+        float sc = f.scale * 100.0f;
+        if (adjSlider("##fpsc", &sc, 10.0f, 1000.0f, "Scale %.0f%%")) { f.scale = sc / 100.0f; ch = true; }
+        ch |= adjSlider("##fpx", &f.phase[0], -512.0f, 512.0f, "Offset X %.0f px");
+        ch |= adjSlider("##fpy", &f.phase[1], -512.0f, 512.0f, "Offset Y %.0f px");
+        ch |= adjCheck("Link with Layer", &f.link);
+        if (ImGui::Button("Snap to Origin")) {
+            remember("Snap Pattern to Origin");
+            f.phase[0] = f.phase[1] = 0.0f;
+            ch = true;
+        }
+    } else {
         ImGui::TextUnformatted("From"); ImGui::SameLine(60); ch |= adjColor("##g1", f.colour);
         ImGui::SameLine(); ImGui::TextUnformatted("to"); ImGui::SameLine(); ch |= adjColor("##g2", f.colour2);
         int st = f.style;
@@ -16591,6 +16621,17 @@ static void typeDefaultsPanel() {
 static void newFillMenu() {
     if (ImGui::MenuItem("Solid Color...")) { remember("New Fill Layer"); Fill f; f.kind = FILL_SOLID; addFillLayer(doc, f); changed(); }
     if (ImGui::MenuItem("Gradient...")) { remember("New Fill Layer"); Fill f; f.kind = FILL_GRADIENT; f.colour[0] = f.colour[1] = f.colour[2] = 0; addFillLayer(doc, f); changed(); }
+    if (ImGui::MenuItem("Pattern...")) {
+        remember("New Pattern Fill Layer");
+        syncFxPatterns();
+        Fill f;
+        f.kind = FILL_PATTERN;
+        f.pattern = patterns.empty() ? "Checks" : patterns[std::clamp(patternPick, 0, (int)patterns.size() - 1)].first;
+        f.scale = 1.0f;
+        f.angle = 0.0f;
+        addFillLayer(doc, f);
+        changed();
+    }
 }
 static void toggleClip() {
     if (doc.active == 0) return;
@@ -21769,6 +21810,39 @@ void script(const std::string& what) {
                 doc.layers.size() > 2 ? doc.layers[2].text.boxWidth : 0.0f,
                 doc.layers.size() > 2 ? doc.layers[2].text.boxHeight : 0.0f,
                 warns.size());
+    }
+    if (what == "pattern-fill") {
+        // Layer > New Fill Layer > Pattern... showcase:
+        // Create a rotated, scaled "Bricks" Pattern Fill layer blended in Overlay mode over the loaded image,
+        // with a soft radial mask leaving the subject clear, and display its Properties panel.
+        syncFxPatterns();
+        Fill f;
+        f.kind = FILL_PATTERN;
+        f.pattern = "Bricks";
+        f.scale = 1.6f;
+        f.angle = 18.0f;
+        f.phase[0] = 12.0f;
+        f.phase[1] = -8.0f;
+        f.link = true;
+        addFillLayer(doc, f);
+        Layer& pl = doc.cur();
+        pl.blend = BM_Overlay;
+        pl.opacity = 0.72f;
+        // Add a subtle circular mask cutout in the centre so both the photo and rotated pattern shine
+        pl.mask.assign((size_t)doc.w * doc.h, 255);
+        pl.hasMask = true;
+        const float cx = doc.w * 0.5f, cy = doc.h * 0.45f, rad = std::min(doc.w, doc.h) * 0.28f;
+        for (int y = 0; y < doc.h; ++y)
+            for (int x = 0; x < doc.w; ++x) {
+                float d = std::hypot(x - cx, y - cy);
+                float t = std::clamp((d - rad * 0.65f) / (rad * 0.65f), 0.0f, 1.0f);
+                pl.mask[(size_t)y * doc.w + x] = to8(0.25f + 0.75f * t);
+            }
+        renderFill(doc, pl);
+        Toolbar::select(Toolbar::MOVE); syncTool();
+        changed(); fitNext = true;
+        fprintf(stderr, "pattern-fill: layers=%zu pat=%s scale=%.2f angle=%.1f\n",
+                doc.layers.size(), pl.fill.pattern.c_str(), pl.fill.scale, pl.fill.angle);
     }
 }
 

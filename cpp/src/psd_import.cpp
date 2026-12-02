@@ -384,15 +384,15 @@ struct ImportCtx {
             }
         }
 
-        // 3. Shape layer (vmsk/vsms + SoCo/GdFl or vstk) & Fill layer (SoCo/GdFl)
+        // 3. Shape layer (vmsk/vsms + SoCo/GdFl/PtFl or vstk) & Fill layer (SoCo/GdFl/PtFl)
         const TaggedBlock* vmskBlk = rec.block("vmsk");
         if (!vmskBlk) vmskBlk = rec.block("vsms");
         const TaggedBlock* fillBlk = rec.block("SoCo");
         if (!fillBlk) fillBlk = rec.block("GdFl");
-        const TaggedBlock* ptflBlk = rec.block("PtFl");
+        if (!fillBlk) fillBlk = rec.block("PtFl");
         const TaggedBlock* vstkBlk = rec.block("vstk");
 
-        if (!contentHandled && vmskBlk && (fillBlk || vstkBlk) && !ptflBlk) {
+        if (!contentHandled && vmskBlk && (fillBlk || vstkBlk)) {
             bool vInverted = false;
             uint32_t vFlags = 0;
             auto vpath = pathFromVmsk(vmskBlk->data.data(), vmskBlk->data.size(),

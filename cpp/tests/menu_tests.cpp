@@ -13,6 +13,7 @@
 #include "menu_select.h"
 #include "menu_view.h"
 #include "panels_window.h"
+#include "psd.h"
 #include "util.h"
 #include <algorithm>
 #include <cmath>
@@ -1087,6 +1088,76 @@ static bool testHelpSearchRankAndSystemInfo() {
     return true;
 }
 
+// 22. Layer > New Fill Layer > Pattern... (FILL_PATTERN render, .chimera save/load, PSD PtFl round-trip)
+// after PhotoCraft (crates/doc/src/layer.rs Fill::Pattern, crates/io/src/blocks.rs PtFl)
+static bool testPatternFillLayerAndPsdRoundTrip() {
+    // Register a distinct 4x4 red/blue stripe pattern
+    Image pat(4, 4);
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            uint8_t* p = pat.at(x, y);
+            const bool red = (x < 2);
+            p[0] = red ? 240 : 20;
+            p[1] = 30;
+            p[2] = red ? 20 : 240;
+            p[3] = 255;
+        }
+    std::vector<FxPatternRef> refs = {{"TestStripes", pat}};
+    setEffectPatterns(refs);
+
+    Doc d = newDoc(32, 32, false);
+    Fill f;
+    f.kind = FILL_PATTERN;
+    f.pattern = "TestStripes";
+    f.scale = 2.0f; // each 2px stripe becomes 4px wide
+    f.angle = 0.0f;
+    f.phase[0] = 0.0f;
+    f.phase[1] = 0.0f;
+    f.link = false;
+    addFillLayer(d, f);
+    if (d.layers.size() != 2 || d.cur().fill.kind != FILL_PATTERN || d.cur().name != "Pattern Fill") return false;
+    // Verify tiling at scale 2.0: x=1 is red, x=5 is blue, x=9 wraps back to red
+    const uint8_t* p1 = d.cur().img.at(1, 1);
+    const uint8_t* p5 = d.cur().img.at(5, 1);
+    const uint8_t* p9 = d.cur().img.at(9, 1);
+    if (!(p1[0] > 200 && p1[2] < 50)) return false;
+    if (!(p5[2] > 200 && p5[0] < 50)) return false;
+    if (!(p9[0] > 200 && p9[2] < 50)) return false;
+
+    // Phase shift by +4 px swaps red/blue at x=1
+    d.cur().fill.phase[0] = 4.0f;
+    d.cur().fill.angle = 30.0f;
+    renderFill(d, d.cur());
+
+    // .chimera project round-trip preserves pattern name, scale, angle, phase, link
+    const std::string dir = tempTestDir("patfill");
+    const std::string proj = (fs::path(dir) / "pat.chimera").string();
+    std::string err;
+    if (!saveProject(d, proj, err)) return false;
+    Doc loaded;
+    if (!openDoc(proj, loaded, err)) return false;
+    if (loaded.layers.size() != 2 || loaded.layers[1].fill.kind != FILL_PATTERN) return false;
+    const Fill& lf = loaded.layers[1].fill;
+    if (lf.pattern != "TestStripes" || std::abs(lf.scale - 2.0f) > 0.01f ||
+        std::abs(lf.angle - 30.0f) > 0.05f || std::abs(lf.phase[0] - 4.0f) > 0.05f || lf.link != false) {
+        return false;
+    }
+
+    // PSD PtFl export & import round-trip
+    std::vector<uint8_t> psdBytes;
+    if (Psd::exportPsdBytes(d, psdBytes)) return false;
+    Doc fromPsd;
+    if (!Psd::importPsdBytes(psdBytes, fromPsd, err)) return false;
+    if (fromPsd.layers.size() < 2) return false;
+    const Fill& pf = fromPsd.layers.back().fill;
+    if (pf.kind != FILL_PATTERN || pf.pattern != "TestStripes" ||
+        std::abs(pf.scale - 2.0f) > 0.02f || std::abs(pf.angle - 30.0f) > 0.1f ||
+        std::abs(pf.phase[0] - 4.0f) > 0.1f || pf.link != false) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runMenuSelfTests(int& totalOut) {
@@ -1113,6 +1184,7 @@ int runMenuSelfTests(int& totalOut) {
         {"Window: Histogram stats, Color conversions (HSB/CMYK/Lab/Hex), Swatches, Gradients & Brushes", testWindowHistogramColorSwatchesAndBrushes},
         {"Window: Actions Engine (play + persistence), Timeline Frame Animation & Workspace Presets", testWindowActionsTimelineAndWorkspaces},
         {"Help: Live Menu Search 4-tier ranking & System Info formatting", testHelpSearchRankAndSystemInfo},
+        {"Layer: New Fill Layer > Pattern... (FILL_PATTERN render, .chimera & PSD PtFl round-trip)", testPatternFillLayerAndPsdRoundTrip},
     };
     int failed = 0;
     for (const Test& t : tests) {

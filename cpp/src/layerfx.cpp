@@ -1938,3 +1938,5 @@ bool fxGradientRemoveStop(FxGradient& g, bool opacity, int i) {
     v.erase(v.begin() + (size_t)i * n, v.begin() + (size_t)(i + 1) * n);
     return true;
 }
+// Expose registered pattern lookup for Pattern Fill layers (doc.cpp renderFill).
+const Image* findFxPattern(const std::string& name) { return findPattern(name); }

@@ -1449,13 +1449,30 @@ std::string Fill::save() const {
     char b[256];
     snprintf(b, sizeof b, "fill1 %d %g %g %g %g %g %g %d %g %g %d", kind, colour[0], colour[1], colour[2], colour2[0], colour2[1], colour2[2],
              style, angle, scale, reverse ? 1 : 0);
-    return b;
+    std::string out(b);
+    if (kind == FILL_PATTERN) {
+        char pbuf[128];
+        snprintf(pbuf, sizeof pbuf, " |pat| %g %g %d ", phase[0], phase[1], link ? 1 : 0);
+        out += pbuf;
+        out += pattern;
+    }
+    return out;
 }
 bool Fill::load(const std::string& blob) {
     int k = 0, st = 0, rv = 0;
     if (sscanf(blob.c_str(), "fill1 %d %f %f %f %f %f %f %d %f %f %d", &k, &colour[0], &colour[1], &colour[2], &colour2[0], &colour2[1], &colour2[2],
                &st, &angle, &scale, &rv) != 11) return false;
     kind = k; style = std::clamp(st, 0, GRAD_COUNT - 1); reverse = rv != 0;
+    pattern.clear(); phase[0] = phase[1] = 0; link = true;
+    const size_t ppos = blob.find(" |pat| ");
+    if (ppos != std::string::npos) {
+        const char* p = blob.c_str() + ppos + 7;
+        float ph0 = 0, ph1 = 0; int lnk = 1; int consumed = 0;
+        if (sscanf(p, "%f %f %d %n", &ph0, &ph1, &lnk, &consumed) >= 3) {
+            phase[0] = ph0; phase[1] = ph1; link = lnk != 0;
+            if (consumed > 0) pattern = p + consumed;
+        }
+    }
     return true;
 }
 // where along the gradient a canvas point is (0..1), PhotoCraft's gradient geometry: linear along the angle, radial
@@ -1486,13 +1503,56 @@ void renderFill(const Doc& d, Layer& l) {
         l.x = l.y = 0;
     }
     const Fill& f = l.fill;
-    for (int y = 0; y < d.h; ++y) {
-        uint8_t* p = l.img.at(0, y);
-        for (int x = 0; x < d.w; ++x, p += 4) {
-            float c[3];
-            if (f.kind == FILL_SOLID) for (int k = 0; k < 3; ++k) c[k] = f.colour[k];
-            else { const float t = gradT(f, x + 0.5f, y + 0.5f, (float)d.w, (float)d.h); for (int k = 0; k < 3; ++k) c[k] = f.colour[k] + (f.colour2[k] - f.colour[k]) * t; }
-            p[0] = to8(c[0]); p[1] = to8(c[1]); p[2] = to8(c[2]); p[3] = 255;
+    if (f.kind == FILL_PATTERN) {
+        // after PhotoCraft (crates/compose/src/pattern.rs): bilinear wrapping tile with scale, angle, phase
+        const Image* tile = findFxPattern(f.pattern);
+        Image fallback;
+        if (!tile) {
+            fallback = Image(16, 16);
+            for (int ty = 0; ty < 16; ++ty)
+                for (int tx = 0; tx < 16; ++tx) {
+                    const uint8_t v = ((tx / 8 + ty / 8) & 1) ? 210 : 120;
+                    uint8_t* q = fallback.at(tx, ty); q[0] = q[1] = q[2] = v; q[3] = 255;
+                }
+            tile = &fallback;
+        }
+        const double inv = (std::isfinite(f.scale) && f.scale > 1e-4f) ? 1.0 / double(f.scale) : 1.0;
+        const double rad = double(f.angle) * 3.14159265358979323846 / 180.0;
+        const double cs = std::cos(rad), sn = std::sin(rad);
+        const int tw = tile->w, th = tile->h;
+        for (int y = 0; y < d.h; ++y) {
+            uint8_t* p = l.img.at(0, y);
+            for (int x = 0; x < d.w; ++x, p += 4) {
+                const double dx = (x + 0.5) - double(f.phase[0]);
+                const double dy = (y + 0.5) - double(f.phase[1]);
+                double u = (dx * cs - dy * sn) * inv;
+                double v = (dx * sn + dy * cs) * inv;
+                u = u - std::floor(u / tw) * tw;
+                v = v - std::floor(v / th) * th;
+                const int x0 = ((int)std::floor(u) % tw + tw) % tw;
+                const int y0 = ((int)std::floor(v) % th + th) % th;
+                const int x1 = (x0 + 1) % tw, y1 = (y0 + 1) % th;
+                const double fx = u - std::floor(u), fy = v - std::floor(v);
+                const uint8_t* p00 = tile->at(x0, y0);
+                const uint8_t* p10 = tile->at(x1, y0);
+                const uint8_t* p01 = tile->at(x0, y1);
+                const uint8_t* p11 = tile->at(x1, y1);
+                for (int k = 0; k < 4; ++k) {
+                    const double top = p00[k] + (p10[k] - p00[k]) * fx;
+                    const double bot = p01[k] + (p11[k] - p01[k]) * fx;
+                    p[k] = (uint8_t)std::clamp((int)std::lround(top + (bot - top) * fy), 0, 255);
+                }
+            }
+        }
+    } else {
+        for (int y = 0; y < d.h; ++y) {
+            uint8_t* p = l.img.at(0, y);
+            for (int x = 0; x < d.w; ++x, p += 4) {
+                float c[3];
+                if (f.kind == FILL_SOLID) for (int k = 0; k < 3; ++k) c[k] = f.colour[k];
+                else { const float t = gradT(f, x + 0.5f, y + 0.5f, (float)d.w, (float)d.h); for (int k = 0; k < 3; ++k) c[k] = f.colour[k] + (f.colour2[k] - f.colour[k]) * t; }
+                p[0] = to8(c[0]); p[1] = to8(c[1]); p[2] = to8(c[2]); p[3] = 255;
+            }
         }
     }
     if (l.isText()) {   // text: the fill only where its letters are
@@ -1546,7 +1606,8 @@ void addShapeLayer(Doc& d, const Shape& s, const Fill& f) {
     d.editMask = false;
 }
 void addFillLayer(Doc& d, const Fill& f) {
-    Layer l = emptyLayer(d, f.kind == FILL_SOLID ? "Color Fill" : "Gradient Fill");
+    const char* nm = f.kind == FILL_SOLID ? "Color Fill" : (f.kind == FILL_PATTERN ? "Pattern Fill" : "Gradient Fill");
+    Layer l = emptyLayer(d, nm);
     l.fill = f;
     renderFill(d, l);
     addLayer(d, std::move(l));

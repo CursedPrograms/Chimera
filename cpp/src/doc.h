@@ -77,10 +77,10 @@ struct Image {
     const uint8_t* at(int x, int y) const { return &px[((size_t)y * w + x) * 4]; }
 };
 
-// a fill layer: Solid Colour or Gradient (PhotoCraft's fill layers, crates/doc/src/effects.rs's Gradient geometry).
+// a fill layer: Solid Colour, Gradient or Pattern (PhotoCraft's fill layers, crates/doc/src/effects.rs).
 // It has no pixels of its own to paint: they're drawn from these settings (renderFill) over the whole canvas, and its
 // mask says where it shows
-enum FillKind { FILL_NONE, FILL_SOLID, FILL_GRADIENT };
+enum FillKind { FILL_NONE, FILL_SOLID, FILL_GRADIENT, FILL_PATTERN };
 enum KnockoutKind { KNOCKOUT_NONE, KNOCKOUT_SHALLOW, KNOCKOUT_DEEP };
 enum GradStyle { GRAD_LINEAR, GRAD_RADIAL, GRAD_ANGLE, GRAD_REFLECTED, GRAD_DIAMOND, GRAD_COUNT };
 struct Fill {
@@ -89,12 +89,16 @@ struct Fill {
     float colour2[3] = {1, 1, 1};                // the gradient's end
     int style = GRAD_LINEAR;
     float angle = 90;                            // degrees, counter-clockwise from 3 o'clock
-    float scale = 1;                             // 0.1..10 (1: the canvas)
+    float scale = 1;                             // 0.1..10 (1: the canvas / 100%)
     bool reverse = false;
+    std::string pattern;                         // pattern name for FILL_PATTERN
+    float phase[2] = {0, 0};                     // pattern offset in pixels
+    bool link = true;                            // Link with Layer
     std::string save() const;
     bool load(const std::string& blob);
 };
 const char* gradStyleName(int s);
+const Image* findFxPattern(const std::string& name);
 
 // Unified filter record used by Filter dialogs, Last Filter (Ctrl+F), and non-destructive Smart Filters.
 // after PhotoCraft (crates/doc/src/lib.rs SmartFilter)

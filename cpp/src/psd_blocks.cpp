@@ -1584,6 +1584,22 @@ std::optional<Fill> parseFillBlock(const std::array<uint8_t, 4>& key, const uint
         }
         return f;
     }
+    if (key == std::array<uint8_t, 4>{'P','t','F','l'}) {
+        // after PhotoCraft (crates/io/src/blocks.rs parse_fill / pattern_ref / pattern_placement)
+        Fill f;
+        f.kind = FILL_PATTERN;
+        if (const Descriptor* ptrn = dDesc(d, "Ptrn")) {
+            f.pattern = dText(*ptrn, "Nm  ").value_or("");
+        }
+        f.scale = std::clamp(float(dNum(d.get("Scl ")).value_or(100.0) / 100.0), 0.05f, 10.0f);
+        f.angle = float(dNum(d.get("Angl")).value_or(0.0));
+        f.link = dBool(d, "Algn", true);
+        if (const Descriptor* ph = dDesc(d, "phase")) {
+            f.phase[0] = float(dNum(ph->get("Hrzn")).value_or(0.0));
+            f.phase[1] = float(dNum(ph->get("Vrtc")).value_or(0.0));
+        }
+        return f;
+    }
     return std::nullopt;
 }
 
@@ -1598,6 +1614,21 @@ std::pair<std::array<uint8_t, 4>, std::vector<uint8_t>> writeFillBlock(const Fil
          .with("Grad", Value::makeDesc(writeGradientDesc(stops, {})));
         if (fill.reverse) d.with("Rvrs", Value::makeBool(true));
         return {{'G','d','F','l'}, VersionedDescriptor::make(std::move(d)).toBytes()};
+    }
+    if (fill.kind == FILL_PATTERN) {
+        // after PhotoCraft (crates/io/src/blocks.rs fill_to_desc / with_pattern_placement)
+        Descriptor ptrn = Descriptor::make("Ptrn");
+        ptrn.with("Nm  ", Value::makeText(UnicodeString::fromUtf8Nul(fill.pattern)));
+        Descriptor ph = Descriptor::make("Pnt ");
+        ph.with("Hrzn", Value::makeDouble(double(fill.phase[0])))
+          .with("Vrtc", Value::makeDouble(double(fill.phase[1])));
+        Descriptor d = Descriptor::make("null");
+        d.with("Scl ", unitF("#Prc", fill.scale * 100.0f))
+         .with("Ptrn", Value::makeDesc(std::move(ptrn)))
+         .with("Algn", Value::makeBool(fill.link))
+         .with("phase", Value::makeDesc(std::move(ph)));
+        if (fill.angle != 0.0f) d.with("Angl", unitF("#Ang", fill.angle));
+        return {{'P','t','F','l'}, VersionedDescriptor::make(std::move(d)).toBytes()};
     }
     Descriptor d = Descriptor::make("null");
     d.with("Clr ", Value::makeDesc(colorToDesc(fill.colour)));
