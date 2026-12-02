@@ -244,6 +244,24 @@ Mimic is installed, or in a Mimic folder nearby; otherwise use **Filter > Mimic 
   (RGB, Grayscale, CMYK, Lab and more at 8/16/32-bit; RLE and ZIP). File > Save As Photoshop writes it all back.
 - **Save as:** PSD/PSB, layered TIFF, OpenEXR, HDR, Netpbm, TGA, BMP, DDS (BC1-BC3) and QOI as well.
 - **Undo / redo:** the last 20 steps.
+- **File menu:** Save for Web (PNG-8/GIF dither, matte, HTML slice table), Export Layers to Files, Contact Sheet,
+  Find Photos, raster PDF, Paths to Illustrator, File Info, Print, Scripts.
+
+### Menus and panels
+Every PhotoCraft menu, end to end:
+- **Edit:** Fill, Stroke, Fade, Content-Aware Scale, Puppet Warp, Perspective Warp, Find and Replace Text.
+- **Image:** Shadows/Highlights, HDR Toning, Match Color, Replace Color, Equalize, Trim, Reveal All, Apply Image,
+  Calculations, Variables, Trap, Analysis.
+- **Layer:** Copy CSS, Create Layers from a style, Vector Mask commands, Smart Object commands, Rasterize, Arrange,
+  Combine Shapes, Align and Distribute, Lock, Link, Matting.
+- **Type:** Create Work Path, Convert to Shape, Point/Paragraph text, Anti-Alias, Paste Lorem Ipsum, missing fonts.
+- **Select:** Reselect, Color Range (all presets, live mask), Focus Area, Sky, Grow, Similar, Transform Selection,
+  Quick Mask (Q), Load/Save Selection.
+- **View:** Proof Setup (plates, colour-blind proofs), Proof Colors, Gamut Warning, rulers (Ctrl+R), Snap, guides and
+  guide layouts, Pattern Preview, Pixel Art Preview. Filter > Render > Relight and Filter > Other > Color to Alpha.
+- **Window:** workspaces and themes, Navigator, Histogram, History (snapshots), Actions (record and play), Channels,
+  Color, Swatches, Gradients, Patterns, Brushes, Glyphs, Info, Properties, Timeline and more.
+- **Help:** live menu search, the keyboard shortcuts reference, System Info.
 
 ### 8. Workspace
 The usual layout: menus, a contextual tool options bar, the tools down the left, the canvas in the middle, the
