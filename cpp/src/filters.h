@@ -299,6 +299,11 @@ void fxTraceContour(Work& w, float level, bool upper);
 void fxWind(Work& w, int method, bool fromRight, uint32_t seed);
 void fxWindDirect(Work& w, int method, bool fromRight, uint32_t seed);
 
+// ---------- Group 9: Video (filter_video.cpp) ----------
+// after PhotoCraft (crates/algo/src/video.rs)
+void fxDeInterlace(Work& w, FxBox b, bool eliminateEven, bool interpolate);
+void fxNtscColors(Work& w);
+
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);
 bool filterHasDialog(const std::string& id);

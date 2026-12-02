@@ -878,6 +878,80 @@ static bool testStylizeDiffuseExtrudeTilesTraceWindOil() {
     return true;
 }
 
+// after PhotoCraft (crates/algo/src/video.rs tests)
+static bool testVideoDeInterlaceAndNtscColors() {
+    // 1. De-Interlace: all 4 (eliminateEven, interpolate) combos with bounds-relative parity
+    Work src = makeWork(2, 5, 0, 0, 0, 1);
+    const float vals[5] = {0.0f, 0.2f, 0.6f, 0.8f, 1.0f};
+    for (int y = 0; y < 5; ++y)
+        for (int x = 0; x < 2; ++x) {
+            float* p = src.at(x, y);
+            p[0] = vals[y]; p[1] = 1.0f - vals[y]; p[2] = vals[y] * 0.5f; p[3] = 1.0f;
+        }
+    struct Case { bool even; bool interp; int nb[5][2]; };
+    const Case cases[4] = {
+        {false, false, {{1,1},{1,1},{1,1},{3,3},{3,3}}},
+        {false, true,  {{1,1},{1,1},{1,3},{3,3},{3,3}}},
+        {true,  false, {{0,0},{0,0},{2,2},{2,2},{4,4}}},
+        {true,  true,  {{0,0},{0,2},{2,2},{2,4},{4,4}}},
+    };
+    for (const auto& cs : cases) {
+        Work out = src;
+        fxDeInterlace(out, {0, 0, 2, 5}, cs.even, cs.interp);
+        for (int y = 0; y < 5; ++y) {
+            const float* pa = src.at(0, cs.nb[y][0]);
+            const float* pc = src.at(0, cs.nb[y][1]);
+            const float* got = out.at(0, y);
+            for (int c = 0; c < 4; ++c) {
+                if (std::fabs(got[c] - 0.5f * (pa[c] + pc[c])) > 1e-5f) return false;
+            }
+        }
+    }
+    // Alpha-weighted interpolation & outside-bounds preservation
+    Work aw = makeWork(1, 3, 0, 0, 0, 1);
+    aw.at(0, 0)[0] = 1.0f; aw.at(0, 0)[3] = 0.25f;
+    aw.at(0, 1)[1] = 1.0f; aw.at(0, 1)[3] = 1.0f;
+    aw.at(0, 2)[2] = 1.0f; aw.at(0, 2)[3] = 0.75f;
+    fxDeInterlace(aw, {0, 0, 1, 3}, true, true);
+    if (std::fabs(aw.at(0, 1)[0] - 0.25f) > 1e-5f || std::fabs(aw.at(0, 1)[2] - 0.75f) > 1e-5f ||
+        std::fabs(aw.at(0, 1)[3] - 0.5f) > 1e-5f) return false;
+
+    Work sub = src;
+    fxDeInterlace(sub, {0, 1, 2, 4}, false, true);
+    for (int c = 0; c < 4; ++c) {
+        if (sub.at(0, 0)[c] != src.at(0, 0)[c] || sub.at(0, 4)[c] != src.at(0, 4)[c]) return false;
+    }
+
+    // 2. NTSC Colors: safe colours untouched; saturated colours keep luma & alpha and meet -20..120 IRE
+    Work safe = makeWork(1, 5, 0, 0, 0, 1);
+    const float safeCols[5][4] = {{0,0,0,0}, {0.5f,0.5f,0.5f,0.25f}, {1,1,1,0.75f}, {0.2f,0.3f,0.4f,1}, {1,0,1,1}};
+    for (int y = 0; y < 5; ++y) std::memcpy(safe.at(0, y), safeCols[y], 16);
+    const Work safeBefore = safe;
+    fxNtscColors(safe);
+    if (safe.px != safeBefore.px) return false;
+
+    const float lo = (-20.0f - 7.5f) / 92.5f, hi = (120.0f - 7.5f) / 92.5f;
+    const float satCols[4][4] = {{1,0,0,0}, {0,0,1,0.25f}, {1,1,0,0.5f}, {0,1,1,0.75f}};
+    Work sat = makeWork(1, 4, 0, 0, 0, 1);
+    for (int y = 0; y < 4; ++y) std::memcpy(sat.at(0, y), satCols[y], 16);
+    const Work satBefore = sat;
+    fxNtscColors(sat);
+    auto yiqC = [](const float* p, float& yOut, float& cOut) {
+        yOut = 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2];
+        const float ii = 0.595716f * p[0] - 0.274453f * p[1] - 0.321263f * p[2];
+        const float qq = 0.211456f * p[0] - 0.522591f * p[1] + 0.311135f * p[2];
+        cOut = std::hypot(ii, qq);
+    };
+    for (int y = 0; y < 4; ++y) {
+        float y0, c0, y1, c1;
+        yiqC(&satBefore.px[y * 4], y0, c0);
+        yiqC(sat.at(0, y), y1, c1);
+        if (!(c1 < c0 && std::fabs(y1 - y0) < 5e-4f && y1 - c1 >= lo - 5e-4f && y1 + c1 <= hi + 5e-4f)) return false;
+        if (sat.at(0, y)[3] != satBefore.px[y * 4 + 3]) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -899,6 +973,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Render: Flame (6 types), Tree (34 species + clip) and Picture Frame (16 styles)", testRenderFlameTreePictureFrame},
         {"Sharpen: Sharpen/More/Edges, exact Unsharp Mask threshold & Smart Sharpen NR", testSharpenPresetsExactAndSmart},
         {"Stylize: Diffuse, Extrude (swept==direct), Wind (scatter==direct), Tiles, Trace, Oil Paint", testStylizeDiffuseExtrudeTilesTraceWindOil},
+        {"Video: De-Interlace (bounds-relative parity, alpha weight) and NTSC Colors (-20..120 IRE)", testVideoDeInterlaceAndNtscColors},
     };
     int failed = 0;
     for (const Test& t : tests) {

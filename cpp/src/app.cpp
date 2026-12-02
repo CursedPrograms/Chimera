@@ -12374,6 +12374,11 @@ static void menus() {
             if (item("Wind...")) openFilterDlg("filter.stylize.wind");
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("Video")) {
+            if (item("De-Interlace...")) openFilterDlg("filter.video.deInterlace");
+            if (item("NTSC Colors")) runOneShotFilter("filter.video.ntscColors");
+            ImGui::EndMenu();
+        }
         if (ImGui::BeginMenu("Other")) { if (item("High Pass...")) openDlg(D_HIGHPASS); ImGui::EndMenu(); }
         ImGui::Separator();
         if (ImGui::BeginMenu("Changeling")) { changelingMenu(); ImGui::EndMenu(); }

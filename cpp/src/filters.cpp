@@ -295,6 +295,13 @@ FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], con
         r.pi[1] = 0; // 0=From the Right, 1=From the Left
         r.pi[2] = 0; // seed
     }
+    // ---- Video ----
+    else if (id == "filter.video.deInterlace") {
+        r.label = "De-Interlace";
+        r.pi[0] = 0; // 0=Odd Fields, 1=Even Fields
+        r.pi[1] = 0; // 0=Interpolation, 1=Duplication
+    }
+    else if (id == "filter.video.ntscColors") { r.label = "NTSC Colors"; }
     // ---- Existing Chimera filters (for Last Filter & Smart Filters) ----
     else if (id == "filter.distort.twirl") { r.label = "Twirl"; r.pf[0] = 50.0f; }
     else if (id == "filter.distort.pinch") { r.label = "Pinch"; r.pf[0] = 50.0f; }
@@ -586,6 +593,10 @@ bool applyFilterRecord(Work& w, const Doc& doc, FxBox b, const FilterRecord& r) 
     }
     if (id == "filter.stylize.traceContour") { fxTraceContour(w, r.pf[0], r.pi[0] == 1); return true; }
     if (id == "filter.stylize.wind") { fxWind(w, r.pi[0], r.pi[1] == 0, (uint32_t)r.pi[2]); return true; }
+
+    // ---- Video ----
+    if (id == "filter.video.deInterlace") { fxDeInterlace(w, b, r.pi[0] == 1, r.pi[1] == 0); return true; }
+    if (id == "filter.video.ntscColors") { fxNtscColors(w); return true; }
 
     // ---- Existing filters ----
     if (id == "filter.distort.twirl") { fxTwirl(w, b, r.pf[0]); return true; }
@@ -1045,6 +1056,12 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
         const char* dirs[] = {"From the Right", "From the Left"};
         ch |= ImGui::Combo("Direction", &r.pi[1], dirs, 2);
         if (ImGui::Button("Randomize")) { r.pi[2] = (int)(SDL_GetTicks() * 2654435761u >> 8); ch = true; }
+    }
+    else if (id == "filter.video.deInterlace") {
+        const char* elim[] = {"Odd Fields", "Even Fields"};
+        ch |= ImGui::Combo("Eliminate", &r.pi[0], elim, 2);
+        const char* create[] = {"Interpolation", "Duplication"};
+        ch |= ImGui::Combo("Create New Fields by", &r.pi[1], create, 2);
     }
 
     return ch;
