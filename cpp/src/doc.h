@@ -79,6 +79,31 @@ struct Fill {
 };
 const char* gradStyleName(int s);
 
+// Unified filter record used by Filter dialogs, Last Filter (Ctrl+F), and non-destructive Smart Filters.
+// after PhotoCraft (crates/doc/src/lib.rs SmartFilter)
+struct FilterRecord {
+    std::string id;         // PhotoCraft command id, e.g. "filter.blur.surfaceBlur"
+    std::string label;      // Display / history name, e.g. "Surface Blur"
+    float pf[16] = {};      // Float parameters
+    int pi[16] = {};        // Int / enum parameters
+    bool pb[8] = {};        // Bool parameters
+    uint8_t fg[3] = {0, 0, 0};
+    uint8_t bg[3] = {255, 255, 255};
+    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    std::vector<float> extraF;
+    std::vector<int> extraI;
+    std::string extraStr;
+
+    bool valid() const { return !id.empty(); }
+};
+
+struct SmartFilter {
+    FilterRecord rec;
+    int blend = 0;          // BlendMode (BM_Normal = 0)
+    float opacity = 1.0f;   // 0..1
+    bool visible = true;
+};
+
 struct Layer {
     std::string name = "Layer";
     Image img;
@@ -129,6 +154,13 @@ struct Layer {
             vectorMaskRaster.size() != (size_t)vectorMaskWidth * vectorMaskHeight) return 0;
         return vectorMaskRaster[(size_t)y * vectorMaskWidth + x];
     }
+    // Non-destructive Smart Object / Smart Filters, after PhotoCraft (crates/doc/src/lib.rs SmartObject/SmartFilter)
+    bool isSmart = false;
+    Image smartSrc;                              // original unfiltered pixels (same size as img)
+    std::vector<SmartFilter> smartFilters;       // bottom-to-top non-destructive filter stack
+    bool smartFiltersEnabled = true;             // master toggle for the whole smart filter stack
+    bool hasFilterMask = false, filterMaskOn = true;
+    std::vector<uint8_t> filterMask;             // same size as smartSrc when hasFilterMask; 255 = filtered, 0 = unfiltered
     uint8_t combinedMaskAt(int lx, int ly, int x, int y) const {
         const uint8_t pixel = hasMask && maskOn ? mask[(size_t)ly * img.w + lx] : 255;
         return (uint8_t)((pixel * vectorMaskAt(x, y) + 127) / 255);

@@ -8,22 +8,7 @@
 #include <string>
 #include <vector>
 
-// ---------- shared filter record (used by dialogs, Last Filter, and Smart Filters) ----------
-struct FilterRecord {
-    std::string id;         // PhotoCraft command id, e.g. "filter.blur.surfaceBlur"
-    std::string label;      // Display / history name, e.g. "Surface Blur"
-    float pf[16] = {};      // Float parameters
-    int pi[16] = {};        // Int / enum parameters
-    bool pb[8] = {};        // Bool parameters
-    uint8_t fg[3] = {0, 0, 0};
-    uint8_t bg[3] = {255, 255, 255};
-    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    std::vector<float> extraF;
-    std::vector<int> extraI;
-    std::string extraStr;
-
-    bool valid() const { return !id.empty(); }
-};
+// FilterRecord and SmartFilter are defined in doc.h (included via fx.h -> ops.h -> doc.h).
 
 // Shared deterministic hash in [0, 1) after PhotoCraft (crates/algo/src/noise.rs hash01)
 float fxHash01(int x, int y, uint32_t c, uint32_t seed);
@@ -553,6 +538,14 @@ void fxCameraRawDevelop(Work& w, const FxCameraRaw& p, bool keepFloat = false);
 void packCameraRaw(FilterRecord& r, const FxCameraRaw& p);
 FxCameraRaw unpackCameraRaw(const FilterRecord& r);
 bool drawCameraRawUI(FilterRecord& r, const Doc& doc);
+
+// ---------- Group 12: Smart Filters (filters.cpp) ----------
+// after PhotoCraft (crates/doc/src/lib.rs SmartObject/SmartFilter, crates/engine/src/cmd/smart_cmds/rendering.rs)
+bool convertLayerForSmartFilters(Doc& d, int layerIndex);
+bool rasterizeSmartLayer(Layer& l);
+void rebuildSmartLayer(const Doc& d, Layer& l);
+void addSmartFilter(Doc& d, int layerIndex, const FilterRecord& rec, int blend = 0, float opacity = 1.0f);
+void addSmartFilterMask(Doc& d, int layerIndex, bool fromSelection);
 
 // ---------- Dispatcher & Dialog UI (filters.cpp) ----------
 FilterRecord filterDefaultRecord(const std::string& id, const uint8_t fg[3], const uint8_t bg[3]);

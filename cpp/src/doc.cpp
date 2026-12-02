@@ -1926,6 +1926,73 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                         (!readPath(r, layer.vectorMaskPath) || !rebuildVectorMask(layer, n.w, n.h))) { r.ok = false; break; }
                 }
             }
+            // after PhotoCraft (crates/doc/src/lib.rs SmartObject/SmartFilter): non-destructive Smart Filters follow VMS1.
+            if (r.ok && r.i < b.size()) {
+                if (r.i + 8 > b.size() || memcmp(b.data() + r.i, "SMF1", 4)) { err = "The project has an unknown extension"; return false; }
+                r.i += 4;
+                const uint32_t layerCount = r.u32();
+                if (layerCount != n.layers.size()) { r.ok = false; }
+                for (uint32_t i = 0; i < layerCount && r.ok; ++i) {
+                    Layer& layer = n.layers[i];
+                    const uint32_t flags = r.u32();
+                    if (flags & ~15u) { r.ok = false; break; }
+                    layer.isSmart = (flags & 1u) != 0;
+                    layer.smartFiltersEnabled = (flags & 2u) != 0;
+                    layer.hasFilterMask = (flags & 4u) != 0;
+                    layer.filterMaskOn = (flags & 8u) != 0;
+                    if (!layer.isSmart) continue;
+                    const auto png = r.bytes();
+                    int sw = 0, sh = 0, sc = 0;
+                    uint8_t* px = png.empty() ? nullptr : stbi_load_from_memory(png.data(), (int)png.size(), &sw, &sh, &sc, 4);
+                    if (!px) { r.ok = false; break; }
+                    layer.smartSrc = Image(sw, sh);
+                    memcpy(layer.smartSrc.px.data(), px, layer.smartSrc.px.size());
+                    stbi_image_free(px);
+                    if (layer.hasFilterMask) {
+                        const auto mp = r.bytes();
+                        int mw = 0, mh = 0, mc = 0;
+                        uint8_t* m = mp.empty() ? nullptr : stbi_load_from_memory(mp.data(), (int)mp.size(), &mw, &mh, &mc, 1);
+                        if (!m || mw != sw || mh != sh) { if (m) stbi_image_free(m); r.ok = false; break; }
+                        layer.filterMask.assign(m, m + (size_t)mw * mh);
+                        stbi_image_free(m);
+                    }
+                    const uint32_t fCount = r.u32();
+                    if (fCount > 256) { r.ok = false; break; }
+                    layer.smartFilters.clear();
+                    layer.smartFilters.reserve(fCount);
+                    for (uint32_t fi = 0; fi < fCount && r.ok; ++fi) {
+                        SmartFilter sf;
+                        const auto idB = r.bytes(), lblB = r.bytes();
+                        if (idB.size() > 256 || lblB.size() > 256) { r.ok = false; break; }
+                        sf.rec.id.assign(idB.begin(), idB.end());
+                        sf.rec.label.assign(lblB.begin(), lblB.end());
+                        sf.blend = std::clamp(r.i32(), 0, BM_Count - 1);
+                        sf.opacity = std::clamp(r.f(), 0.0f, 1.0f);
+                        sf.visible = r.u32() != 0;
+                        const uint32_t fgbg = r.u32();
+                        sf.rec.fg[0] = (uint8_t)(fgbg & 255); sf.rec.fg[1] = (uint8_t)((fgbg >> 8) & 255); sf.rec.fg[2] = (uint8_t)((fgbg >> 16) & 255);
+                        const uint32_t bgp = r.u32();
+                        sf.rec.bg[0] = (uint8_t)(bgp & 255); sf.rec.bg[1] = (uint8_t)((bgp >> 8) & 255); sf.rec.bg[2] = (uint8_t)((bgp >> 16) & 255);
+                        for (int c = 0; c < 4; ++c) sf.rec.color[c] = r.f();
+                        for (int k = 0; k < 16; ++k) sf.rec.pf[k] = r.f();
+                        for (int k = 0; k < 16; ++k) sf.rec.pi[k] = r.i32();
+                        const uint32_t pbm = r.u32();
+                        for (int k = 0; k < 8; ++k) sf.rec.pb[k] = ((pbm >> k) & 1u) != 0;
+                        const uint32_t nEF = r.u32();
+                        if (nEF > 100000) { r.ok = false; break; }
+                        sf.rec.extraF.resize(nEF);
+                        for (uint32_t k = 0; k < nEF; ++k) sf.rec.extraF[k] = r.f();
+                        const uint32_t nEI = r.u32();
+                        if (nEI > 100000) { r.ok = false; break; }
+                        sf.rec.extraI.resize(nEI);
+                        for (uint32_t k = 0; k < nEI; ++k) sf.rec.extraI[k] = r.i32();
+                        const auto es = r.bytes();
+                        if (es.size() > 65536) { r.ok = false; break; }
+                        sf.rec.extraStr.assign(es.begin(), es.end());
+                        layer.smartFilters.push_back(std::move(sf));
+                    }
+                }
+            }
             for (const LayerGroup& g : n.groups) {
                 if (g.stackIndex < 0 || g.stackIndex > (int)n.layers.size()) { r.ok = false; break; }
                 int parent = g.parentId;
@@ -2177,6 +2244,47 @@ bool saveProject(const Doc& d, const std::string& path, std::string& err) {
         putF(o, layer.vectorMaskDensity);
         putF(o, layer.vectorMaskFeather);
         if (layer.hasVectorMask) putPath(o, layer.vectorMaskPath);
+    }
+    // after PhotoCraft (crates/doc/src/lib.rs SmartObject/SmartFilter): non-destructive Smart Filters follow VMS1.
+    const bool anySmart = std::any_of(d.layers.begin(), d.layers.end(), [](const Layer& l) { return l.isSmart; });
+    if (anySmart) {
+        o.insert(o.end(), {'S', 'M', 'F', '1'});
+        putU32(o, (uint32_t)d.layers.size());
+        for (const Layer& layer : d.layers) {
+            const uint32_t flags = (layer.isSmart ? 1u : 0u) | (layer.smartFiltersEnabled ? 2u : 0u) |
+                                   (layer.hasFilterMask ? 4u : 0u) | (layer.filterMaskOn ? 8u : 0u);
+            putU32(o, flags);
+            if (!layer.isSmart) continue;
+            std::vector<uint8_t> png;
+            stbi_write_png_to_func(toVec, &png, layer.smartSrc.w, layer.smartSrc.h, 4, layer.smartSrc.px.data(), layer.smartSrc.w * 4);
+            putBytes(o, png.data(), png.size());
+            if (layer.hasFilterMask) {
+                std::vector<uint8_t> mp;
+                stbi_write_png_to_func(toVec, &mp, layer.smartSrc.w, layer.smartSrc.h, 1, layer.filterMask.data(), layer.smartSrc.w);
+                putBytes(o, mp.data(), mp.size());
+            }
+            putU32(o, (uint32_t)layer.smartFilters.size());
+            for (const SmartFilter& sf : layer.smartFilters) {
+                putBytes(o, (const uint8_t*)sf.rec.id.data(), sf.rec.id.size());
+                putBytes(o, (const uint8_t*)sf.rec.label.data(), sf.rec.label.size());
+                putU32(o, (uint32_t)sf.blend);
+                putF(o, sf.opacity);
+                putU32(o, sf.visible ? 1u : 0u);
+                putU32(o, (uint32_t)sf.rec.fg[0] | ((uint32_t)sf.rec.fg[1] << 8) | ((uint32_t)sf.rec.fg[2] << 16));
+                putU32(o, (uint32_t)sf.rec.bg[0] | ((uint32_t)sf.rec.bg[1] << 8) | ((uint32_t)sf.rec.bg[2] << 16));
+                for (int c = 0; c < 4; ++c) putF(o, sf.rec.color[c]);
+                for (int k = 0; k < 16; ++k) putF(o, sf.rec.pf[k]);
+                for (int k = 0; k < 16; ++k) putU32(o, (uint32_t)sf.rec.pi[k]);
+                uint32_t pbm = 0;
+                for (int k = 0; k < 8; ++k) if (sf.rec.pb[k]) pbm |= (1u << k);
+                putU32(o, pbm);
+                putU32(o, (uint32_t)sf.rec.extraF.size());
+                for (float v : sf.rec.extraF) putF(o, v);
+                putU32(o, (uint32_t)sf.rec.extraI.size());
+                for (int v : sf.rec.extraI) putU32(o, (uint32_t)v);
+                putBytes(o, (const uint8_t*)sf.rec.extraStr.data(), sf.rec.extraStr.size());
+            }
+        }
     }
     if (!writeFile(path, o)) { err = "Can't write " + path; return false; }
     return true;

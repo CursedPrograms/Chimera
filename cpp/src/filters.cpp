@@ -2,6 +2,7 @@
 // Keeps every PhotoCraft filter's parameters, live preview, Last Filter (Ctrl+F),
 // and Smart Filters driven from one table.
 #include "filters.h"
+#include "blend.h"
 #include "doc.h"
 #include <SDL.h>
 #include <imgui.h>
@@ -1307,6 +1308,233 @@ bool drawFilterDialogUI(FilterRecord& r, const Doc& doc) {
     else if (id == "filter.cameraRaw") {
         ch |= drawCameraRawUI(r, doc);
     }
+    // ---- Legacy filter dialogs (so Last Filter Ctrl+Alt+F & Smart Filters edit them live) ----
+    else if (id == "filter.blur.boxBlur") {
+        ImGui::SliderFloat("Radius (px)", &r.pf[0], 1.0f, 100.0f, "%.0f", ImGuiSliderFlags_Logarithmic); ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.blur.gaussianBlur") {
+        ImGui::SliderFloat("Radius (px)", &r.pf[0], 0.1f, 250.0f, "%.1f", ImGuiSliderFlags_Logarithmic); ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.blur.motionBlur") {
+        ImGui::SliderFloat("Angle", &r.pf[0], -180.0f, 180.0f, "%.0f deg"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Distance (px)", &r.pf[1], 1.0f, 500.0f, "%.0f", ImGuiSliderFlags_Logarithmic); ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.blur.radialBlur") {
+        ImGui::SliderFloat("Amount", &r.pf[0], 1.0f, 100.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* methods[] = {"Spin", "Zoom"}; ch |= ImGui::Combo("Blur Method", &r.pi[0], methods, 2);
+        const char* quals[] = {"Draft", "Good", "Best"}; ch |= ImGui::Combo("Quality", &r.pi[1], quals, 3);
+        ImGui::SliderFloat("Center X", &r.pf[1], 0.0f, 1.0f, "%.2f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Center Y", &r.pf[2], 0.0f, 1.0f, "%.2f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.sharpen.unsharpMask") {
+        ImGui::SliderFloat("Amount", &r.pf[0], 1.0f, 500.0f, "%.0f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Radius (px)", &r.pf[1], 0.1f, 100.0f, "%.1f", ImGuiSliderFlags_Logarithmic); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Threshold", &r.pf[2], 0.0f, 255.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.other.highPass") {
+        ImGui::SliderFloat("Radius (px)", &r.pf[0], 0.1f, 250.0f, "%.1f", ImGuiSliderFlags_Logarithmic); ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.distort.twirl") {
+        ImGui::SliderFloat("Angle", &r.pf[0], -999.0f, 999.0f, "%.0f deg"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.distort.pinch") {
+        ImGui::SliderFloat("Amount", &r.pf[0], -100.0f, 100.0f, "%.0f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.distort.spherize") {
+        ImGui::SliderFloat("Amount", &r.pf[0], -100.0f, 100.0f, "%.0f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* modes[] = {"Normal", "Horizontal Only", "Vertical Only"}; ch |= ImGui::Combo("Mode", &r.pi[0], modes, 3);
+    }
+    else if (id == "filter.distort.wave") {
+        ImGui::SliderInt("Generators", &r.pi[0], 1, 50); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Wavelength Min", &r.pf[0], 1.0f, 500.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Wavelength Max", &r.pf[1], 1.0f, 500.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Amplitude Min", &r.pf[2], 1.0f, 200.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Amplitude Max", &r.pf[3], 1.0f, 200.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* types[] = {"Sine", "Triangle", "Square"}; ch |= ImGui::Combo("Type", &r.pi[1], types, 3);
+    }
+    else if (id == "filter.distort.ripple") {
+        ImGui::SliderFloat("Amount", &r.pf[0], -999.0f, 999.0f, "%.0f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        const char* sz[] = {"Small", "Medium", "Large"}; ch |= ImGui::Combo("Size", &r.pi[0], sz, 3);
+    }
+    else if (id == "filter.distort.polarCoordinates") {
+        const char* modes[] = {"Rectangular to Polar", "Polar to Rectangular"}; ch |= ImGui::Combo("Mode", &r.pi[0], modes, 2);
+    }
+    else if (id == "filter.noise.addNoise") {
+        ImGui::SliderFloat("Amount", &r.pf[0], 0.1f, 400.0f, "%.1f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ch |= ImGui::Checkbox("Gaussian", &r.pb[0]);
+        ch |= ImGui::Checkbox("Monochromatic", &r.pb[1]);
+    }
+    else if (id == "filter.noise.median") {
+        ImGui::SliderInt("Radius (px)", &r.pi[0], 1, 50); ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.pixelate.crystallize" || id == "filter.pixelate.mosaic" || id == "filter.pixelate.pointillize") {
+        ImGui::SliderFloat("Cell Size (px)", &r.pf[0], 2.0f, 300.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
+    else if (id == "filter.stylize.emboss") {
+        ImGui::SliderFloat("Angle", &r.pf[0], -180.0f, 180.0f, "%.0f deg"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Height (px)", &r.pf[1], 1.0f, 10.0f, "%.0f"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SliderFloat("Amount", &r.pf[2], 1.0f, 500.0f, "%.0f%%"); ch |= ImGui::IsItemDeactivatedAfterEdit();
+    }
 
     return ch;
+}
+
+// ===========================================================================
+// Group 12: Smart Filters (after PhotoCraft crates/engine/src/cmd/smart_cmds/)
+// ===========================================================================
+
+// after PhotoCraft (crates/engine/src/cmd/smart_cmds/rendering.rs blend_surfaces)
+static void blendSmartWork(const Work& base, const Work& top, Work& out, int mode, float opacity) {
+    opacity = std::clamp(opacity, 0.0f, 1.0f);
+    if (opacity <= 0.0f) { out = base; return; }
+    if (mode == BM_Normal && opacity >= 0.9999f) { out = top; return; }
+    const int W = base.w, H = base.h;
+    const size_t N = (size_t)W * H;
+    out = base;
+    bool compositeCoverage = false;
+    if (mode != BM_Normal) {
+        for (size_t i = 0; i < N; ++i) {
+            if (base.px[i * 4 + 3] != top.px[i * 4 + 3]) { compositeCoverage = true; break; }
+        }
+    }
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t i = (size_t)y * W + x;
+            const float* b = &base.px[i * 4];
+            const float* t = &top.px[i * 4];
+            float* o = &out.px[i * 4];
+            if (compositeCoverage) {
+                float dst[4] = {b[0], b[1], b[2], b[3]};
+                float src[4] = {t[0], t[1], t[2], t[3] * opacity};
+                compositePixel(mode, dst, src, x, y);
+                for (int c = 0; c < 4; ++c) o[c] = dst[c];
+                continue;
+            }
+            float blended[3];
+            blendRGB(mode, b, t, blended);
+            const float a = b[3] + (t[3] - b[3]) * opacity;
+            o[3] = std::clamp(a, 0.0f, 1.0f);
+            if (a > 1e-6f) {
+                for (int c = 0; c < 3; ++c) {
+                    o[c] = std::clamp((b[c] * b[3] * (1.0f - opacity) + blended[c] * t[3] * opacity) / a, 0.0f, 1.0f);
+                }
+            } else {
+                o[0] = o[1] = o[2] = 0.0f;
+            }
+        }
+    }
+}
+
+bool convertLayerForSmartFilters(Doc& d, int layerIndex) {
+    if (layerIndex < 0 || layerIndex >= (int)d.layers.size()) return false;
+    Layer& l = d.layers[layerIndex];
+    if (l.isAdjust() || l.isSmart) return false;
+    if (l.isFill() || l.isShape() || l.isText()) {
+        renderFill(d, l);
+        l.fill = Fill{};
+        l.shape = Shape{};
+        l.hasText = false;
+        l.frame = false;
+    }
+    l.smartSrc = l.img;
+    l.isSmart = true;
+    l.smartFiltersEnabled = true;
+    l.smartFilters.clear();
+    l.hasFilterMask = false;
+    l.filterMaskOn = true;
+    l.filterMask.clear();
+    return true;
+}
+
+bool rasterizeSmartLayer(Layer& l) {
+    if (!l.isSmart) return false;
+    l.isSmart = false;
+    l.smartSrc = Image();
+    l.smartFilters.clear();
+    l.smartFiltersEnabled = true;
+    l.hasFilterMask = false;
+    l.filterMaskOn = true;
+    l.filterMask.clear();
+    return true;
+}
+
+// after PhotoCraft (crates/engine/src/cmd/smart_cmds/rendering.rs apply_smart_filters)
+void rebuildSmartLayer(const Doc& d, Layer& l) {
+    if (!l.isSmart || l.smartSrc.w <= 0 || l.smartSrc.h <= 0) return;
+    const int W = l.smartSrc.w, H = l.smartSrc.h;
+    const size_t N = (size_t)W * H;
+    Work placed;
+    placed.w = W; placed.h = H; placed.ox = l.x; placed.oy = l.y;
+    placed.px.resize(N * 4);
+    for (size_t i = 0; i < N * 4; ++i) placed.px[i] = l.smartSrc.px[i] / 255.0f;
+
+    Work cur = placed;
+    const FxBox b{0, 0, W, H};
+    if (l.smartFiltersEnabled) {
+        for (const SmartFilter& sf : l.smartFilters) {
+            if (!sf.visible || !sf.rec.valid()) continue;
+            Work filtered = cur;
+            applyFilterRecord(filtered, d, b, sf.rec);
+            if (sf.blend == BM_Normal && sf.opacity >= 0.9999f) {
+                cur = std::move(filtered);
+            } else {
+                Work mixed;
+                blendSmartWork(cur, filtered, mixed, sf.blend, sf.opacity);
+                cur = std::move(mixed);
+            }
+        }
+    }
+
+    if (l.hasFilterMask && l.filterMaskOn && l.filterMask.size() == N) {
+        for (size_t i = 0; i < N; ++i) {
+            const float m = l.filterMask[i] / 255.0f;
+            if (m >= 0.999f) continue;
+            const float* u = &placed.px[i * 4];
+            float* f = &cur.px[i * 4];
+            if (m <= 0.001f) { for (int c = 0; c < 4; ++c) f[c] = u[c]; continue; }
+            const float a = u[3] * (1.0f - m) + f[3] * m;
+            if (a > 1e-6f) {
+                for (int c = 0; c < 3; ++c) f[c] = (u[c] * u[3] * (1.0f - m) + f[c] * f[3] * m) / a;
+            } else {
+                f[0] = f[1] = f[2] = 0.0f;
+            }
+            f[3] = a;
+        }
+    }
+
+    if (l.img.w != W || l.img.h != H) l.img = Image(W, H);
+    for (size_t i = 0; i < N * 4; ++i) l.img.px[i] = to8(cur.px[i]);
+}
+
+void addSmartFilterMask(Doc& d, int layerIndex, bool fromSelection) {
+    if (layerIndex < 0 || layerIndex >= (int)d.layers.size()) return;
+    Layer& l = d.layers[layerIndex];
+    if (!l.isSmart || l.smartSrc.w <= 0 || l.smartSrc.h <= 0) return;
+    const int W = l.smartSrc.w, H = l.smartSrc.h;
+    l.hasFilterMask = true;
+    l.filterMaskOn = true;
+    l.filterMask.assign((size_t)W * H, 255);
+    if (fromSelection && d.hasSel()) {
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const int cx = l.x + x, cy = l.y + y;
+                l.filterMask[(size_t)y * W + x] = (cx >= 0 && cy >= 0 && cx < d.w && cy < d.h) ? d.selAt(cx, cy) : 0;
+            }
+        }
+    }
+    rebuildSmartLayer(d, l);
+}
+
+void addSmartFilter(Doc& d, int layerIndex, const FilterRecord& rec, int blend, float opacity) {
+    if (layerIndex < 0 || layerIndex >= (int)d.layers.size() || !rec.valid()) return;
+    Layer& l = d.layers[layerIndex];
+    if (!l.isSmart) return;
+    if (d.hasSel() && !l.hasFilterMask) addSmartFilterMask(d, layerIndex, true);
+    SmartFilter sf;
+    sf.rec = rec;
+    sf.blend = std::clamp(blend, 0, BM_Count - 1);
+    sf.opacity = std::clamp(opacity, 0.0f, 1.0f);
+    sf.visible = true;
+    l.smartFilters.push_back(std::move(sf));
+    rebuildSmartLayer(d, l);
 }

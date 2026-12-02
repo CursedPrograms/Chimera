@@ -1,10 +1,12 @@
 // Chimera - Filter menu self-tests ported from PhotoCraft (crates/algo/src/* tests).
 #include "filters.h"
+#include "blend.h"
 #include "doc.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 namespace {
@@ -1509,6 +1511,95 @@ static bool testCameraRawPipelineLocalToneDehazeAndCalibration() {
     return true;
 }
 
+// after PhotoCraft (crates/engine/src/cmd/smart_cmds/tests.rs)
+static bool testSmartFiltersStackMaskBlendAndChimeraRoundTrip() {
+    auto fail = [](const char* msg) -> bool { fprintf(stderr, "  SmartFilters fail: %s\n", msg); return false; };
+    Doc d = newDoc(48, 32, false);
+    Layer& l = d.layers[0];
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 48; ++x) {
+            uint8_t* p = l.img.at(x, y);
+            p[0] = (uint8_t)(40 + x * 4);
+            p[1] = (uint8_t)(60 + y * 5);
+            p[2] = (uint8_t)(x < 24 ? 180 : 60);
+            p[3] = 255;
+        }
+    const std::vector<uint8_t> origPx = l.img.px;
+
+    // 1. Convert for Smart Filters preserves source pixels
+    if (!convertLayerForSmartFilters(d, 0) || !l.isSmart || l.smartSrc.px != origPx) return fail("convert");
+    if (convertLayerForSmartFilters(d, 0)) return fail("double convert should refuse");
+
+    // 2. Stack Gaussian Blur + RAW Develop (Camera Raw) non-destructively
+    const uint8_t fg[3] = {0, 0, 0}, bg[3] = {255, 255, 255};
+    FilterRecord blurRec = filterDefaultRecord("filter.blur.gaussianBlur", fg, bg);
+    blurRec.pf[0] = 3.0f;
+    addSmartFilter(d, 0, blurRec);
+    if (l.smartFilters.size() != 1 || l.img.px == origPx || l.smartSrc.px != origPx) return fail("add blur");
+    const std::vector<uint8_t> afterBlur = l.img.px;
+
+    FilterRecord crRec = filterDefaultRecord("filter.cameraRaw", fg, bg);
+    FxCameraRaw cr; cr.exposure = 0.8f; cr.temperature = 40.0f; cr.pointCurve = {{0.0f, 10.0f}, {255.0f, 250.0f}};
+    packCameraRaw(crRec, cr);
+    addSmartFilter(d, 0, crRec, BM_Normal, 0.75f);
+    if (l.smartFilters.size() != 2 || l.img.px == afterBlur || l.smartSrc.px != origPx) return fail("add cr");
+    const std::vector<uint8_t> fullStack = l.img.px;
+
+    // 3. Master disable restores exact original source pixels; re-enable restores stack
+    l.smartFiltersEnabled = false;
+    rebuildSmartLayer(d, l);
+    if (l.img.px != origPx) return fail("disable master");
+    l.smartFiltersEnabled = true;
+    rebuildSmartLayer(d, l);
+    if (l.img.px != fullStack) return fail("reenable master");
+
+    // 4. Individual filter visibility toggle
+    l.smartFilters[1].visible = false;
+    rebuildSmartLayer(d, l);
+    if (l.img.px != afterBlur) return fail("toggle individual");
+    l.smartFilters[1].visible = true;
+
+    // 5. Filter blending options (Multiply @ 50%)
+    l.smartFilters[1].blend = BM_Multiply;
+    l.smartFilters[1].opacity = 0.5f;
+    rebuildSmartLayer(d, l);
+    if (l.img.px == fullStack || l.img.px == afterBlur) return fail("blend options");
+
+    // 6. Smart Filter Mask: left half filtered (255), right half unfiltered (0)
+    addSmartFilterMask(d, 0, false);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 24; x < 48; ++x)
+            l.filterMask[(size_t)y * 48 + x] = 0;
+    rebuildSmartLayer(d, l);
+    // Right side pixel (40, 16) matches original source bit-for-bit; left side (8, 16) is filtered
+    for (int c = 0; c < 4; ++c)
+        if (l.img.at(40, 16)[c] != origPx[((size_t)16 * 48 + 40) * 4 + c]) return fail("filter mask right");
+    if (l.img.at(8, 16)[0] == origPx[((size_t)16 * 48 + 8) * 4 + 0]) return fail("filter mask left");
+
+    // 7. .chimera project save & reload round-trip (SMF1 chunk after VMS1)
+    const std::string tmpPath = (std::filesystem::temp_directory_path() / "chimera_smartfilter_selftest.chimera").string();
+    std::string err;
+    if (!saveProject(d, tmpPath, err)) return fail("saveProject");
+    Doc loaded;
+    const bool okLoad = openDoc(tmpPath, loaded, err);
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
+    if (!okLoad || loaded.layers.size() != 1) return fail("openDoc");
+    const Layer& ll = loaded.layers[0];
+    if (!ll.isSmart || ll.smartSrc.px != origPx || ll.smartFilters.size() != 2 || !ll.hasFilterMask) return fail("loaded meta");
+    if (ll.smartFilters[1].blend != BM_Multiply || std::fabs(ll.smartFilters[1].opacity - 0.5f) > 1e-4f) return fail("loaded blend");
+    const FxCameraRaw loadedCr = unpackCameraRaw(ll.smartFilters[1].rec);
+    if (std::fabs(loadedCr.exposure - 0.8f) > 1e-4f || loadedCr.pointCurve.size() != 2) return fail("loaded cr extra");
+    Layer rebuilt = ll;
+    rebuildSmartLayer(loaded, rebuilt);
+    if (rebuilt.img.px != l.img.px) return fail("rebuilt mismatch");
+
+    // 8. Rasterize keeps rendered appearance and drops smart stack
+    const std::vector<uint8_t> beforeRast = l.img.px;
+    if (!rasterizeSmartLayer(l) || l.isSmart || !l.smartFilters.empty() || l.img.px != beforeRast) return fail("rasterize");
+    return true;
+}
+
 } // namespace
 
 int runFilterSelfTests(int& totalOut) {
@@ -1536,6 +1627,7 @@ int runFilterSelfTests(int& totalOut) {
         {"Liquify: falloff, ForwardWarp/Twirl/Bloat/Pucker/PushLeft, Freeze Lasso & bicubic", testLiquifyFieldToolsFreezeAndBicubic},
         {"Lens/Geo: Lens Correction (auto-scale/CA/vignette), Wide Angle (Cholesky/Woodbury), Vanishing Point", testLensCorrectionWideAngleAndVanishingPoint},
         {"RAW Develop: Camera Raw 9-stage pipeline, Local Laplacian, Whites/Blacks, Dehaze #9273 & Calibration", testCameraRawPipelineLocalToneDehazeAndCalibration},
+        {"Smart Filters: Convert, stack, blend/opacity, filter mask, .chimera SMF1 round-trip & Rasterize", testSmartFiltersStackMaskBlendAndChimeraRoundTrip},
     };
     int failed = 0;
     for (const Test& t : tests) {

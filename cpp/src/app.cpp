@@ -965,6 +965,12 @@ enum Dlg { D_NONE, D_NEW, D_IMGSIZE, D_CANVAS, D_BC, D_HS, D_BW, D_CURVES, D_LEV
 static int dlg = D_NONE; static bool dlgOpen = false;
 static FilterRecord activeFilter;
 static FilterRecord lastFilter;
+static int editSmartFilterIdx = -1;               // >= 0 when D_FILTER edits doc.cur().smartFilters[idx]
+static bool sfBlendOpen = false;                  // Smart Filter Blending Options modal
+static bool sfBlendOpening = false;
+static int sfBlendLayer = -1, sfBlendIdx = -1;
+static int sfBlendMode = 0; static float sfBlendOpacity = 100.0f;
+static Doc sfBlendBackup;
 static Doc dlgBackup; static Work dlgOrig; static bool dlgPreview = true, dlgDirty = false;
 static bool dlgTransformsPath = false;
 static BezierPath dlgPathBackup;
@@ -1186,6 +1192,14 @@ static void preview() {
         return;
     }
     if (!needsTarget(dlg)) return;
+    if (dlg == D_FILTER && editSmartFilterIdx >= 0 && doc.cur().isSmart &&
+        editSmartFilterIdx < (int)doc.cur().smartFilters.size()) {
+        doc.cur().smartFilters[editSmartFilterIdx].rec = activeFilter;
+        doc.cur().smartFilters[editSmartFilterIdx].visible = dlgPreview;
+        rebuildSmartLayer(doc, doc.cur());
+        changed();
+        return;
+    }
     Work r = dlgOrig;
     if (dlgPreview) {
         switch (dlg) {
@@ -1220,8 +1234,8 @@ static void preview() {
     changed();
 }
 
-// Record a legacy filter dialog's parameters into `lastFilter` for Filter > Last Filter (Ctrl+F).
-static void recordLegacyFilter(int d) {
+// Record a legacy filter dialog's parameters into a FilterRecord (for Last Filter Ctrl+F and Smart Filters).
+static FilterRecord recordLegacyFilter(int d) {
     FilterRecord rec;
     memcpy(rec.fg, fg, 3);
     memcpy(rec.bg, bgc, 3);
@@ -1244,15 +1258,88 @@ static void recordLegacyFilter(int d) {
     case D_MEDIAN: rec = filterDefaultRecord("filter.noise.median", fg, bgc); rec.pi[0] = pi[0]; break;
     case D_CRYSTAL: rec = filterDefaultRecord("filter.pixelate.crystallize", fg, bgc); rec.pf[0] = p[0]; rec.pi[0] = pi[0]; break;
     case D_POINTIL: rec = filterDefaultRecord("filter.pixelate.pointillize", fg, bgc); rec.pf[0] = p[0]; rec.pi[0] = pi[0]; break;
-    default: return;
+    default: return FilterRecord{};
     }
     if (rec.valid()) lastFilter = rec;
+    return rec;
 }
 
 static void openFilterDlg(const std::string& id) {
     if (!pixelLayer()) { say("Filters need a pixel layer"); return; }
+    editSmartFilterIdx = -1;
     activeFilter = filterDefaultRecord(id, fg, bgc);
     openDlg(D_FILTER);
+}
+
+static void openEditSmartFilter(int layerIdx, int sfIdx) {
+    if (layerIdx < 0 || layerIdx >= (int)doc.layers.size()) return;
+    Layer& l = doc.layers[layerIdx];
+    if (!l.isSmart || sfIdx < 0 || sfIdx >= (int)l.smartFilters.size()) return;
+    if (!filterHasDialog(l.smartFilters[sfIdx].rec.id)) { say("This smart filter has no editable parameters"); return; }
+    doc.active = layerIdx;
+    doc.editMask = false;
+    editSmartFilterIdx = sfIdx;
+    activeFilter = l.smartFilters[sfIdx].rec;
+    openDlg(D_FILTER);
+}
+
+static void openSmartFilterBlend(int layerIdx, int sfIdx) {
+    if (layerIdx < 0 || layerIdx >= (int)doc.layers.size()) return;
+    Layer& l = doc.layers[layerIdx];
+    if (!l.isSmart || sfIdx < 0 || sfIdx >= (int)l.smartFilters.size()) return;
+    sfBlendBackup = doc;
+    sfBlendLayer = layerIdx;
+    sfBlendIdx = sfIdx;
+    sfBlendMode = l.smartFilters[sfIdx].blend;
+    sfBlendOpacity = l.smartFilters[sfIdx].opacity * 100.0f;
+    sfBlendOpen = true;
+    sfBlendOpening = true;
+}
+
+static void drawSmartFilterBlendModal() {
+    if (!sfBlendOpen) return;
+    if (sfBlendOpening) { ImGui::OpenPopup("Smart Filter Blending Options"); sfBlendOpening = false; }
+    if (!ImGui::BeginPopupModal("Smart Filter Blending Options", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        sfBlendOpen = false;
+        return;
+    }
+    if (sfBlendLayer < 0 || sfBlendLayer >= (int)doc.layers.size() || !doc.layers[sfBlendLayer].isSmart ||
+        sfBlendIdx < 0 || sfBlendIdx >= (int)doc.layers[sfBlendLayer].smartFilters.size()) {
+        sfBlendOpen = false; ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return;
+    }
+    Layer& l = doc.layers[sfBlendLayer];
+    SmartFilter& sf = l.smartFilters[sfBlendIdx];
+    ImGui::Text("Filter: %s", sf.rec.label.c_str());
+    bool ch = false;
+    ch |= lsBlend("Mode", &sfBlendMode);
+    ImGui::SliderFloat("Opacity", &sfBlendOpacity, 0.0f, 100.0f, "%.0f%%");
+    ch |= ImGui::IsItemDeactivatedAfterEdit();
+    if (ch) {
+        sf.blend = sfBlendMode;
+        sf.opacity = std::clamp(sfBlendOpacity / 100.0f, 0.0f, 1.0f);
+        rebuildSmartLayer(doc, l);
+        changed();
+    }
+    ImGui::Separator();
+    if (ImGui::Button("OK", ImVec2(90, 0))) {
+        sf.blend = sfBlendMode;
+        sf.opacity = std::clamp(sfBlendOpacity / 100.0f, 0.0f, 1.0f);
+        rebuildSmartLayer(doc, l);
+        hist.push(sfBlendBackup, "Smart Filter Blending Options");
+        sfBlendBackup = Doc();
+        changed();
+        sfBlendOpen = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(90, 0))) {
+        doc = std::move(sfBlendBackup);
+        sfBlendBackup = Doc();
+        changed();
+        sfBlendOpen = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 static void runOneShotFilter(const std::string& id) {
@@ -1263,6 +1350,12 @@ static void runOneShotFilter(const std::string& id) {
         rec.pi[0] = (int)(SDL_GetTicks() * 2654435761u);
     }
     remember(rec.label.c_str());
+    if (doc.cur().isSmart && !doc.editMask) {
+        addSmartFilter(doc, doc.active, rec);
+        lastFilter = rec;
+        changed();
+        return;
+    }
     Work o = getWork(doc), r = o;
     applyFilterRecord(r, doc, fxBounds(doc, r), rec);
     putWork(doc, o, r);
@@ -1274,11 +1367,17 @@ static void repeatLastFilter(bool reopenDialog = false) {
     if (!lastFilter.valid()) { say("No filter applied yet"); return; }
     if (!pixelLayer()) { say("Filters need a pixel layer"); return; }
     if (reopenDialog && filterHasDialog(lastFilter.id)) {
+        editSmartFilterIdx = -1;
         activeFilter = lastFilter;
         openDlg(D_FILTER);
         return;
     }
     remember(lastFilter.label.c_str());
+    if (doc.cur().isSmart && !doc.editMask) {
+        addSmartFilter(doc, doc.active, lastFilter);
+        changed();
+        return;
+    }
     Work o = getWork(doc), r = o;
     applyFilterRecord(r, doc, fxBounds(doc, r), lastFilter);
     putWork(doc, o, r);
@@ -1305,17 +1404,42 @@ static void closeDlg(bool ok) {
         dlgPathBackup.clear(); dlgPathName.clear(); dlgTransformsPath = false;
     }
     if (needsTarget(dlg)) {
-        if (ok) {
+        if (dlg == D_FILTER && editSmartFilterIdx >= 0 && doc.cur().isSmart &&
+            editSmartFilterIdx < (int)doc.cur().smartFilters.size()) {
+            if (ok) {
+                doc.cur().smartFilters[editSmartFilterIdx].rec = activeFilter;
+                doc.cur().smartFilters[editSmartFilterIdx].visible = true;
+                rebuildSmartLayer(doc, doc.cur());
+                hist.push(dlgBackup, "Edit Smart Filter");
+                lastFilter = activeFilter;
+                changed();
+            } else {
+                doc = dlgBackup;
+                changed();
+            }
+            editSmartFilterIdx = -1;
+        } else if (ok) {
             if (!dlgPreview) { dlgPreview = true; preview(); }
             if (dlg == D_FILTER) {
+                if (doc.cur().isSmart && !doc.editMask) {
+                    addSmartFilter(doc, doc.active, activeFilter);
+                    changed();
+                }
                 hist.push(dlgBackup, activeFilter.label.empty() ? "Filter" : activeFilter.label.c_str());
                 lastFilter = activeFilter;
             } else {
-                recordLegacyFilter(dlg);
-                hist.push(dlgBackup, "Adjustment");
+                FilterRecord lrec = recordLegacyFilter(dlg);
+                if (lrec.valid() && doc.cur().isSmart && !doc.editMask) {
+                    addSmartFilter(doc, doc.active, lrec);
+                    changed();
+                }
+                hist.push(dlgBackup, lrec.valid() ? lrec.label.c_str() : "Adjustment");
             }
+        } else {
+            putWork(doc, dlgOrig, dlgOrig);
+            changed();
+            editSmartFilterIdx = -1;
         }
-        else { putWork(doc, dlgOrig, dlgOrig); changed(); }
         dlgBackup = Doc(); dlgOrig = Work();
     }
     dlg = D_NONE; dlgOpen = false;
@@ -11629,7 +11753,74 @@ static void layersPanel(float height) {
             }
             dl->AddText(ImGui::GetFont(), 15, ImVec2(fp.x + 3, fp.y + 1), l.effectsOn ? C_TEXT : C_DIM, "fx");
         }
-        ImGui::SetCursorScreenPos(ImVec2(a.x, a.y + h + 1));
+        if (l.isSmart) {
+            const float bx = a.x + w - (l.effects.empty() ? 30.0f : 56.0f);
+            dl->AddRectFilled(ImVec2(bx, a.y + 15), ImVec2(bx + 22, a.y + 32), IM_COL32(55, 110, 175, 220), 3.0f);
+            dl->AddText(ImVec2(bx + 3, a.y + 16), IM_COL32(245, 248, 255, 255), "SO");
+        }
+        float nextY = a.y + h + 1;
+        if (l.isSmart && !l.smartFilters.empty()) {
+            ImGui::SetCursorScreenPos(ImVec2(a.x + indent + 18, nextY));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3, 1));
+            if (ImGui::SmallButton(l.smartFiltersEnabled ? "v##sfAll" : "-##sfAll")) {
+                remember(l.smartFiltersEnabled ? "Disable Smart Filters" : "Enable Smart Filters");
+                l.smartFiltersEnabled = !l.smartFiltersEnabled;
+                rebuildSmartLayer(doc, l);
+                changed();
+            }
+            ImGui::SameLine();
+            ImGui::TextColored(l.smartFiltersEnabled ? col4(C_TEXT) : col4(C_DIM), "Smart Filters (%d)", (int)l.smartFilters.size());
+            if (l.hasFilterMask) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton(l.filterMaskOn ? "Mask##sfM" : "Mask(off)##sfM")) {
+                    remember(l.filterMaskOn ? "Disable Filter Mask" : "Enable Filter Mask");
+                    l.filterMaskOn = !l.filterMaskOn;
+                    rebuildSmartLayer(doc, l);
+                    changed();
+                }
+            }
+            nextY = ImGui::GetCursorScreenPos().y + 1;
+            for (int fi = (int)l.smartFilters.size() - 1; fi >= 0; --fi) {
+                ImGui::PushID(fi);
+                SmartFilter& sf = l.smartFilters[fi];
+                ImGui::SetCursorScreenPos(ImVec2(a.x + indent + 28, nextY));
+                if (ImGui::SmallButton(sf.visible ? "O##eye" : ".##eye")) {
+                    remember(sf.visible ? "Hide Smart Filter" : "Show Smart Filter");
+                    sf.visible = !sf.visible;
+                    rebuildSmartLayer(doc, l);
+                    changed();
+                }
+                ImGui::SameLine();
+                const std::string sfName = sf.rec.label.empty() ? sf.rec.id : sf.rec.label;
+                if (ImGui::Selectable(sfName.c_str(), false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(std::max(60.0f, w - indent - 135.0f), 18))) {
+                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) openEditSmartFilter(i, fi);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Double-click to edit %s", sfName.c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("B##bl")) openSmartFilterBlend(i, fi);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Blending Options (%s, %.0f%%)", blendName(sf.blend), sf.opacity * 100.0f);
+                ImGui::SameLine(0, 2);
+                if (ImGui::SmallButton("^##up") && fi + 1 < (int)l.smartFilters.size()) {
+                    remember("Reorder Smart Filter");
+                    std::swap(l.smartFilters[fi], l.smartFilters[fi + 1]);
+                    rebuildSmartLayer(doc, l);
+                    changed();
+                }
+                ImGui::SameLine(0, 2);
+                if (ImGui::SmallButton("x##del")) {
+                    remember("Delete Smart Filter");
+                    l.smartFilters.erase(l.smartFilters.begin() + fi);
+                    rebuildSmartLayer(doc, l);
+                    changed();
+                    ImGui::PopID();
+                    break;
+                }
+                nextY = ImGui::GetCursorScreenPos().y + 1;
+                ImGui::PopID();
+            }
+            ImGui::PopStyleVar();
+        }
+        ImGui::SetCursorScreenPos(ImVec2(a.x, nextY));
         ImGui::PopID();
     }
     ImGui::EndChild();
@@ -12148,12 +12339,64 @@ static void menus() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Smart Objects")) {
+            Layer& L = doc.cur();
+            if (item("Convert to Smart Object", nullptr, !L.isAdjust() && !L.isSmart)) {
+                remember("Convert to Smart Object");
+                if (convertLayerForSmartFilters(doc, doc.active)) changed();
+            }
+            if (item("Rasterize", nullptr, L.isSmart)) {
+                remember("Rasterize Smart Object");
+                if (rasterizeSmartLayer(L)) changed();
+            }
+            ImGui::Separator();
             const bool canStack = stackCandidateLayers().size() >= 2;
             if (ImGui::BeginMenu("Stack Mode", canStack)) {
                 for (Merge::StackMode m : STACK_MODES) {
                     if (item(Merge::stackModeLabel(m))) runStackMode(m);
                 }
                 ImGui::EndMenu();
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Smart Filter", doc.cur().isSmart)) {
+            Layer& L = doc.cur();
+            const bool hasSF = !L.smartFilters.empty();
+            if (item(L.smartFiltersEnabled ? "Disable Smart Filters" : "Enable Smart Filters", nullptr, hasSF)) {
+                remember(L.smartFiltersEnabled ? "Disable Smart Filters" : "Enable Smart Filters");
+                L.smartFiltersEnabled = !L.smartFiltersEnabled;
+                rebuildSmartLayer(doc, L);
+                changed();
+            }
+            ImGui::Separator();
+            if (item("Add Filter Mask", nullptr, !L.hasFilterMask)) {
+                remember("Add Filter Mask");
+                addSmartFilterMask(doc, doc.active, doc.hasSel());
+                changed();
+            }
+            if (item(L.filterMaskOn ? "Disable Filter Mask" : "Enable Filter Mask", nullptr, L.hasFilterMask)) {
+                remember(L.filterMaskOn ? "Disable Filter Mask" : "Enable Filter Mask");
+                L.filterMaskOn = !L.filterMaskOn;
+                rebuildSmartLayer(doc, L);
+                changed();
+            }
+            if (item("Delete Filter Mask", nullptr, L.hasFilterMask)) {
+                remember("Delete Filter Mask");
+                L.hasFilterMask = false;
+                L.filterMask.clear();
+                rebuildSmartLayer(doc, L);
+                changed();
+            }
+            ImGui::Separator();
+            if (item("Blending Options...", nullptr, hasSF)) {
+                openSmartFilterBlend(doc.active, (int)L.smartFilters.size() - 1);
+            }
+            if (item("Clear Smart Filters", nullptr, hasSF)) {
+                remember("Clear Smart Filters");
+                L.smartFilters.clear();
+                L.hasFilterMask = false;
+                L.filterMask.clear();
+                rebuildSmartLayer(doc, L);
+                changed();
             }
             ImGui::EndMenu();
         }
@@ -12289,6 +12532,11 @@ static void menus() {
     if (ImGui::BeginMenu("Filter", !noDoc)) {
         const std::string lastLabel = lastFilter.valid() ? ("Last Filter (" + lastFilter.label + ")") : "Last Filter";
         if (item(lastLabel.c_str(), "Ctrl+F", lastFilter.valid())) repeatLastFilter(false);
+        ImGui::Separator();
+        if (item("Convert for Smart Filters", nullptr, !doc.cur().isAdjust() && !doc.cur().isSmart)) {
+            remember("Convert for Smart Filters");
+            if (convertLayerForSmartFilters(doc, doc.active)) changed();
+        }
         ImGui::Separator();
         if (item("Filter Gallery...")) openFilterDlg("filter.filterGallery");
         if (item("RAW Develop Filter...", "Shift+Ctrl+A")) openFilterDlg("filter.cameraRaw");
@@ -12778,6 +13026,7 @@ void frame() {
 
     keys();
     drawDialog();
+    drawSmartFilterBlendModal();
     drawChangeling();
     drawBathos();
     drawMimic();
