@@ -37,6 +37,7 @@
 #include "menu_view.h"
 #include "panels_window.h"
 #include "tools_parity.h"
+#include "brush_engine.h"
 #include "spell.h"
 #include "codecs_ext.h"
 
@@ -296,6 +297,60 @@ static char noteAuthorBuf[64] = "";
 static float noteColorOpt[3] = {1.0f, 0.90f, 0.25f};
 static void resetCurrentToolOptions();
 static void resetAllToolOptions();
+static BrushEngine::BrushSettings gActiveBrush;
+static std::vector<BrushEngine::BrushPreset> gEngineBrushes;
+static BrushEngine::StrokeSession gBrushSession;
+static int gBrushSection = 0;
+static char gBrushSearch[96] = "";
+static GLuint gBrushPreviewTex = 0;
+static uint64_t gBrushPreviewSig = 0;
+static Uint32 gBrushStrokeStartTicks = 0;
+static void ensureEngineBrushes() {
+    if (gEngineBrushes.empty()) {
+        gEngineBrushes = BrushEngine::builtinPresets();
+        gActiveBrush.size = brushSize;
+        gActiveBrush.hardness = brushHard;
+        gActiveBrush.opacity = brushOpacity;
+        gActiveBrush.flow = brushFlow;
+        gActiveBrush.blendMode = brushBlendMode;
+        gActiveBrush.smoothing.amount = brushSmoothing;
+        gActiveBrush.spacing = 0.15f;
+    }
+}
+static void syncBrushToOptions() {
+    brushSize = gActiveBrush.size;
+    brushHard = gActiveBrush.hardness;
+    brushOpacity = gActiveBrush.opacity;
+    brushFlow = gActiveBrush.flow;
+    brushBlendMode = gActiveBrush.blendMode;
+    brushSmoothing = gActiveBrush.smoothing.enabled ? gActiveBrush.smoothing.amount : 0.0f;
+}
+static void syncOptionsToBrush() {
+    ensureEngineBrushes();
+    if (std::fabs(gActiveBrush.size - brushSize) > 1e-3f) gActiveBrush.resizeWithDualBrush(brushSize);
+    gActiveBrush.hardness = brushHard;
+    gActiveBrush.opacity = brushOpacity;
+    gActiveBrush.flow = brushFlow;
+    gActiveBrush.blendMode = brushBlendMode;
+    if (brushSmoothing > 0.0f) {
+        gActiveBrush.smoothing.enabled = true;
+        gActiveBrush.smoothing.amount = brushSmoothing;
+    } else if (gActiveBrush.smoothing.amount > 0.0f && brushSmoothing == 0.0f) {
+        gActiveBrush.smoothing.amount = 0.0f;
+    }
+}
+static void uploadBrushPreviewTex(const BrushEngine::BrushSettings& b) {
+    const uint64_t sig = BrushEngine::previewSignature(b);
+    if (gBrushPreviewTex && sig == gBrushPreviewSig) return;
+    gBrushPreviewSig = sig;
+    const float white[4] = {0.92f, 0.92f, 0.94f, 1.0f};
+    const Image strip = BrushEngine::renderPreviewStrip(b, 420, 68, white);
+    if (!gBrushPreviewTex) glGenTextures(1, &gBrushPreviewTex);
+    glBindTexture(GL_TEXTURE_2D, gBrushPreviewTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, strip.w, strip.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, strip.px.data());
+}
 // Keep multi-selection contiguous when Shift-clicking because groups own a range in the flat stack.
 static void selectLayer(int index) {
     layerSelection.erase(std::remove_if(layerSelection.begin(), layerSelection.end(), [](int i) { return i < 0 || i >= (int)doc.layers.size(); }), layerSelection.end());
@@ -4201,10 +4256,23 @@ static void drawEditDialogs() {
     if (ImGui::BeginPopupModal("Brush Name", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::InputText("Name", defNameBuf, sizeof defNameBuf);
         if (ImGui::Button("OK", ImVec2(90, 0))) {
-            MenuEdit::CustomBrushTip tip;
-            if (MenuEdit::defineBrushPresetFromDoc(doc, defNameBuf, tip)) {
-                customBrushTips.push_back(std::move(tip));
-                say("Defined brush preset \"" + customBrushTips.back().name + "\"");
+            ensureEngineBrushes();
+            BrushEngine::GrayTile captured;
+            float capSize = 40.0f;
+            if (BrushEngine::captureSampledTipFromDoc(doc, captured, capSize)) {
+                BrushEngine::BrushPreset bp;
+                bp.name = defNameBuf[0] ? std::string(defNameBuf) : ("Custom Brush " + std::to_string(gEngineBrushes.size() + 1));
+                bp.group = "Custom";
+                bp.builtin = false;
+                bp.brush = gActiveBrush;
+                bp.brush.size = capSize;
+                bp.brush.tip = BrushEngine::TipShape::fromTile(std::move(captured));
+                gActiveBrush = bp.brush;
+                syncBrushToOptions();
+                gEngineBrushes.push_back(std::move(bp));
+                MenuEdit::CustomBrushTip tip;
+                if (MenuEdit::defineBrushPresetFromDoc(doc, defNameBuf, tip)) customBrushTips.push_back(std::move(tip));
+                say("Defined brush preset \"" + gEngineBrushes.back().name + "\"");
             } else say("Nothing opaque to define a brush preset from");
             ImGui::CloseCurrentPopup();
         }
@@ -6400,47 +6468,317 @@ static void drawWindowPanels() {
         ImGui::End();
     }
 
-    // 10. Brushes & 11. Brush Settings (F5)
+    // 10. Brushes & 11. Brush Settings (F5) — after PhotoCraft (panels/brush_panel.rs, brush_sections.rs, brushes_tab.rs)
+    ensureEngineBrushes();
     if (gPanels.brushes) {
-        ImGui::SetNextWindowSize(ImVec2(230, 250), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowPos(ImVec2(1015, 72), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(260, 400), ImGuiCond_FirstUseEver);
         if (ImGui::Begin("Brushes", &gPanels.brushes)) {
-            for (size_t i = 0; i < gBrushPresets.size(); ++i) {
-                const auto& bp = gBrushPresets[i];
-                if (ImGui::Selectable((bp.name + "  (" + std::to_string((int)bp.size) + " px)##bp" + std::to_string(i)).c_str())) {
-                    brushSize = bp.size; brushHard = bp.hardness; brushOpacity = bp.opacity;
-                    gCurBrushSettings = bp;
-                    Toolbar::select(Toolbar::BRUSH); syncTool();
-                }
-            }
-            if (!customBrushTips.empty()) {
-                ImGui::Separator();
-                ImGui::TextDisabled("Custom Brushes");
-                for (size_t i = 0; i < customBrushTips.size(); ++i) {
-                    if (ImGui::Selectable((customBrushTips[i].name + "##cbp" + std::to_string(i)).c_str())) {
-                        brushSize = (float)std::max(customBrushTips[i].w, customBrushTips[i].h);
-                        Toolbar::select(Toolbar::BRUSH); syncTool();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##brSearch", "Search brushes...", gBrushSearch, sizeof gBrushSearch);
+            if (ImGui::SmallButton("Import .abr...")) {
+                const std::string path = fileDialog(false, "Photoshop Brushes (*.abr)\0*.abr\0All Files\0*.*\0", "abr", "");
+                if (!path.empty()) {
+                    std::vector<BrushEngine::BrushPreset> imported;
+                    std::vector<std::string> warns;
+                    std::string err;
+                    if (BrushEngine::loadAbrFile(path, imported, warns, err) && !imported.empty()) {
+                        const size_t cnt = imported.size();
+                        for (auto& bp : imported) gEngineBrushes.push_back(std::move(bp));
+                        say("Imported " + std::to_string(cnt) + " brushes from .abr");
+                    } else {
+                        say("Failed to import .abr: " + err);
                     }
                 }
             }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+ Preset")) {
+                BrushEngine::BrushPreset bp;
+                bp.name = "Custom Brush " + std::to_string(gEngineBrushes.size() + 1);
+                bp.group = "Custom";
+                bp.builtin = false;
+                syncOptionsToBrush();
+                bp.brush = gActiveBrush;
+                gEngineBrushes.push_back(std::move(bp));
+                say("Saved brush preset \"" + gEngineBrushes.back().name + "\"");
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset")) {
+                gEngineBrushes = BrushEngine::builtinPresets();
+                say("Reset default brush presets");
+            }
+            ImGui::Separator();
+
+            std::string q = gBrushSearch;
+            for (char& ch : q) ch = (char)std::tolower((unsigned char)ch);
+
+            // Collect ordered unique group names
+            std::vector<std::string> groups;
+            for (const auto& bp : gEngineBrushes) {
+                const std::string g = bp.group.empty() ? "Custom" : bp.group;
+                if (std::find(groups.begin(), groups.end(), g) == groups.end()) groups.push_back(g);
+            }
+
+            ImGui::BeginChild("##brushListScroll", ImVec2(0, 0), false);
+            for (const auto& grp : groups) {
+                std::vector<size_t> idxs;
+                for (size_t i = 0; i < gEngineBrushes.size(); ++i) {
+                    const std::string g = gEngineBrushes[i].group.empty() ? "Custom" : gEngineBrushes[i].group;
+                    if (g != grp) continue;
+                    if (!q.empty()) {
+                        std::string nm = gEngineBrushes[i].name;
+                        for (char& ch : nm) ch = (char)std::tolower((unsigned char)ch);
+                        if (nm.find(q) == std::string::npos) continue;
+                    }
+                    idxs.push_back(i);
+                }
+                if (idxs.empty()) continue;
+                const std::string hdr = grp + " (" + std::to_string(idxs.size()) + ")##bg_" + grp;
+                if (ImGui::CollapsingHeader(hdr.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+                    for (size_t i : idxs) {
+                        const auto& bp = gEngineBrushes[i];
+                        const std::string tag = bp.brush.tip.isSampled() ? "[Tip] " : "";
+                        const std::string label = tag + bp.name + " (" + std::to_string((int)std::round(bp.brush.size)) + " px)##ebp" + std::to_string(i);
+                        if (ImGui::Selectable(label.c_str())) {
+                            syncOptionsToBrush();
+                            gActiveBrush = bp.pickedOver(gActiveBrush);
+                            syncBrushToOptions();
+                            Toolbar::select(bp.brush.aliased ? Toolbar::PENCIL : Toolbar::BRUSH);
+                            syncTool();
+                        }
+                    }
+                }
+            }
+            ImGui::EndChild();
         }
         ImGui::End();
     }
     if (gPanels.brushSettings) {
-        ImGui::SetNextWindowSize(ImVec2(270, 320), ImGuiCond_FirstUseEver);
+        syncOptionsToBrush();
+        ImGui::SetNextWindowPos(ImVec2(745, 485), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(530, 440), ImGuiCond_FirstUseEver);
         if (ImGui::Begin("Brush Settings", &gPanels.brushSettings)) {
-            if (ImGui::SliderFloat("Size", &brushSize, 1.0f, 500.0f, "%.0f px")) gCurBrushSettings.size = brushSize;
-            float hardPct = brushHard * 100.0f;
-            if (ImGui::SliderFloat("Hardness", &hardPct, 0.0f, 100.0f, "%.0f%%")) { brushHard = hardPct / 100.0f; gCurBrushSettings.hardness = brushHard; }
-            float opPct = brushOpacity * 100.0f;
-            if (ImGui::SliderFloat("Opacity", &opPct, 1.0f, 100.0f, "%.0f%%")) { brushOpacity = opPct / 100.0f; gCurBrushSettings.opacity = brushOpacity; }
-            ImGui::SliderFloat("Spacing", &gCurBrushSettings.spacing, 0.01f, 2.0f, "%.2f");
-            ImGui::SliderFloat("Angle", &gCurBrushSettings.angle, -180.0f, 180.0f, "%.0f deg");
-            ImGui::SliderFloat("Roundness", &gCurBrushSettings.roundness, 0.1f, 1.0f, "%.2f");
-            ImGui::Separator();
-            ImGui::SliderFloat("Size Jitter", &gCurBrushSettings.sizeJitter, 0.0f, 1.0f, "%.2f");
-            ImGui::SliderFloat("Scattering", &gCurBrushSettings.scatter, 0.0f, 2.0f, "%.2f");
-            ImGui::SliderFloat("Opacity Jitter", &gCurBrushSettings.opacityJitter, 0.0f, 1.0f, "%.2f");
-            ImGui::SliderFloat("Smoothing", &gCurBrushSettings.smoothing, 0.0f, 1.0f, "%.2f");
+            static const char* kSecNames[13] = {
+                "Brush Tip Shape", "Shape Dynamics", "Scattering", "Texture", "Dual Brush",
+                "Color Dynamics", "Transfer", "Brush Pose", "Noise", "Wet Edges",
+                "Build-up", "Smoothing", "Protect Texture"
+            };
+            bool* secEn[13] = {
+                nullptr, &gActiveBrush.shapeDynamics.enabled, &gActiveBrush.scattering.enabled,
+                &gActiveBrush.texture.enabled, &gActiveBrush.dualBrush.enabled, &gActiveBrush.colorDynamics.enabled,
+                &gActiveBrush.transfer.enabled, &gActiveBrush.pose.enabled, &gActiveBrush.noise,
+                &gActiveBrush.wetEdges, &gActiveBrush.buildUp, &gActiveBrush.smoothing.enabled, &gActiveBrush.protectTexture
+            };
+            bool* secLock[13] = {
+                nullptr, &gActiveBrush.locks.shapeDynamics, &gActiveBrush.locks.scattering,
+                &gActiveBrush.locks.texture, &gActiveBrush.locks.dualBrush, &gActiveBrush.locks.colorDynamics,
+                &gActiveBrush.locks.transfer, &gActiveBrush.locks.pose, &gActiveBrush.locks.noise,
+                &gActiveBrush.locks.wetEdges, &gActiveBrush.locks.buildUp, &gActiveBrush.locks.smoothing,
+                &gActiveBrush.locks.protectTexture
+            };
+            static const char* kCtrlNames[8] = {
+                "Off", "Fade", "Pen Pressure", "Pen Tilt", "Stylus Wheel", "Rotation", "Initial Direction", "Direction"
+            };
+            static const char* kMaskNames[10] = {
+                "Multiply", "Subtract", "Darken", "Overlay", "Color Dodge",
+                "Color Burn", "Linear Burn", "Hard Mix", "Linear Height", "Height"
+            };
+            static const char* kPatNames[4] = {"Noise", "Canvas", "Paper", "Dots"};
+
+            auto drawDynamic = [&](const char* title, BrushEngine::Dynamic& d, bool allowDir, bool showMin, float maxJitter = 1.0f) {
+                ImGui::PushID(title);
+                float jPct = d.jitter * 100.0f;
+                if (ImGui::SliderFloat(title, &jPct, 0.0f, maxJitter * 100.0f, "%.0f%%")) d.jitter = jPct / 100.0f;
+                int ctrl = (int)d.control;
+                const int nCtrl = allowDir ? 8 : 6;
+                if (ImGui::Combo("Control", &ctrl, kCtrlNames, nCtrl)) d.control = (BrushEngine::Control)ctrl;
+                if (d.control == BrushEngine::Control::Fade) {
+                    int fs = (int)d.fadeSteps;
+                    if (ImGui::SliderInt("Fade Steps", &fs, 1, 1000)) d.fadeSteps = (uint32_t)std::max(1, fs);
+                }
+                if (showMin) {
+                    float mPct = d.minimum * 100.0f;
+                    if (ImGui::SliderFloat("Minimum", &mPct, 0.0f, 100.0f, "%.0f%%")) d.minimum = mPct / 100.0f;
+                }
+                ImGui::PopID();
+            };
+
+            const float bodyH = std::max(160.0f, ImGui::GetContentRegionAvail().y - 84.0f);
+            // Left section list
+            ImGui::BeginChild("##brSecList", ImVec2(175.0f, bodyH), true);
+            for (int i = 0; i < 13; ++i) {
+                ImGui::PushID(i);
+                if (secEn[i]) {
+                    ImGui::Checkbox("##en", secEn[i]);
+                    ImGui::SameLine(0, 4);
+                } else {
+                    ImGui::Dummy(ImVec2(22, 0));
+                    ImGui::SameLine(0, 4);
+                }
+                const bool sel = (gBrushSection == i);
+                if (ImGui::Selectable(kSecNames[i], sel, 0, ImVec2(108, 0))) {
+                    if (i < 8) {
+                        gBrushSection = i;
+                        if (secEn[i]) *secEn[i] = true;
+                    } else if (i == 11 || i == 10) {
+                        gBrushSection = i;
+                    }
+                }
+                if (secLock[i]) {
+                    ImGui::SameLine(0, 2);
+                    if (ImGui::SmallButton(*secLock[i] ? "L" : ".")) *secLock[i] = !*secLock[i];
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip(*secLock[i] ? "Section locked across presets" : "Lock section across presets");
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
+
+            ImGui::SameLine();
+            // Right section body
+            ImGui::BeginChild("##brSecBody", ImVec2(0.0f, bodyH), true);
+            if (gBrushSection == 0) {
+                ImGui::SeparatorText("Brush Tip Shape");
+                float sz = gActiveBrush.size;
+                if (ImGui::SliderFloat("Size", &sz, 1.0f, 500.0f, "%.0f px", ImGuiSliderFlags_Logarithmic)) {
+                    gActiveBrush.resizeWithDualBrush(sz);
+                    syncBrushToOptions();
+                }
+                if (!gActiveBrush.tip.isSampled()) {
+                    float hPct = gActiveBrush.hardness * 100.0f;
+                    if (ImGui::SliderFloat("Hardness", &hPct, 0.0f, 100.0f, "%.0f%%")) {
+                        gActiveBrush.hardness = hPct / 100.0f;
+                        syncBrushToOptions();
+                    }
+                } else {
+                    ImGui::TextDisabled("Sampled Tip: %ux%u px", gActiveBrush.tip.sampled.width, gActiveBrush.tip.sampled.height);
+                    if (ImGui::SmallButton("Switch to Round Tip")) gActiveBrush.tip = BrushEngine::TipShape::round();
+                }
+                ImGui::Checkbox("Flip X", &gActiveBrush.flipX); ImGui::SameLine();
+                ImGui::Checkbox("Flip Y", &gActiveBrush.flipY); ImGui::SameLine();
+                ImGui::Checkbox("Behind", &gActiveBrush.behind);
+                ImGui::SliderFloat("Angle", &gActiveBrush.angle, -180.0f, 180.0f, "%.0f deg");
+                float rPct = gActiveBrush.roundness * 100.0f;
+                if (ImGui::SliderFloat("Roundness", &rPct, 1.0f, 100.0f, "%.0f%%")) gActiveBrush.roundness = rPct / 100.0f;
+                ImGui::Checkbox("Spacing", &gActiveBrush.spacingEnabled);
+                if (gActiveBrush.spacingEnabled) {
+                    float spPct = gActiveBrush.spacing * 100.0f;
+                    if (ImGui::SliderFloat("Spacing %", &spPct, 1.0f, 400.0f, "%.0f%%", ImGuiSliderFlags_Logarithmic)) {
+                        gActiveBrush.spacing = spPct / 100.0f;
+                    }
+                }
+            } else if (gBrushSection == 1) {
+                ImGui::SeparatorText("Shape Dynamics");
+                drawDynamic("Size Jitter", gActiveBrush.shapeDynamics.size, false, true);
+                float tsPct = gActiveBrush.shapeDynamics.tiltScale * 100.0f;
+                if (ImGui::SliderFloat("Tilt Scale", &tsPct, 0.0f, 200.0f, "%.0f%%")) gActiveBrush.shapeDynamics.tiltScale = tsPct / 100.0f;
+                ImGui::Separator();
+                drawDynamic("Angle Jitter", gActiveBrush.shapeDynamics.angle, true, false);
+                ImGui::Separator();
+                drawDynamic("Roundness Jitter", gActiveBrush.shapeDynamics.roundness, false, true);
+                ImGui::Checkbox("Flip X Jitter", &gActiveBrush.shapeDynamics.flipXJitter); ImGui::SameLine();
+                ImGui::Checkbox("Flip Y Jitter", &gActiveBrush.shapeDynamics.flipYJitter);
+                ImGui::Checkbox("Brush Projection", &gActiveBrush.shapeDynamics.brushProjection);
+            } else if (gBrushSection == 2) {
+                ImGui::SeparatorText("Scattering");
+                drawDynamic("Scatter", gActiveBrush.scattering.scatter, false, false, 10.0f);
+                ImGui::Checkbox("Both Axes", &gActiveBrush.scattering.bothAxes);
+                int cnt = (int)gActiveBrush.scattering.count;
+                if (ImGui::SliderInt("Count", &cnt, 1, 16)) gActiveBrush.scattering.count = (uint32_t)cnt;
+                drawDynamic("Count Jitter", gActiveBrush.scattering.countJitter, false, false);
+            } else if (gBrushSection == 3) {
+                ImGui::SeparatorText("Texture");
+                int pst = (int)gActiveBrush.texture.pattern.style;
+                if (ImGui::Combo("Pattern", &pst, kPatNames, 4)) {
+                    gActiveBrush.texture.pattern.isTile = false;
+                    gActiveBrush.texture.pattern.style = (BrushEngine::PatternStyle)pst;
+                }
+                ImGui::Checkbox("Invert", &gActiveBrush.texture.invert); ImGui::SameLine();
+                ImGui::Checkbox("Texture Each Tip", &gActiveBrush.texture.eachTip);
+                float scPct = gActiveBrush.texture.scale * 100.0f;
+                if (ImGui::SliderFloat("Scale", &scPct, 10.0f, 500.0f, "%.0f%%")) gActiveBrush.texture.scale = scPct / 100.0f;
+                float br = gActiveBrush.texture.brightness * 150.0f;
+                if (ImGui::SliderFloat("Brightness", &br, -150.0f, 150.0f, "%.0f")) gActiveBrush.texture.brightness = br / 150.0f;
+                float ct = gActiveBrush.texture.contrast * 100.0f;
+                if (ImGui::SliderFloat("Contrast", &ct, -50.0f, 100.0f, "%.0f")) gActiveBrush.texture.contrast = ct / 100.0f;
+                int mm = (int)gActiveBrush.texture.mode;
+                if (ImGui::Combo("Mode", &mm, kMaskNames, 10)) gActiveBrush.texture.mode = (BrushEngine::MaskMode)mm;
+                float dpPct = gActiveBrush.texture.depth * 100.0f;
+                if (ImGui::SliderFloat("Depth", &dpPct, 0.0f, 100.0f, "%.0f%%")) gActiveBrush.texture.depth = dpPct / 100.0f;
+                if (gActiveBrush.texture.eachTip) drawDynamic("Depth Jitter", gActiveBrush.texture.depthJitter, false, true);
+            } else if (gBrushSection == 4) {
+                ImGui::SeparatorText("Dual Brush");
+                int mm = (int)gActiveBrush.dualBrush.mode;
+                if (ImGui::Combo("Mode", &mm, kMaskNames, 10)) gActiveBrush.dualBrush.mode = (BrushEngine::MaskMode)mm;
+                ImGui::SliderFloat("Size", &gActiveBrush.dualBrush.size, 1.0f, 500.0f, "%.0f px", ImGuiSliderFlags_Logarithmic);
+                float dh = gActiveBrush.dualBrush.hardness * 100.0f;
+                if (ImGui::SliderFloat("Hardness", &dh, 0.0f, 100.0f, "%.0f%%")) gActiveBrush.dualBrush.hardness = dh / 100.0f;
+                float ds = gActiveBrush.dualBrush.spacing * 100.0f;
+                if (ImGui::SliderFloat("Spacing", &ds, 1.0f, 400.0f, "%.0f%%")) gActiveBrush.dualBrush.spacing = ds / 100.0f;
+                float dsc = gActiveBrush.dualBrush.scatter * 100.0f;
+                if (ImGui::SliderFloat("Scatter", &dsc, 0.0f, 1000.0f, "%.0f%%")) gActiveBrush.dualBrush.scatter = dsc / 100.0f;
+                ImGui::Checkbox("Both Axes", &gActiveBrush.dualBrush.bothAxes); ImGui::SameLine();
+                ImGui::Checkbox("Flip", &gActiveBrush.dualBrush.flip);
+                int dc = (int)gActiveBrush.dualBrush.count;
+                if (ImGui::SliderInt("Count", &dc, 1, 16)) gActiveBrush.dualBrush.count = (uint32_t)dc;
+            } else if (gBrushSection == 5) {
+                ImGui::SeparatorText("Color Dynamics");
+                ImGui::Checkbox("Apply Per Tip", &gActiveBrush.colorDynamics.perTip);
+                drawDynamic("Foreground/Background Jitter", gActiveBrush.colorDynamics.fgBg, false, false);
+                float hj = gActiveBrush.colorDynamics.hueJitter * 100.0f;
+                if (ImGui::SliderFloat("Hue Jitter", &hj, 0.0f, 100.0f, "%.0f%%")) gActiveBrush.colorDynamics.hueJitter = hj / 100.0f;
+                float sj = gActiveBrush.colorDynamics.saturationJitter * 100.0f;
+                if (ImGui::SliderFloat("Saturation Jitter", &sj, 0.0f, 100.0f, "%.0f%%")) gActiveBrush.colorDynamics.saturationJitter = sj / 100.0f;
+                float bj = gActiveBrush.colorDynamics.brightnessJitter * 100.0f;
+                if (ImGui::SliderFloat("Brightness Jitter", &bj, 0.0f, 100.0f, "%.0f%%")) gActiveBrush.colorDynamics.brightnessJitter = bj / 100.0f;
+                float pu = gActiveBrush.colorDynamics.purity * 100.0f;
+                if (ImGui::SliderFloat("Purity", &pu, -100.0f, 100.0f, "%.0f%%")) gActiveBrush.colorDynamics.purity = pu / 100.0f;
+            } else if (gBrushSection == 6) {
+                ImGui::SeparatorText("Transfer");
+                drawDynamic("Opacity Jitter", gActiveBrush.transfer.opacity, false, true);
+                ImGui::Separator();
+                drawDynamic("Flow Jitter", gActiveBrush.transfer.flow, false, true);
+            } else if (gBrushSection == 7) {
+                ImGui::SeparatorText("Brush Pose");
+                ImGui::Checkbox("Override Tilt X", &gActiveBrush.pose.overrideTiltX);
+                ImGui::SliderFloat("Tilt X", &gActiveBrush.pose.tiltX, -90.0f, 90.0f, "%.0f deg");
+                ImGui::Checkbox("Override Tilt Y", &gActiveBrush.pose.overrideTiltY);
+                ImGui::SliderFloat("Tilt Y", &gActiveBrush.pose.tiltY, -90.0f, 90.0f, "%.0f deg");
+                ImGui::Checkbox("Override Rotation", &gActiveBrush.pose.overrideRotation);
+                ImGui::SliderFloat("Rotation", &gActiveBrush.pose.rotation, 0.0f, 360.0f, "%.0f deg");
+                ImGui::Checkbox("Override Pressure", &gActiveBrush.pose.overridePressure);
+                float pp = gActiveBrush.pose.pressure * 100.0f;
+                if (ImGui::SliderFloat("Pressure", &pp, 0.0f, 100.0f, "%.0f%%")) gActiveBrush.pose.pressure = pp / 100.0f;
+            } else if (gBrushSection == 10) {
+                ImGui::SeparatorText("Build-up (Airbrush)");
+                ImGui::Checkbox("Enable Build-up", &gActiveBrush.buildUp);
+                ImGui::SliderFloat("Rate (dabs/sec)", &gActiveBrush.buildUpRate, 1.0f, 60.0f, "%.0f");
+            } else {
+                ImGui::SeparatorText("Smoothing");
+                ImGui::Checkbox("Enable Smoothing", &gActiveBrush.smoothing.enabled);
+                float smPct = gActiveBrush.smoothing.amount * 100.0f;
+                if (ImGui::SliderFloat("Smoothing", &smPct, 0.0f, 100.0f, "%.0f%%")) {
+                    gActiveBrush.smoothing.amount = smPct / 100.0f;
+                    syncBrushToOptions();
+                }
+                ImGui::Checkbox("Pulled String Mode", &gActiveBrush.smoothing.pulledString);
+                ImGui::Checkbox("Stroke Catch-Up", &gActiveBrush.smoothing.catchUp);
+                ImGui::Checkbox("Catch-Up On Stroke End", &gActiveBrush.smoothing.catchUpOnEnd);
+                ImGui::Checkbox("Adjust for Zoom", &gActiveBrush.smoothing.adjustForZoom);
+            }
+            ImGui::EndChild();
+
+            // Live S-curve stroke preview strip (after PhotoCraft panels/brush_preview.rs)
+            uploadBrushPreviewTex(gActiveBrush);
+            const ImVec2 avail = ImGui::GetContentRegionAvail();
+            const float stripW = std::max(120.0f, avail.x);
+            const float stripH = 68.0f;
+            const ImVec2 sp0 = ImGui::GetCursorScreenPos();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(sp0, ImVec2(sp0.x + stripW, sp0.y + stripH), IM_COL32(28, 28, 32, 255), 3.0f);
+            dl->AddRect(sp0, ImVec2(sp0.x + stripW, sp0.y + stripH), IM_COL32(68, 68, 76, 255), 3.0f);
+            if (gBrushPreviewTex) {
+                ImGui::Image((ImTextureID)(intptr_t)gBrushPreviewTex, ImVec2(stripW, stripH));
+            }
         }
         ImGui::End();
     }
@@ -11502,6 +11840,26 @@ static ImVec2 cropTurnCursorPos(0, 0), cropTurnCursorToward(0, 0);
 static int activeRetouchMode = RT_BLUR;
 static bool zoomDidScrub = false;
 static void paintSymStroke(int toolKind, float x, float y, bool first) {
+    if (toolKind == T_BRUSH) {
+        syncOptionsToBrush();
+        if (first) {
+            gBrushStrokeStartTicks = SDL_GetTicks();
+            BrushEngine::BrushSettings b = gActiveBrush;
+            const uint8_t* fc = brushColour();
+            b.color = {fc[0] / 255.0f, fc[1] / 255.0f, fc[2] / 255.0f, 1.0f};
+            b.background = {bgc[0] / 255.0f, bgc[1] / 255.0f, bgc[2] / 255.0f, 1.0f};
+            b.erase = false;
+            b.aliased = false;
+            b.square = false;
+            b.seed = 0; // generate fresh stroke seed per stroke
+            const bool lockAlpha = false;
+            gBrushSession.begin(doc, b, zoom, symMode, symRadialCount, lockAlpha);
+        }
+        const double ms = (double)(SDL_GetTicks() - gBrushStrokeStartTicks);
+        const Rect dirty = gBrushSession.push(doc, BrushEngine::StrokePoint::make(x, y, 1.0f, ms));
+        if (!dirty.empty()) changed(dirty);
+        return;
+    }
     const auto pts = ToolsParity::symmetryPoints(x, y, doc.w * 0.5f, doc.h * 0.5f, symMode, symRadialCount);
     if (first) {
         symStrokes.clear();
@@ -11513,10 +11871,7 @@ static void paintSymStroke(int toolKind, float x, float y, bool first) {
     for (size_t i = 0; i < n; ++i) {
         const float px = pts[i].first, py = pts[i].second;
         Rect r;
-        if (toolKind == T_BRUSH) {
-            r = ToolsParity::strokeToEx(doc, symStrokes[i], px, py, brushSize, brushHard, brushOpacity, brushFlow,
-                                        brushBlendMode, brushColour(), false, false, first);
-        } else if (toolKind == T_PENCIL) {
+        if (toolKind == T_PENCIL) {
             const uint8_t* col = pencilAutoErasing ? bgc : brushColour();
             if (pencilBlendMode == BM_Normal)
                 r = pencilTo(doc, symStrokes[i], px, py, pencilSize, pencilOpacity, col, false, first);
@@ -11547,6 +11902,10 @@ static void paintSymStroke(int toolKind, float x, float y, bool first) {
     if (!dirty.empty()) changed(dirty);
 }
 static void endSymStrokes() {
+    if (gBrushSession.active) {
+        const Rect dirty = gBrushSession.finish(doc);
+        if (!dirty.empty()) changed(dirty);
+    }
     for (auto& st : symStrokes) strokeEnd(st);
     symStrokes.clear();
 }
@@ -12254,7 +12613,7 @@ static void canvasInput() {
             else if (healPts.size() >= 2 && std::hypot(c.x - healPts[healPts.size() - 2], c.y - healPts.back()) * zoom > 2) { healPts.push_back(c.x); healPts.push_back(c.y); }
             break;
         case T_BRUSH: case T_ERASER:
-            if (!symStrokes.empty()) paintSymStroke(t, c.x, c.y, false);
+            if (gBrushSession.active || !symStrokes.empty()) paintSymStroke(t, c.x, c.y, false);
             break;
         default: break;
         }
@@ -15308,13 +15667,17 @@ static void optionsBar() {
     };
     switch (tool) {
     case T_BRUSH: {
-        sliderF("Size", &brushSize, 1, 1000, "%.0f px", ImGuiSliderFlags_Logarithmic); ImGui::SameLine(0, 8);
-        float h = brushHard * 100; if (sliderF("Hardness", &h, 0, 100, "%.0f%%")) brushHard = h / 100; ImGui::SameLine(0, 8);
-        blendCombo("##brushMode", brushBlendMode); ImGui::SameLine(0, 8);
-        float o = brushOpacity * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) brushOpacity = o / 100; ImGui::SameLine(0, 8);
-        float fl = brushFlow * 100; if (sliderF("Flow", &fl, 1, 100, "%.0f%%")) brushFlow = fl / 100; ImGui::SameLine(0, 8);
-        float sm = brushSmoothing * 100; if (sliderF("Smoothing", &sm, 0, 100, "%.0f%%")) brushSmoothing = sm / 100; ImGui::SameLine(0, 8);
+        ensureEngineBrushes();
+        if (sliderF("Size", &brushSize, 1, 1000, "%.0f px", ImGuiSliderFlags_Logarithmic)) gActiveBrush.resizeWithDualBrush(brushSize);
+        ImGui::SameLine(0, 8);
+        float h = brushHard * 100; if (sliderF("Hardness", &h, 0, 100, "%.0f%%")) { brushHard = h / 100; gActiveBrush.hardness = brushHard; } ImGui::SameLine(0, 8);
+        blendCombo("##brushMode", brushBlendMode); gActiveBrush.blendMode = brushBlendMode; ImGui::SameLine(0, 8);
+        float o = brushOpacity * 100; if (sliderF("Opacity", &o, 1, 100, "%.0f%%")) { brushOpacity = o / 100; gActiveBrush.opacity = brushOpacity; } ImGui::SameLine(0, 8);
+        float fl = brushFlow * 100; if (sliderF("Flow", &fl, 1, 100, "%.0f%%")) { brushFlow = fl / 100; gActiveBrush.flow = brushFlow; } ImGui::SameLine(0, 8);
+        float sm = brushSmoothing * 100; if (sliderF("Smoothing", &sm, 0, 100, "%.0f%%")) { brushSmoothing = sm / 100; gActiveBrush.smoothing.enabled = brushSmoothing > 0.0f; gActiveBrush.smoothing.amount = brushSmoothing; } ImGui::SameLine(0, 8);
         symmetryCombo();
+        ImGui::SameLine(0, 8);
+        if (ImGui::SmallButton("Brush Settings (F5)")) gPanels.brushSettings = !gPanels.brushSettings;
         if (doc.editMask && doc.cur().hasMask) { ImGui::SameLine(0, 10); ImGui::TextDisabled("MASK"); }
         break;
     }
@@ -22370,6 +22733,53 @@ void script(const std::string& what) {
         fprintf(stderr, "exr-parts: built=%d imported=%d entries=%zu layers=%zu top=%s\n",
                 built ? 1 : 0, imported ? 1 : 0, exrPartsEntries.size(), doc.layers.size(),
                 doc.layers.empty() ? "" : doc.layers.back().name.c_str());
+    } else if (what == "brush-engine") {
+        ensureEngineBrushes();
+        Toolbar::select(Toolbar::BRUSH); syncTool();
+        {
+            Layer L;
+            L.name = "Brush Showcase";
+            L.img = Image(doc.w, doc.h);
+            doc.layers.push_back(std::move(L));
+            doc.active = (int)doc.layers.size() - 1;
+        }
+        auto paintWave = [&](const char* presetName, uint8_t fr, uint8_t fg_, uint8_t fb,
+                             uint8_t br, uint8_t bg_, uint8_t bb, float yFrac, float scale = 1.0f) {
+            const BrushEngine::BrushPreset* p = BrushEngine::findPreset(gEngineBrushes, presetName);
+            if (!p) return;
+            gActiveBrush = p->brush;
+            gActiveBrush.size *= scale;
+            gActiveBrush.dualBrush.size *= scale;
+            syncBrushToOptions();
+            fg[0] = fr; fg[1] = fg_; fg[2] = fb;
+            bgc[0] = br; bgc[1] = bg_; bgc[2] = bb;
+            const int N = 28;
+            for (int i = 0; i <= N; ++i) {
+                const float s = (float)i / (float)N;
+                const float x = doc.w * (0.08f + 0.50f * s);
+                const float y = doc.h * yFrac + std::sin(s * 6.283185f) * doc.h * 0.045f;
+                paintSymStroke(T_BRUSH, x, y, i == 0);
+            }
+            endSymStrokes();
+        };
+        paintWave("Foliage",              36, 165,  62, 235, 195,  45, 0.18f, 1.3f);
+        paintWave("Watercolor Wet Edges", 32,  98, 210, 120, 190, 255, 0.36f, 1.2f);
+        paintWave("Dual Grain",          215,  48,  72, 255, 150, 160, 0.54f, 1.3f);
+        paintWave("Sparkle",             255, 230,  70, 255, 255, 220, 0.72f, 1.3f);
+        paintWave("Confetti",            220,  45, 180,  40, 200, 230, 0.86f, 1.4f);
+
+        if (const BrushEngine::BrushPreset* fol = BrushEngine::findPreset(gEngineBrushes, "Foliage")) {
+            gActiveBrush = fol->brush;
+            syncBrushToOptions();
+        }
+        gBrushSection = 1; // Shape Dynamics
+        gPanels.brushSettings = true;
+        gPanels.brushes = true;
+        changed();
+        fitNext = true;
+        fprintf(stderr, "brush-engine: presets=%zu active=%s size=%.0f scatter=%d colorDyn=%d\n",
+                gEngineBrushes.size(), "Foliage", gActiveBrush.size,
+                gActiveBrush.scattering.enabled ? 1 : 0, gActiveBrush.colorDynamics.enabled ? 1 : 0);
     }
 }
 

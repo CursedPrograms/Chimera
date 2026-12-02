@@ -3914,6 +3914,8 @@ int runSelfTests() {
     failed += runIccLutSelfTests(total);
     extern int runSpellSelfTests(int& totalOut);
     failed += runSpellSelfTests(total);
+    extern int runBrushEngineSelfTests(int& totalOut);
+    failed += runBrushEngineSelfTests(total);
     fprintf(stderr, "selftest: %d/%d passed\n", total - failed, total);
     return failed ? 1 : 0;
 }
