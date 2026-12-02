@@ -834,7 +834,7 @@ static bool isPsdPath(const std::string& p) {
     for (char& c : ext) c = (char)tolower((unsigned char)c);
     return ext == ".psd" || ext == ".psb";
 }
-static const char* OPEN_FILTER = "Pictures and projects|*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.gif;*.psd;*.psb;*.tif;*.tiff;*.exr;*.hdr;*.rgbe;*.ppm;*.pgm;*.pbm;*.pnm;*.pam;*.pfm;*.pcx;*.dds;*.chimera;*.ltk|All files|*.*|";
+static const char* OPEN_FILTER = "Pictures and projects|*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.gif;*.psd;*.psb;*.tif;*.tiff;*.exr;*.hdr;*.rgbe;*.ppm;*.pgm;*.pbm;*.pnm;*.pam;*.pfm;*.pcx;*.dds;*.qoi;*.chimera;*.ltk|All files|*.*|";
 
 static void setTitle() {
     std::string name = doc.path.empty() ? "Untitled" : u8path(doc.path).filename().u8string();
@@ -893,7 +893,7 @@ static void saveAs(bool project, bool icon = false, bool psd = false) {
     const std::string p = project ? fileDialog(true, "Chimera project|*.chimera|", "chimera", start)
                         : psd ? fileDialog(true, "Photoshop|*.psd|Large Document Format|*.psb|", "psd", start)
                         : icon ? fileDialog(true, "Icon (16 to 256 px)|*.ico|", "ico", start)
-                               : fileDialog(true, "PNG|*.png|JPG|*.jpg|TIFF (layered)|*.tif;*.tiff|OpenEXR|*.exr|Radiance HDR|*.hdr|DDS|*.dds|Targa|*.tga|BMP|*.bmp|Netpbm (PPM/PAM/PFM)|*.ppm;*.pam;*.pfm|Photoshop|*.psd;*.psb|Icon (16 to 256 px)|*.ico|", "png", start);
+                               : fileDialog(true, "PNG|*.png|JPG|*.jpg|TIFF (layered)|*.tif;*.tiff|OpenEXR|*.exr|Radiance HDR|*.hdr|QOI|*.qoi|DDS|*.dds|Targa|*.tga|BMP|*.bmp|Netpbm (PPM/PAM/PFM)|*.ppm;*.pam;*.pfm|Photoshop|*.psd;*.psb|Icon (16 to 256 px)|*.ico|", "png", start);
     if (p.empty()) return;
     std::string err;
     const bool ok = project ? saveProject(doc, p, err) : saveImage(doc, p, err);

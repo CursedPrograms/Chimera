@@ -589,6 +589,38 @@ bool testDdsCodec() {
     return true;
 }
 
+// ---- 8. QOI (Quite OK Image) lossless RGB & RGBA exercising all 6 opcodes ----
+bool testQoiCodec() {
+    // Exercise RUN (flat), DIFF (small delta), LUMA (medium delta), INDEX (repeated color), RGB, RGBA
+    for (bool withAlpha : {false, true}) {
+        Doc src = newDoc(37, 19, true);
+        for (int y = 0; y < src.h; ++y) {
+            for (int x = 0; x < src.w; ++x) {
+                uint8_t* p = src.layers[0].img.at(x, y);
+                if (y < 4) { p[0] = 42; p[1] = 84; p[2] = 126; p[3] = 255; } // long RUN > 62
+                else if (y < 8) { p[0] = uint8_t(42 + (x % 3)); p[1] = uint8_t(84 + (x % 2)); p[2] = 126; p[3] = 255; } // DIFF & INDEX
+                else if (y < 12) { p[0] = uint8_t(100 + x); p[1] = uint8_t(100 + x); p[2] = uint8_t(102 + x); p[3] = 255; } // LUMA
+                else { p[0] = uint8_t((x * 73) & 255); p[1] = uint8_t((y * 97) & 255); p[2] = uint8_t(((x + y) * 53) & 255); p[3] = withAlpha ? uint8_t(40 + x * 5) : 255; }
+            }
+        }
+        Image expected;
+        composite(src, expected, {0, 0, src.w, src.h}, false);
+        std::vector<uint8_t> bytes; std::string err;
+        if (!exportQoiBytes(src, bytes, err)) return false;
+        if (bytes.size() < 22 || std::memcmp(bytes.data(), "qoif", 4) != 0) return false;
+        Doc back;
+        if (!importQoiBytes(bytes, back, err)) return false;
+        if (back.w != src.w || back.h != src.h || back.layers[0].img.px != expected.px) return false;
+    }
+    // Reject bad magic
+    {
+        std::vector<uint8_t> bad(32, 0);
+        Doc d; std::string err;
+        if (importQoiBytes(bad, d, err)) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runCodecSelfTests(int& totalOut) {
@@ -601,6 +633,7 @@ int runCodecSelfTests(int& totalOut) {
         {"Netpbm (P1-P6, P7 PAM RGBA/CMYK, PFM float) read/write", testNetpbmCodec},
         {"TGA 2.0 scanline-bounded RLE writer (128-px boundary) and ZSoft PCX reader", testTgaWriterAndPcxReader},
         {"DDS 2D textures (uncompressed BGRA+mips, BC1/BC2/BC3 non-4x4, cubemap refusal)", testDdsCodec},
+        {"QOI lossless RGB/RGBA codec (RUN/INDEX/DIFF/LUMA/RGB/RGBA)", testQoiCodec},
     };
     int failed = 0;
     for (const Test& test : tests) {

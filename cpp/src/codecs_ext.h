@@ -125,4 +125,13 @@ bool loadDdsFlatImage(const std::string& path, Image& out, std::string& err);
 bool exportDdsBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err, const DdsExportOptions& opts = {});
 bool saveDdsDoc(const Doc& doc, const std::string& path, std::string& err, const DdsExportOptions& opts = {});
 
+// ---- QOI (Quite OK Image, .qoi) (after PhotoCraft crates/codecs/src/codecs/via_image.rs & QOI spec) ----
+
+bool isQoiPath(const std::string& path);
+bool importQoiBytes(const std::vector<uint8_t>& bytes, Doc& out, std::string& err);
+bool loadQoiDoc(const std::string& path, Doc& out, std::string& err);
+bool loadQoiFlatImage(const std::string& path, Image& out, std::string& err);
+bool exportQoiBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err);
+bool saveQoiDoc(const Doc& doc, const std::string& path, std::string& err);
+
 } // namespace Codecs
