@@ -156,6 +156,7 @@ struct Layer {
     }
     // Non-destructive Smart Object / Smart Filters, after PhotoCraft (crates/doc/src/lib.rs SmartObject/SmartFilter)
     bool isSmart = false;
+    std::string smartLinkedPath;                 // non-empty when placed via File > Place Linked
     Image smartSrc;                              // original unfiltered pixels (same size as img)
     std::vector<SmartFilter> smartFilters;       // bottom-to-top non-destructive filter stack
     bool smartFiltersEnabled = true;             // master toggle for the whole smart filter stack
@@ -184,9 +185,21 @@ struct LayerComp {
     std::vector<CompLayerState> states;
 };
 
+// File > File Info metadata, after PhotoCraft (crates/engine/src/cmd/file_cmds/info.rs)
+struct FileInfo {
+    std::string title, author, authorTitle, description, copyright, copyrightUrl;
+    std::vector<std::string> keywords;
+    int copyrightStatus = 0;                     // 0 unknown, 1 copyrighted, 2 publicDomain
+    bool hasAny() const {
+        return !title.empty() || !author.empty() || !authorTitle.empty() || !description.empty() ||
+               !copyright.empty() || !copyrightUrl.empty() || !keywords.empty() || copyrightStatus != 0;
+    }
+};
+
 struct Doc {
     int w = 0, h = 0;
     float dpi = 72.0f;                           // physical resolution for print-sized crop output
+    FileInfo fileInfo;                           // File > File Info metadata (persisted in FIN1)
     std::vector<Layer> layers;                   // bottom first
     int active = 0;
     bool editMask = false;                       // painting / filters go to the active layer's mask

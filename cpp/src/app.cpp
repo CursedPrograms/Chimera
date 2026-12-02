@@ -26,6 +26,7 @@
 #include "merge.h"
 #include "stylepresets.h"
 #include "contours.h"
+#include "menu_file.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -861,6 +862,15 @@ static void fresh() {
     if (!doc.historyState) doc.historyState = std::make_shared<const std::vector<Layer>>(doc.layers);   // the History Brush's source
 }
 
+static MenuFile::RecentFiles recentFiles;
+static int quickExportFmt = 0;                   // 0 PNG, 1 JPG, 2 TIFF, 3 QOI, 4 EXR
+static int quickExportQual = 90;
+static void pushRecentFile(const std::string& path) {
+    if (path.empty()) return;
+    recentFiles.push(path);
+    if (!prefs.empty()) recentFiles.save(prefs + "/recent.txt");
+}
+
 bool open(const std::string& path) {
     std::string err;
     Doc d;
@@ -874,6 +884,7 @@ bool open(const std::string& path) {
     doc = std::move(d);
     fresh();
     setTitle();
+    pushRecentFile(path);
     return true;
 }
 
@@ -2928,6 +2939,509 @@ static void drawMergeDialogs() {
     drawPhotomerge();
     drawMergeToHdr();
     drawImageStatistics();
+}
+
+// ---------- File menu dialogs & commands, after PhotoCraft (crates/engine/src/cmd/file_cmds/*, automate_cmds.rs, web_cmds/*) ----------
+static bool fileInfoAsk = false, exportAsAsk = false, exportPrefAsk = false, saveWebAsk = false;
+static bool layersExportAsk = false, lutExportAsk = false, contactSheetAsk = false, fitImageAsk = false;
+static bool loadStackAsk = false, imgProcAsk = false;
+
+static char fiTitle[256] = {}, fiAuthor[256] = {}, fiAuthorTitle[256] = {}, fiDesc[1024] = {};
+static char fiKeywords[512] = {}, fiCopyright[256] = {}, fiCopyrightUrl[512] = {};
+static int fiCopyrightStatus = 0;
+
+static void openFileInfoDialog() {
+    snprintf(fiTitle, sizeof fiTitle, "%s", doc.fileInfo.title.c_str());
+    snprintf(fiAuthor, sizeof fiAuthor, "%s", doc.fileInfo.author.c_str());
+    snprintf(fiAuthorTitle, sizeof fiAuthorTitle, "%s", doc.fileInfo.authorTitle.c_str());
+    snprintf(fiDesc, sizeof fiDesc, "%s", doc.fileInfo.description.c_str());
+    std::string kws;
+    for (size_t i = 0; i < doc.fileInfo.keywords.size(); ++i) {
+        if (i) kws += "; ";
+        kws += doc.fileInfo.keywords[i];
+    }
+    snprintf(fiKeywords, sizeof fiKeywords, "%s", kws.c_str());
+    snprintf(fiCopyright, sizeof fiCopyright, "%s", doc.fileInfo.copyright.c_str());
+    snprintf(fiCopyrightUrl, sizeof fiCopyrightUrl, "%s", doc.fileInfo.copyrightUrl.c_str());
+    fiCopyrightStatus = doc.fileInfo.copyrightStatus;
+    fileInfoAsk = true;
+}
+
+static int expAsFmt = 0;                         // 0 PNG, 1 JPG, 2 BMP, 3 TGA, 4 TIFF, 5 QOI, 6 EXR, 7 HDR, 8 PSD
+static float expAsScale = 100.0f;
+static int expAsQual = 90;
+
+static MenuFile::SaveForWebOpts sfwOpts;
+static MenuFile::SaveForWebResult sfwRes;
+static bool sfwDirty = true;
+static GLuint sfwTex = 0;
+static int sfwTexW = 0, sfwTexH = 0;
+
+static void openSaveForWebDialog() {
+    saveWebAsk = true;
+    sfwDirty = true;
+}
+
+static char ltfDir[512] = {}, ltfPrefix[128] = {};
+static int ltfFmt = 0, ltfQual = 90;
+static bool ltfVisibleOnly = true, ltfTrim = false;
+
+static int lutExportGrid = 33;
+static char lutExportTitle[128] = "Chimera LUT";
+
+static std::vector<std::string> csFiles;
+static MenuFile::ContactSheetOpts csOpts;
+
+static int fitMaxW = 1920, fitMaxH = 1080;
+static bool fitDontEnlarge = true;
+
+static std::vector<std::string> stackFiles;
+static bool stackAlign = false, stackMakeSmart = false;
+
+static std::vector<std::string> procFiles;
+static char procOutDir[512] = {};
+static int procFmt = 0, procQual = 88, procMaxW = 1920, procMaxH = 1080;
+static bool procResize = false;
+
+static void newFromClipboard() {
+    Image img; std::string err;
+    if (!MenuFile::readClipboardImage(img, err)) { say(err); return; }
+    newTab();
+    doc = newDoc(img.w, img.h, false);
+    doc.layers[0].img = std::move(img);
+    doc.layers[0].name = "Clipboard";
+    fresh();
+    setTitle();
+    say("Created new document from clipboard (" + std::to_string(doc.w) + " x " + std::to_string(doc.h) + ")");
+}
+
+static void openAsSmartObject(const std::string& path) {
+    Image img; std::string err;
+    if (!loadImage(path, img, err)) { say(err); return; }
+    newTab();
+    doc = newDoc(img.w, img.h, false);
+    doc.layers[0].img = std::move(img);
+    doc.layers[0].name = u8path(path).stem().u8string();
+    convertLayerForSmartFilters(doc, 0);
+    fresh();
+    setTitle();
+    pushRecentFile(path);
+    say("Opened as Smart Object");
+}
+
+static void placeSmart(const std::string& path, bool linked) {
+    Image img; std::string err;
+    if (!loadImage(path, img, err)) { say(err); return; }
+    remember(linked ? "Place Linked" : "Place Embedded");
+    Layer l;
+    l.name = u8path(path).stem().u8string();
+    l.img = std::move(img);
+    l.x = (doc.w - l.img.w) / 2;
+    l.y = (doc.h - l.img.h) / 2;
+    addLayer(doc, std::move(l));
+    convertLayerForSmartFilters(doc, doc.active);
+    if (linked) doc.cur().smartLinkedPath = path;
+    changed();
+    say(linked ? "Placed linked Smart Object" : "Placed embedded Smart Object");
+}
+
+static void closeAllTabs() {
+    for (int i = (int)tabs.size() - 1; i >= 0; --i) {
+        if (i == curTab && doc.dirty && hist.canUndo()) { askCloseTab(i); return; }
+        if (i != curTab && tabs[i].doc.dirty && tabs[i].hist.canUndo()) { askCloseTab(i); return; }
+        closeTab(i);
+    }
+}
+
+static void closeOtherTabs() {
+    const int keepId = tabs[curTab].id;
+    for (int i = (int)tabs.size() - 1; i >= 0; --i) {
+        if (tabs[i].id == keepId) continue;
+        if (tabs[i].doc.dirty && tabs[i].hist.canUndo()) { askCloseTab(i); return; }
+        closeTab(i);
+    }
+}
+
+static void revertDoc() {
+    if (noDoc || doc.path.empty()) return;
+    Doc reloaded; std::string err;
+    if (!openDoc(doc.path, reloaded, err)) { say(err); return; }
+    remember("Revert");
+    doc = std::move(reloaded);
+    doc.dirty = false;
+    changed();
+    setTitle();
+    say("Reverted to saved file");
+}
+
+static void saveACopy() {
+    const std::string start = doc.path.empty() ? "Untitled_copy.png"
+        : (u8path(doc.path).parent_path() / (u8path(doc.path).stem().u8string() + "_copy.png")).u8string();
+    const std::string p = fileDialog(true, "PNG|*.png|JPG|*.jpg|Chimera project|*.chimera|Photoshop|*.psd|TIFF|*.tif|QOI|*.qoi|EXR|*.exr|BMP|*.bmp|TGA|*.tga|", "png", start);
+    if (p.empty()) return;
+    std::string err;
+    if (MenuFile::exportDocAs(doc, p, 100.0f, quickExportQual, err)) say("Saved copy to " + u8path(p).filename().u8string());
+    else say(err);
+}
+
+static void quickExportDoc() {
+    static const char* EXTS[] = {"png", "jpg", "tif", "qoi", "exr"};
+    static const char* FILTERS[] = {"PNG|*.png|", "JPG|*.jpg|", "TIFF|*.tif|", "QOI|*.qoi|", "OpenEXR|*.exr|"};
+    const int f = std::clamp(quickExportFmt, 0, 4);
+    const std::string start = doc.path.empty() ? (std::string("Untitled.") + EXTS[f])
+        : u8path(doc.path).replace_extension(std::string(".") + EXTS[f]).u8string();
+    const std::string p = fileDialog(true, FILTERS[f], EXTS[f], start);
+    if (p.empty()) return;
+    std::string err;
+    if (MenuFile::exportDocAs(doc, p, 100.0f, quickExportQual, err)) say("Quick Exported " + u8path(p).filename().u8string());
+    else say(err);
+}
+
+static void runCropAndStraighten() {
+    if (noDoc) return;
+    std::string err;
+    auto docs = MenuFile::cropAndStraightenDoc(doc, err);
+    if (docs.empty()) { say(err.empty() ? "No photos found on background" : err); return; }
+    for (size_t i = 0; i < docs.size(); ++i) {
+        newTab();
+        doc = std::move(docs[i]);
+        fresh();
+        setTitle();
+    }
+    say("Extracted " + std::to_string(docs.size()) + " straightened photo(s)");
+}
+
+static void drawFileDialogs() {
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    // 1. File Info
+    if (fileInfoAsk) { ImGui::OpenPopup("File Info"); fileInfoAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("File Info", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Document Title", fiTitle, sizeof fiTitle);
+        ImGui::InputText("Author", fiAuthor, sizeof fiAuthor);
+        ImGui::InputText("Author Title", fiAuthorTitle, sizeof fiAuthorTitle);
+        ImGui::InputTextMultiline("Description", fiDesc, sizeof fiDesc, ImVec2(320, 68));
+        ImGui::InputText("Keywords (;)", fiKeywords, sizeof fiKeywords);
+        static const char* kCopyStat[] = {"Unknown", "Copyrighted", "Public Domain"};
+        ImGui::Combo("Copyright Status", &fiCopyrightStatus, kCopyStat, 3);
+        ImGui::InputText("Copyright Notice", fiCopyright, sizeof fiCopyright);
+        ImGui::InputText("Copyright Info URL", fiCopyrightUrl, sizeof fiCopyrightUrl);
+        ImGui::Separator();
+        ImGui::TextDisabled("Canvas: %d x %d px @ %.0f PPI, %zu layer(s)", doc.w, doc.h, doc.dpi, doc.layers.size());
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("File Info");
+            doc.fileInfo.title = fiTitle;
+            doc.fileInfo.author = fiAuthor;
+            doc.fileInfo.authorTitle = fiAuthorTitle;
+            doc.fileInfo.description = fiDesc;
+            doc.fileInfo.copyright = fiCopyright;
+            doc.fileInfo.copyrightUrl = fiCopyrightUrl;
+            doc.fileInfo.copyrightStatus = fiCopyrightStatus;
+            doc.fileInfo.keywords.clear();
+            std::string cur;
+            for (const char* p = fiKeywords; ; ++p) {
+                if (*p == ';' || *p == ',' || *p == '\0') {
+                    size_t a = 0, b = cur.size();
+                    while (a < b && std::isspace((unsigned char)cur[a])) ++a;
+                    while (b > a && std::isspace((unsigned char)cur[b - 1])) --b;
+                    if (b > a) doc.fileInfo.keywords.push_back(cur.substr(a, b - a));
+                    cur.clear();
+                    if (*p == '\0') break;
+                } else cur.push_back(*p);
+            }
+            doc.dirty = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 2. Export As
+    if (exportAsAsk) { ImGui::OpenPopup("Export As"); exportAsAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Export As", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static const char* kFmts[] = {"PNG", "JPEG", "BMP", "TGA", "TIFF", "QOI", "OpenEXR", "Radiance HDR", "Photoshop (PSD)"};
+        static const char* kExts[] = {"png", "jpg", "bmp", "tga", "tif", "qoi", "exr", "hdr", "psd"};
+        ImGui::Combo("Format", &expAsFmt, kFmts, 9);
+        ImGui::SliderFloat("Scale", &expAsScale, 1.0f, 400.0f, "%.0f%%");
+        if (expAsFmt == 1) ImGui::SliderInt("Quality", &expAsQual, 1, 100);
+        const int ow = std::max(1, (int)std::lround(doc.w * expAsScale * 0.01f));
+        const int oh = std::max(1, (int)std::lround(doc.h * expAsScale * 0.01f));
+        ImGui::TextDisabled("Output size: %d x %d px", ow, oh);
+        ImGui::Separator();
+        if (ImGui::Button("Export...", ImVec2(100, 0))) {
+            const std::string ext = kExts[expAsFmt];
+            const std::string start = doc.path.empty() ? ("Untitled." + ext) : u8path(doc.path).replace_extension("." + ext).u8string();
+            const std::string flt = std::string(kFmts[expAsFmt]) + "|*." + ext + "|";
+            const std::string p = fileDialog(true, flt.c_str(), ext.c_str(), start);
+            if (!p.empty()) {
+                std::string err;
+                if (MenuFile::exportDocAs(doc, p, expAsScale, expAsQual, err)) say("Exported " + u8path(p).filename().u8string());
+                else say(err);
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 3. Export Preferences
+    if (exportPrefAsk) { ImGui::OpenPopup("Export Preferences"); exportPrefAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Export Preferences", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static const char* kQuick[] = {"PNG", "JPG", "TIFF", "QOI", "EXR"};
+        ImGui::Combo("Quick Export Format", &quickExportFmt, kQuick, 5);
+        ImGui::SliderInt("JPEG Quality", &quickExportQual, 1, 100);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 4. Save for Web (Legacy)
+    if (saveWebAsk) { ImGui::OpenPopup("Save for Web (Legacy)"); saveWebAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Save for Web (Legacy)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (sfwDirty && !noDoc) {
+            std::string err;
+            if (MenuFile::saveForWebEncode(doc, sfwOpts, sfwRes, err) && sfwRes.preview.w > 0 && sfwRes.preview.h > 0) {
+                if (sfwTex) { glDeleteTextures(1, &sfwTex); sfwTex = 0; }
+                sfwTex = makeTex(sfwRes.preview.w, sfwRes.preview.h, sfwRes.preview.px.data(), false, false);
+                sfwTexW = sfwRes.preview.w; sfwTexH = sfwRes.preview.h;
+            }
+            sfwDirty = false;
+        }
+        ImGui::BeginGroup();
+        if (sfwTex && sfwTexW > 0 && sfwTexH > 0) {
+            const float sc = std::min(320.0f / sfwTexW, 240.0f / sfwTexH);
+            ImGui::Image((ImTextureID)(intptr_t)sfwTex, ImVec2(sfwTexW * sc, sfwTexH * sc));
+        }
+        ImGui::Text("%d x %d px | %.1f KB", sfwRes.outW, sfwRes.outH, sfwRes.bytes.size() / 1024.0);
+        ImGui::EndGroup();
+        ImGui::SameLine(0, 14);
+        ImGui::BeginGroup();
+        static const char* kWebFmts[] = {"PNG-24", "PNG-8 (Indexed)", "JPEG", "BMP", "TGA"};
+        if (ImGui::Combo("Format", &sfwOpts.format, kWebFmts, 5)) sfwDirty = true;
+        if (sfwOpts.format == 2 && ImGui::SliderInt("Quality", &sfwOpts.quality, 1, 100)) sfwDirty = true;
+        if (sfwOpts.format == 1) {
+            if (ImGui::SliderInt("Colors", &sfwOpts.colors, 2, 256)) sfwDirty = true;
+            if (ImGui::Checkbox("Dither (Floyd-Steinberg)", &sfwOpts.dither)) sfwDirty = true;
+        }
+        if (sfwOpts.format != 2 && ImGui::Checkbox("Transparency", &sfwOpts.transparency)) sfwDirty = true;
+        float matteF[3] = {sfwOpts.matte[0] / 255.0f, sfwOpts.matte[1] / 255.0f, sfwOpts.matte[2] / 255.0f};
+        if (ImGui::ColorEdit3("Matte", matteF)) {
+            sfwOpts.matte[0] = to8(matteF[0]); sfwOpts.matte[1] = to8(matteF[1]); sfwOpts.matte[2] = to8(matteF[2]);
+            sfwDirty = true;
+        }
+        if (ImGui::SliderFloat("Scale", &sfwOpts.scalePct, 5.0f, 200.0f, "%.0f%%")) sfwDirty = true;
+        ImGui::Checkbox("Write HTML Slice Table", &sfwOpts.exportHtml);
+        ImGui::Separator();
+        if (ImGui::Button("Save...", ImVec2(100, 0))) {
+            static const char* kExt[] = {"png", "png", "jpg", "bmp", "tga"};
+            const std::string ext = kExt[sfwOpts.format];
+            const std::string start = doc.path.empty() ? ("web." + ext) : u8path(doc.path).replace_extension("." + ext).u8string();
+            const std::string flt = std::string("Web Image|*.") + ext + "|";
+            const std::string p = fileDialog(true, flt.c_str(), ext.c_str(), start);
+            if (!p.empty()) {
+                std::ofstream f(u8path(p), std::ios::binary);
+                if (f) {
+                    f.write((const char*)sfwRes.bytes.data(), (std::streamsize)sfwRes.bytes.size());
+                    if (sfwOpts.exportHtml) {
+                        std::vector<std::pair<Rect, std::string>> cells = {{{0, 0, sfwRes.outW, sfwRes.outH}, u8path(p).filename().u8string()}};
+                        const std::string html = MenuFile::htmlSliceTable(u8path(p).stem().u8string(), sfwRes.outW, sfwRes.outH, cells);
+                        std::ofstream hf(u8path(p).replace_extension(".html"), std::ios::binary);
+                        hf.write(html.data(), (std::streamsize)html.size());
+                    }
+                    say("Saved for Web (" + std::to_string((int)(sfwRes.bytes.size() / 1024)) + " KB)");
+                } else say("Could not write " + p);
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndGroup();
+        ImGui::EndPopup();
+    }
+
+    // 5. Layers to Files
+    if (layersExportAsk) { ImGui::OpenPopup("Export Layers to Files"); layersExportAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Export Layers to Files", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Destination Folder", ltfDir, sizeof ltfDir);
+        ImGui::InputText("File Name Prefix", ltfPrefix, sizeof ltfPrefix);
+        static const char* kLtfFmts[] = {"png", "jpg", "tif", "psd", "bmp", "tga", "qoi"};
+        ImGui::Combo("File Type", &ltfFmt, kLtfFmts, 7);
+        if (ltfFmt == 1) ImGui::SliderInt("JPEG Quality", &ltfQual, 1, 100);
+        ImGui::Checkbox("Visible Layers Only", &ltfVisibleOnly);
+        ImGui::Checkbox("Trim Layers", &ltfTrim);
+        ImGui::Separator();
+        if (ImGui::Button("Run", ImVec2(90, 0))) {
+            MenuFile::LayerExportOpts opts;
+            opts.dir = ltfDir; opts.prefix = ltfPrefix; opts.format = kLtfFmts[ltfFmt];
+            opts.visibleOnly = ltfVisibleOnly; opts.trim = ltfTrim; opts.jpgQuality = ltfQual;
+            MenuFile::LayerExportReport rep; std::string err;
+            if (MenuFile::exportLayersToFiles(doc, opts, rep, err)) {
+                say("Exported " + std::to_string(rep.files.size()) + " layer file(s)");
+                ImGui::CloseCurrentPopup();
+            } else say(err);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 6. Color Lookup Tables (.cube)
+    if (lutExportAsk) { ImGui::OpenPopup("Export Color Lookup Tables"); lutExportAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Export Color Lookup Tables", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Title", lutExportTitle, sizeof lutExportTitle);
+        ImGui::SliderInt("Grid Points", &lutExportGrid, 2, 65);
+        ImGui::Separator();
+        if (ImGui::Button("Export .cube...", ImVec2(120, 0))) {
+            const std::string p = fileDialog(true, "3D LUT (.cube)|*.cube|", "cube", "look.cube");
+            if (!p.empty()) {
+                std::string cube, err; int cnt = 0;
+                if (MenuFile::bakeCubeLut(doc, lutExportGrid, lutExportTitle, cube, cnt, err)) {
+                    std::ofstream f(u8path(p), std::ios::binary);
+                    f.write(cube.data(), (std::streamsize)cube.size());
+                    say("Exported " + std::to_string(lutExportGrid) + "^3 .cube LUT from " + std::to_string(cnt) + " adjustment(s)");
+                    ImGui::CloseCurrentPopup();
+                } else say(err);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 7. Contact Sheet II
+    if (contactSheetAsk) { ImGui::OpenPopup("Contact Sheet II"); contactSheetAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Contact Sheet II", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::Button("Add Files...")) {
+            auto picked = fileDialogMulti(OPEN_FILTER);
+            csFiles.insert(csFiles.end(), picked.begin(), picked.end());
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear") && !csFiles.empty()) csFiles.clear();
+        ImGui::SameLine();
+        ImGui::TextDisabled("%zu file(s)", csFiles.size());
+        ImGui::SliderInt("Width (px)", &csOpts.widthPx, 256, 4096);
+        ImGui::SliderInt("Height (px)", &csOpts.heightPx, 256, 4096);
+        ImGui::SliderInt("Columns", &csOpts.columns, 1, 12);
+        ImGui::SliderInt("Rows", &csOpts.rows, 1, 12);
+        ImGui::Checkbox("Use Auto-Spacing", &csOpts.autoSpacing);
+        if (!csOpts.autoSpacing) {
+            ImGui::SliderInt("Horizontal Gap", &csOpts.hSpacingPx, 0, 128);
+            ImGui::SliderInt("Vertical Gap", &csOpts.vSpacingPx, 0, 128);
+        }
+        ImGui::Checkbox("Place Across First", &csOpts.acrossFirst);
+        ImGui::Checkbox("Rotate for Best Fit", &csOpts.rotateForBestFit);
+        ImGui::Checkbox("Use Filename as Caption", &csOpts.caption);
+        if (csOpts.caption) ImGui::SliderFloat("Caption Size", &csOpts.fontSize, 8.0f, 48.0f, "%.0f px");
+        ImGui::Checkbox("Flatten All Layers", &csOpts.flatten);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0)) && !csFiles.empty()) {
+            std::vector<std::string> errs;
+            auto sheets = MenuFile::buildContactSheet(csFiles, csOpts, errs);
+            for (auto& sdoc : sheets) { newTab(); doc = std::move(sdoc); fresh(); setTitle(); }
+            say("Created " + std::to_string(sheets.size()) + " contact sheet page(s)");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 8. Fit Image
+    if (fitImageAsk) { ImGui::OpenPopup("Fit Image"); fitImageAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Fit Image", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderInt("Constrain Within Width", &fitMaxW, 1, 16384);
+        ImGui::SliderInt("Constrain Within Height", &fitMaxH, 1, 16384);
+        ImGui::Checkbox("Don't Enlarge", &fitDontEnlarge);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Fit Image");
+            int ow = 0, oh = 0;
+            if (MenuFile::fitImageDoc(doc, fitMaxW, fitMaxH, fitDontEnlarge, ow, oh)) {
+                changed();
+                say("Fit Image to " + std::to_string(ow) + " x " + std::to_string(oh));
+            } else {
+                hist.doUndo(doc);
+                say("Image already fits within constraints");
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 9. Load Files into Stack
+    if (loadStackAsk) { ImGui::OpenPopup("Load Layers"); loadStackAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Load Layers", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::Button("Browse...")) {
+            auto picked = fileDialogMulti(OPEN_FILTER);
+            stackFiles.insert(stackFiles.end(), picked.begin(), picked.end());
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear")) stackFiles.clear();
+        ImGui::SameLine();
+        ImGui::TextDisabled("%zu file(s)", stackFiles.size());
+        ImGui::Checkbox("Attempt to Automatically Align Source Images", &stackAlign);
+        ImGui::Checkbox("Create Smart Object after Loading Layers", &stackMakeSmart);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0)) && !stackFiles.empty()) {
+            Doc stacked; std::string err;
+            if (MenuFile::loadFilesIntoStack(stackFiles, stackAlign, stackMakeSmart, stacked, err)) {
+                newTab(); doc = std::move(stacked); fresh(); setTitle();
+                say("Loaded " + std::to_string(doc.layers.size()) + " file(s) into stack");
+                ImGui::CloseCurrentPopup();
+            } else say(err);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 10. Image Processor
+    if (imgProcAsk) { ImGui::OpenPopup("Image Processor"); imgProcAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Image Processor", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::Button("Select Files...")) {
+            auto picked = fileDialogMulti(OPEN_FILTER);
+            procFiles.insert(procFiles.end(), picked.begin(), picked.end());
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear")) procFiles.clear();
+        ImGui::SameLine();
+        ImGui::TextDisabled("%zu file(s)", procFiles.size());
+        ImGui::InputText("Output Folder", procOutDir, sizeof procOutDir);
+        static const char* kPFmts[] = {"jpg", "png", "tif", "psd", "bmp", "tga"};
+        ImGui::Combo("File Type", &procFmt, kPFmts, 6);
+        if (procFmt == 0) ImGui::SliderInt("Quality", &procQual, 1, 100);
+        ImGui::Checkbox("Resize to Fit", &procResize);
+        if (procResize) {
+            ImGui::SliderInt("Max W", &procMaxW, 16, 8192);
+            ImGui::SliderInt("Max H", &procMaxH, 16, 8192);
+        }
+        ImGui::Separator();
+        if (ImGui::Button("Run", ImVec2(90, 0)) && !procFiles.empty() && procOutDir[0]) {
+            MenuFile::ImageProcessorOpts opts;
+            opts.inputPaths = procFiles; opts.outputDir = procOutDir;
+            opts.format = kPFmts[procFmt]; opts.jpgQuality = procQual;
+            opts.resize = procResize; opts.maxW = procMaxW; opts.maxH = procMaxH;
+            auto rep = MenuFile::runImageProcessor(opts);
+            say("Image Processor: " + std::to_string(rep.files.size()) + " saved, " + std::to_string(rep.errors.size()) + " error(s)");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
 }
 // ---------- Filter > Style Transfer: repainted in a painting's style (four ready styles, or any picture's) ----------
 static bool stAsk = false;
@@ -12439,34 +12953,137 @@ static void menus() {
     const bool mask = doc.cur().hasMask;
     if (ImGui::BeginMenu("File")) {
         if (item("New...", "Ctrl+N")) openDlg(D_NEW);
+        if (item("New from Clipboard")) newFromClipboard();
         if (item("Open...", "Ctrl+O")) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) open(p); }
+        if (item("Open As...", "Alt+Shift+Ctrl+O")) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) open(p); }
+        if (item("Open as Smart Object...")) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) openAsSmartObject(p); }
+        if (ImGui::BeginMenu("Open Recent")) {
+            for (const std::string& rp : recentFiles.items) {
+                const std::string lbl = u8path(rp).filename().u8string();
+                if (item(lbl.c_str())) open(rp);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", rp.c_str());
+            }
+            if (!recentFiles.items.empty()) ImGui::Separator();
+            if (item("Clear Recent File List", nullptr, !recentFiles.items.empty())) {
+                recentFiles.clear();
+                if (!prefs.empty()) recentFiles.save(prefs + "/recent.txt");
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::Separator();
+        if (item("Close", "Ctrl+W", !noDoc || tabs.size() > 1)) askCloseTab(curTab);
+        if (item("Close All", "Alt+Ctrl+W", !noDoc || tabs.size() > 1)) closeAllTabs();
+        if (item("Close Others", "Alt+Ctrl+P", tabs.size() > 1)) closeOtherTabs();
+        ImGui::Separator();
+        if (item("Save Project", "Ctrl+S", !noDoc)) save();
+        if (item("Save Project As...", "Shift+Ctrl+S", !noDoc)) saveAs(true);
+        if (item("Save a Copy...", "Alt+Ctrl+S", !noDoc)) saveACopy();
+        if (item("Save As Photoshop (.psd)...", nullptr, !noDoc)) saveAs(false, false, true);
+        if (item("Revert", "F12", !noDoc && !doc.path.empty())) revertDoc();
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Export", !noDoc)) {
+            static const char* kQLabels[] = {"Quick Export as PNG", "Quick Export as JPG", "Quick Export as TIFF", "Quick Export as QOI", "Quick Export as EXR"};
+            if (item(kQLabels[std::clamp(quickExportFmt, 0, 4)])) quickExportDoc();
+            if (item("Export As...", "Alt+Shift+Ctrl+W")) exportAsAsk = true;
+            if (item("Export Preferences...")) exportPrefAsk = true;
+            ImGui::Separator();
+            if (item("Save for Web (Legacy)...", "Alt+Shift+Ctrl+S")) openSaveForWebDialog();
+            ImGui::Separator();
+            if (item("Export PNG / JPG...")) saveAs(false);
+            if (item("Export Slices as Images...")) exportSlices();
+            if (item("Artboards to Files...", nullptr, !doc.artboards.empty())) exportArtboards();
+            if (item("Artboards to PDF...", nullptr, !doc.artboards.empty())) {
+                const std::string p = fileDialog(true, "PDF|*.pdf|", "pdf", "artboards.pdf");
+                if (!p.empty()) {
+                    int pages = 0; std::string err;
+                    if (MenuFile::exportArtboardsToPdf(doc, p, 90, pages, err)) say("Exported " + std::to_string(pages) + " artboard page(s) to PDF");
+                    else say(err);
+                }
+            }
+            if (item("Layers to Files...")) {
+                if (!ltfDir[0]) snprintf(ltfDir, sizeof ltfDir, "%s", (doc.path.empty() ? std::string(".") : u8path(doc.path).parent_path().u8string()).c_str());
+                if (!ltfPrefix[0]) snprintf(ltfPrefix, sizeof ltfPrefix, "%s", (doc.path.empty() ? std::string("layer") : u8path(doc.path).stem().u8string()).c_str());
+                layersExportAsk = true;
+            }
+            if (item("Layer Comps to Files...", nullptr, !doc.comps.empty())) exportLayerComps();
+            ImGui::Separator();
+            const bool hasAdj = std::any_of(doc.layers.begin(), doc.layers.end(), [](const Layer& l) { return l.visible && l.isAdjust(); });
+            if (item("Color Lookup Tables...", nullptr, hasAdj)) lutExportAsk = true;
+            const bool hasPaths = !doc.workPath.empty() || !doc.paths.empty();
+            if (item("Paths to Illustrator...", nullptr, hasPaths)) {
+                const std::string p = fileDialog(true, "Adobe Illustrator (.ai)|*.ai|", "ai", "paths.ai");
+                if (!p.empty()) {
+                    std::string ai, err; int cnt = 0;
+                    if (MenuFile::pathsToAi(doc, "all", ai, cnt, err)) {
+                        std::ofstream f(u8path(p), std::ios::binary);
+                        f.write(ai.data(), (std::streamsize)ai.size());
+                        say("Exported " + std::to_string(cnt) + " path(s) to Illustrator (.ai)");
+                    } else say(err);
+                }
+            }
+            if (item("Export ICO...")) saveAs(false, true);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "A Windows icon: the picture at 16, 24, 32, 48, 64, 128 and 256 px in one .ico");
+            ImGui::EndMenu();
+        }
+        ImGui::Separator();
+        if (item("Place Embedded...", nullptr, !noDoc)) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) placeSmart(p, false); }
+        if (item("Place Linked...", nullptr, !noDoc)) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) placeSmart(p, true); }
         if (item("Place as Layer...", "Ctrl+Shift+O", !noDoc)) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) placeAsLayer(p); }
+        if (item("Package...", nullptr, !noDoc)) {
+            const std::string p = fileDialog(true, "Package Folder|*.chimera|", "chimera", "package.chimera");
+            if (!p.empty()) {
+                const std::string folder = (u8path(p).parent_path() / (u8path(p).stem().u8string() + "_Package")).u8string();
+                MenuFile::PackageReport rep; std::string err;
+                if (MenuFile::packageDocument(doc, folder, rep, err))
+                    say("Packaged project + " + std::to_string(rep.copiedLinks.size()) + " linked file(s)");
+                else say(err);
+            }
+        }
+        ImGui::Separator();
         if (ImGui::BeginMenu("Automate")) {
-            if (item("Photomerge...")) openPhotomerge();
+            if (item("Crop and Straighten Photos", nullptr, !noDoc)) runCropAndStraighten();
+            if (item("Contact Sheet II...")) contactSheetAsk = true;
+            if (item("Fit Image...", nullptr, !noDoc)) { fitMaxW = doc.w; fitMaxH = doc.h; fitImageAsk = true; }
+            if (item("Lens Correction...", nullptr, !noDoc)) openFilterDlg("filter.lensCorrection");
+            ImGui::Separator();
             if (item("Merge to HDR Pro...")) openMergeToHdr();
+            if (item("Photomerge...")) openPhotomerge();
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Scripts")) {
+            if (item("Image Processor...")) imgProcAsk = true;
+            ImGui::Separator();
+            if (item("Delete All Empty Layers", nullptr, !noDoc)) {
+                remember("Delete All Empty Layers");
+                const int n = MenuFile::deleteAllEmptyLayers(doc);
+                if (n > 0) { changed(); say("Deleted " + std::to_string(n) + " empty layer(s)"); }
+                else { hist.doUndo(doc); say("No empty layers to delete"); }
+            }
+            if (item("Flatten All Layer Effects", nullptr, !noDoc)) {
+                remember("Flatten All Layer Effects");
+                const int n = MenuFile::flattenAllLayerEffects(doc);
+                if (n > 0) { changed(); say("Flattened effects on " + std::to_string(n) + " layer(s)"); }
+                else { hist.doUndo(doc); say("No layer effects to flatten"); }
+            }
+            if (item("Flatten All Masks", nullptr, !noDoc)) {
+                remember("Flatten All Masks");
+                int skipped = 0;
+                const int n = MenuFile::flattenAllMasks(doc, skipped);
+                if (n > 0) { changed(); say("Flattened " + std::to_string(n) + " mask(s)"); }
+                else { hist.doUndo(doc); say("No pixel layer masks to flatten"); }
+            }
+            ImGui::Separator();
+            if (item("Load Files into Stack...")) loadStackAsk = true;
             if (item("Statistics...")) openImageStatistics();
             ImGui::EndMenu();
         }
         ImGui::Separator();
-        if (item("Save Project", "Ctrl+S", !noDoc)) save();
-        if (item("Save Project As...", nullptr, !noDoc)) saveAs(true);
-        if (item("Save As Photoshop (.psd)...", nullptr, !noDoc)) saveAs(false, false, true);
-        if (item("Export PNG / JPG...", "Ctrl+Shift+S", !noDoc)) saveAs(false);
-        if (item("Export Slices as Images...", nullptr, !noDoc)) exportSlices();
-        if (item("Export Artboards to Files...", nullptr, !noDoc && !doc.artboards.empty())) exportArtboards();
-        if (item("Export Layer Comps to Files...", nullptr, !noDoc && !doc.comps.empty())) exportLayerComps();
-        if (item("Export ICO...", nullptr, !noDoc)) saveAs(false, true);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "A Windows icon: the picture at 16, 24, 32, 48, 64, 128 and 256 px in one .ico (not square: fitted, transparent round it)");
+        if (item("File Info...", "Alt+Shift+Ctrl+I", !noDoc)) openFileInfoDialog();
+        ImGui::Separator();
         if (item("Save with Inoculant...", nullptr, !noDoc && inoculantHave())) inoculantSave();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", inoculantHave() ? "Export the picture protected against face swaps and face recognition" : "Needs Inoculant (Atelier) on this PC");
-        ImGui::Separator();
         if (item("Open and Cure with Inoculant...", nullptr, inoculantHave())) inoculantOpen();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", inoculantHave() ? "Wash a cloak off a picture as it opens (and see if it has one)" : "Needs Inoculant (Atelier) on this PC");
-        ImGui::Separator();
-        if (item("Close", "Ctrl+W", !noDoc || tabs.size() > 1)) askCloseTab(curTab);
         ImGui::Separator();
         if (item("Quit", "Ctrl+Q")) requestQuit();
         ImGui::EndMenu();
@@ -13297,6 +13914,7 @@ void frame() {
     layerCompsPanel();
     stylesPanel();
     drawMergeDialogs();
+    drawFileDialogs();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -13343,6 +13961,7 @@ void requestQuit() {
 void init(SDL_Window* win, const std::string& prefDir, void (*status)(const char* what, float progress)) {
     auto step = [status](const char* what, float progress) { if (status) status(what, progress); };
     window = win; prefs = prefDir; cropLoadUserPresets(); loadTypePreferences(); loadCustomShapePresets();
+    if (!prefs.empty()) recentFiles.load(prefs + "/recent.txt");
     step("Applying the theme...", 0.2f);
     applyStyle();
     {   // Filter > Changeling: find Changeling Studio and ask it for the steps now, so the menu is ready
@@ -15387,6 +16006,46 @@ void script(const std::string& what) {
         doc = std::move(sheet);
         fresh();
         changed(); fitNext = true;
+    }
+    if (what == "file") {
+        // File menu verification: build a Contact Sheet II from rotated scan crops, attach File Info,
+        // and open Save for Web (Legacy) with PNG-8 live preview & encoded size readout.
+        const std::string tmpDir = (std::filesystem::temp_directory_path() / "chimera_script_file").u8string();
+        std::error_code ec; std::filesystem::create_directories(u8path(tmpDir), ec);
+        std::vector<std::string> tiles;
+        Image base(doc.w, doc.h);
+        composite(doc, base, {0, 0, doc.w, doc.h}, false);
+        const char* names[4] = {"Portrait_Original", "Warm_Grade", "Cool_Grade", "Monochrome"};
+        for (int i = 0; i < 4; ++i) {
+            Doc td = newDoc(220, 220, false);
+            td.layers[0].img = Image(220, 220);
+            for (int y = 0; y < 220; ++y) {
+                for (int x = 0; x < 220; ++x) {
+                    const uint8_t* sp = base.at((x * base.w) / 220, (y * base.h) / 220);
+                    uint8_t* dp = td.layers[0].img.at(x, y);
+                    if (i == 0) { memcpy(dp, sp, 4); }
+                    else if (i == 1) { dp[0] = (uint8_t)std::min(255, sp[0] + 28); dp[1] = sp[1]; dp[2] = (uint8_t)(sp[2] * 8 / 10); dp[3] = 255; }
+                    else if (i == 2) { dp[0] = (uint8_t)(sp[0] * 8 / 10); dp[1] = sp[1]; dp[2] = (uint8_t)std::min(255, sp[2] + 32); dp[3] = 255; }
+                    else { uint8_t l = (uint8_t)(0.3f * sp[0] + 0.59f * sp[1] + 0.11f * sp[2]); dp[0] = dp[1] = dp[2] = l; dp[3] = 255; }
+                }
+            }
+            const std::string tp = (u8path(tmpDir) / (std::string(names[i]) + ".png")).u8string();
+            std::string err; saveImage(td, tp, err);
+            tiles.push_back(tp);
+        }
+        MenuFile::ContactSheetOpts cso;
+        cso.widthPx = 960; cso.heightPx = 640; cso.columns = 2; cso.rows = 2; cso.caption = true; cso.fontSize = 18.0f;
+        std::vector<std::string> errs;
+        auto sheets = MenuFile::buildContactSheet(tiles, cso, errs);
+        if (!sheets.empty()) {
+            doc = std::move(sheets[0]);
+            doc.fileInfo.title = "Contact Sheet II Verification";
+            doc.fileInfo.author = "Chimera";
+            fresh(); changed(); fitNext = true;
+        }
+        sfwOpts.format = 1; sfwOpts.colors = 64; sfwOpts.dither = true; sfwOpts.scalePct = 100.0f;
+        openSaveForWebDialog();
+        fprintf(stderr, "file: sheets=%zu layers=%zu errs=%zu\n", sheets.size(), doc.layers.size(), errs.size());
     }
 }
 

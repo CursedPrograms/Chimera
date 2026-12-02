@@ -3820,6 +3820,8 @@ int runSelfTests() {
     failed += runCodecSelfTests(total);
     extern int runFilterSelfTests(int& totalOut);
     failed += runFilterSelfTests(total);
+    extern int runMenuSelfTests(int& totalOut);
+    failed += runMenuSelfTests(total);
     fprintf(stderr, "selftest: %d/%d passed\n", total - failed, total);
     return failed ? 1 : 0;
 }

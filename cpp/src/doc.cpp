@@ -1927,8 +1927,7 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                 }
             }
             // after PhotoCraft (crates/doc/src/lib.rs SmartObject/SmartFilter): non-destructive Smart Filters follow VMS1.
-            if (r.ok && r.i < b.size()) {
-                if (r.i + 8 > b.size() || memcmp(b.data() + r.i, "SMF1", 4)) { err = "The project has an unknown extension"; return false; }
+            if (r.ok && r.i + 4 <= b.size() && memcmp(b.data() + r.i, "SMF1", 4) == 0) {
                 r.i += 4;
                 const uint32_t layerCount = r.u32();
                 if (layerCount != n.layers.size()) { r.ok = false; }
@@ -1993,6 +1992,33 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
                     }
                 }
             }
+            // File > File Info metadata + linked smart object paths follow SMF1.
+            if (r.ok && r.i + 4 <= b.size() && memcmp(b.data() + r.i, "FIN1", 4) == 0) {
+                r.i += 4;
+                auto rdStr = [&](std::string& dst, size_t maxLen) {
+                    const auto v = r.bytes();
+                    if (v.size() > maxLen) { r.ok = false; return; }
+                    dst.assign(v.begin(), v.end());
+                };
+                rdStr(n.fileInfo.title, 4096);
+                rdStr(n.fileInfo.author, 4096);
+                rdStr(n.fileInfo.authorTitle, 4096);
+                rdStr(n.fileInfo.description, 32768);
+                rdStr(n.fileInfo.copyright, 4096);
+                rdStr(n.fileInfo.copyrightUrl, 4096);
+                n.fileInfo.copyrightStatus = std::clamp(r.i32(), 0, 2);
+                const uint32_t kwCount = r.u32();
+                if (kwCount > 1024) r.ok = false;
+                n.fileInfo.keywords.clear();
+                for (uint32_t k = 0; k < kwCount && r.ok; ++k) {
+                    std::string kw; rdStr(kw, 1024);
+                    n.fileInfo.keywords.push_back(std::move(kw));
+                }
+                const uint32_t lnkCount = r.u32();
+                if (lnkCount != n.layers.size()) r.ok = false;
+                for (uint32_t i = 0; i < lnkCount && r.ok; ++i) rdStr(n.layers[i].smartLinkedPath, 8192);
+            }
+            if (r.ok && r.i < b.size()) { err = "The project has an unknown extension"; return false; }
             for (const LayerGroup& g : n.groups) {
                 if (g.stackIndex < 0 || g.stackIndex > (int)n.layers.size()) { r.ok = false; break; }
                 int parent = g.parentId;
@@ -2285,6 +2311,22 @@ bool saveProject(const Doc& d, const std::string& path, std::string& err) {
                 putBytes(o, (const uint8_t*)sf.rec.extraStr.data(), sf.rec.extraStr.size());
             }
         }
+    }
+    const bool anyLinked = std::any_of(d.layers.begin(), d.layers.end(), [](const Layer& l) { return !l.smartLinkedPath.empty(); });
+    if (d.fileInfo.hasAny() || anyLinked) {
+        o.insert(o.end(), {'F', 'I', 'N', '1'});
+        auto wrStr = [&](const std::string& s) { putBytes(o, (const uint8_t*)s.data(), s.size()); };
+        wrStr(d.fileInfo.title);
+        wrStr(d.fileInfo.author);
+        wrStr(d.fileInfo.authorTitle);
+        wrStr(d.fileInfo.description);
+        wrStr(d.fileInfo.copyright);
+        wrStr(d.fileInfo.copyrightUrl);
+        putU32(o, (uint32_t)d.fileInfo.copyrightStatus);
+        putU32(o, (uint32_t)d.fileInfo.keywords.size());
+        for (const auto& kw : d.fileInfo.keywords) wrStr(kw);
+        putU32(o, (uint32_t)d.layers.size());
+        for (const Layer& layer : d.layers) wrStr(layer.smartLinkedPath);
     }
     if (!writeFile(path, o)) { err = "Can't write " + path; return false; }
     return true;
