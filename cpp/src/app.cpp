@@ -29,6 +29,7 @@
 #include "menu_file.h"
 #include "menu_edit.h"
 #include "menu_image.h"
+#include "menu_layer.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -4524,6 +4525,237 @@ static void drawImageDialogs() {
         if (ImGui::Button("OK", ImVec2(90, 0))) {
             remember("Place Scale Marker");
             MenuImage::placeScaleMarkerLayer(doc, scaleMarkerLen, scaleMarkerTop, scaleMarkerWhite);
+            changed();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
+// ---------- Layer menu dialogs (after PhotoCraft crates/engine/src/cmd/layer_*) ----------
+static bool newLayerDlgAsk = false;
+static char newLayerDlgName[128] = "Layer";
+static float newLayerDlgOpacity = 100.0f;
+static int newLayerDlgBlend = 0;
+static int newLayerDlgLabel = 0;
+static bool newLayerDlgClip = false;
+
+static bool newGroupDlgAsk = false;
+static bool newGroupFromSel = false;
+static char newGroupDlgName[128] = "Group 1";
+static float newGroupDlgOpacity = 100.0f;
+static int newGroupDlgBlend = 0;
+
+static bool newBoardDlgAsk = false;
+static int newBoardMode = 0; // 0 new, 1 from layers
+static char newBoardDlgName[128] = "Artboard 1";
+static int newBoardDlgW = 1080, newBoardDlgH = 1080, newBoardDlgBg = 0;
+
+static bool copyCssDlgAsk = false;
+static std::string copyCssText;
+
+static bool defringeDlgAsk = false;
+static int defringeWidth = 2;
+
+static bool decontamDlgAsk = false;
+static float decontamRadius = 4.0f, decontamAmount = 100.0f;
+
+static bool lockLayersDlgAsk = false;
+static bool lockLayersFlag = true;
+
+static std::vector<int> currentSelectedLayers() {
+    if (!layerSelection.empty()) return layerSelection;
+    if (doc.active >= 0 && doc.active < (int)doc.layers.size()) return {doc.active};
+    return {};
+}
+
+static void drawLayerDialogs() {
+    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+
+    // 1. New Layer...
+    if (newLayerDlgAsk) { ImGui::OpenPopup("New Layer"); newLayerDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("New Layer", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Name", newLayerDlgName, sizeof newLayerDlgName);
+        ImGui::SliderFloat("Opacity", &newLayerDlgOpacity, 0.0f, 100.0f, "%.0f%%");
+        if (ImGui::BeginCombo("Mode", blendName(newLayerDlgBlend))) {
+            for (int m = 0; m < BM_Count; ++m)
+                if (ImGui::Selectable(blendName(m), newLayerDlgBlend == m)) newLayerDlgBlend = m;
+            ImGui::EndCombo();
+        }
+        ImGui::SliderInt("Color Tag", &newLayerDlgLabel, 0, 7);
+        ImGui::Checkbox("Use Previous Layer to Create Clipping Mask", &newLayerDlgClip);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("New Layer");
+            Layer nl = emptyLayer(doc, newLayerDlgName[0] ? std::string(newLayerDlgName) : ("Layer " + std::to_string(doc.layers.size())));
+            nl.opacity = std::clamp(newLayerDlgOpacity / 100.0f, 0.0f, 1.0f);
+            nl.blend = newLayerDlgBlend;
+            nl.label = newLayerDlgLabel;
+            nl.clip = newLayerDlgClip && !doc.layers.empty();
+            addLayer(doc, std::move(nl));
+            changed();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 2. New Group / Group from Layers
+    if (newGroupDlgAsk) { ImGui::OpenPopup("New Group"); newGroupDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("New Group", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Name", newGroupDlgName, sizeof newGroupDlgName);
+        ImGui::SliderFloat("Opacity", &newGroupDlgOpacity, 0.0f, 100.0f, "%.0f%%");
+        if (ImGui::BeginCombo("Mode", blendName(newGroupDlgBlend))) {
+            for (int m = 0; m < BM_Count; ++m)
+                if (ImGui::Selectable(blendName(m), newGroupDlgBlend == m)) newGroupDlgBlend = m;
+            ImGui::EndCombo();
+        }
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember(newGroupFromSel ? "Group from Layers" : "New Group");
+            std::vector<int> sel = currentSelectedLayers();
+            if (!newGroupFromSel) {
+                addLayer(doc, emptyLayer(doc, "Layer " + std::to_string(doc.layers.size())));
+                sel = {doc.active};
+            }
+            if (groupLayers(doc, sel)) {
+                int gid = doc.cur().groupId;
+                for (auto& g : doc.groups) {
+                    if (g.id == gid) {
+                        if (newGroupDlgName[0]) g.name = newGroupDlgName;
+                        g.opacity = std::clamp(newGroupDlgOpacity / 100.0f, 0.0f, 1.0f);
+                        g.blend = newGroupDlgBlend;
+                        g.expanded = true;
+                        break;
+                    }
+                }
+                activeGroupId = gid;
+                changed();
+            } else {
+                hist.doUndo(doc);
+                say("Select a contiguous range of layers to group");
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 3. New Artboard / Artboard from Layers
+    if (newBoardDlgAsk) { ImGui::OpenPopup("New Artboard"); newBoardDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("New Artboard", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Name", newBoardDlgName, sizeof newBoardDlgName);
+        ImGui::SliderInt("Width", &newBoardDlgW, 16, 4096);
+        ImGui::SliderInt("Height", &newBoardDlgH, 16, 4096);
+        const char* bgs[] = {"White", "Black", "Blue", "Transparent"};
+        ImGui::Combo("Background", &newBoardDlgBg, bgs, 4);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember(newBoardMode == 1 ? "Artboard from Layers" : "New Artboard");
+            Rect r{0, 0, newBoardDlgW, newBoardDlgH};
+            if (newBoardMode == 1) {
+                Rect u{0, 0, 0, 0};
+                for (int idx : currentSelectedLayers()) {
+                    Rect b = MenuLayer::layerContentBounds(doc, doc.layers[idx]);
+                    if (!b.empty()) u = u.empty() ? b : u.unite(b);
+                }
+                if (!u.empty()) r = u;
+            }
+            int bi = newArtboard(doc, r, newBoardDlgBg);
+            if (bi >= 0) {
+                if (newBoardDlgName[0]) doc.artboards[bi].name = newBoardDlgName;
+                if (newBoardMode == 1) {
+                    int gid = doc.artboards[bi].groupId;
+                    for (int idx : currentSelectedLayers()) {
+                        if (idx >= 0 && idx < (int)doc.layers.size()) doc.layers[idx].groupId = gid;
+                    }
+                }
+                changed();
+            } else {
+                hist.doUndo(doc);
+                say("Could not create artboard");
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 4. Copy CSS modal (also copies directly to clipboard)
+    if (copyCssDlgAsk) { ImGui::OpenPopup("Copy CSS"); copyCssDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Copy CSS", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("CSS copied to clipboard:");
+        ImGui::BeginChild("css_box", ImVec2(420, 180), true);
+        ImGui::TextUnformatted(copyCssText.c_str());
+        ImGui::EndChild();
+        if (ImGui::Button("Copy Again", ImVec2(100, 0))) {
+            SDL_SetClipboardText(copyCssText.c_str());
+            say("CSS copied to clipboard");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Close", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 5. Matting > Defringe...
+    if (defringeDlgAsk) { ImGui::OpenPopup("Defringe"); defringeDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Defringe", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderInt("Width (px)", &defringeWidth, 1, 200);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            if (pixelLayer()) {
+                remember("Defringe");
+                MenuLayer::defringeImage(doc.cur().img, defringeWidth);
+                changed();
+            } else say("Defringe requires a pixel layer");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 6. Matting > Color Decontaminate...
+    if (decontamDlgAsk) { ImGui::OpenPopup("Color Decontaminate"); decontamDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Color Decontaminate", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SliderFloat("Amount", &decontamAmount, 0.0f, 100.0f, "%.0f%%");
+        ImGui::SliderFloat("Radius", &decontamRadius, 1.0f, 100.0f, "%.1f px");
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            if (pixelLayer()) {
+                remember("Color Decontaminate");
+                MenuLayer::colorDecontaminate(doc.cur().img, decontamRadius, decontamAmount);
+                changed();
+            } else say("Color Decontaminate requires a pixel layer");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // 7. Lock Layers...
+    if (lockLayersDlgAsk) { ImGui::OpenPopup("Lock Layers"); lockLayersDlgAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Lock Layers", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Checkbox("Lock All (pixels, position, edits)", &lockLayersFlag);
+        ImGui::Separator();
+        if (ImGui::Button("OK", ImVec2(90, 0))) {
+            remember("Lock Layers");
+            for (int idx : currentSelectedLayers()) {
+                if (idx >= 0 && idx < (int)doc.layers.size()) doc.layers[idx].locked = lockLayersFlag;
+            }
             changed();
             ImGui::CloseCurrentPopup();
         }
@@ -14397,22 +14629,116 @@ static void menus() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Layer", !noDoc)) {
-        if (item("New Layer", "Ctrl+Shift+N")) { remember("New Layer"); addLayer(doc, emptyLayer(doc, "Layer " + std::to_string(doc.layers.size()))); changed(); }
-        if (item("Group Layers", "Ctrl+G")) {
-            if (layerSelection.empty()) layerSelection.push_back(doc.active);
-            remember("Group Layers");
-            if (groupLayers(doc, layerSelection)) { activeGroupId = doc.cur().groupId; changed(); }
-            else { hist.doUndo(doc); say("Select a contiguous range of layers to group"); }
+        const auto selLayers = currentSelectedLayers();
+        Layer& curL = doc.cur();
+        if (ImGui::BeginMenu("New")) {
+            if (item("Layer...", "Ctrl+Shift+N")) {
+                snprintf(newLayerDlgName, sizeof newLayerDlgName, "Layer %zu", doc.layers.size());
+                newLayerDlgOpacity = 100.0f; newLayerDlgBlend = 0; newLayerDlgLabel = 0; newLayerDlgClip = false;
+                newLayerDlgAsk = true;
+            }
+            if (item("Layer from Background...", nullptr, !doc.layers.empty() && doc.layers[0].name == "Background")) {
+                remember("Layer from Background");
+                MenuLayer::layerFromBackground(doc, "Layer 0");
+                changed();
+            }
+            if (item("Background from Layer", nullptr, !doc.layers.empty() && doc.layers[0].name != "Background")) {
+                remember("Background from Layer");
+                MenuLayer::backgroundFromLayer(doc);
+                changed();
+            }
+            ImGui::Separator();
+            if (item("Group...")) {
+                snprintf(newGroupDlgName, sizeof newGroupDlgName, "Group %zu", doc.groups.size() + 1);
+                newGroupFromSel = false; newGroupDlgOpacity = 100.0f; newGroupDlgBlend = 0;
+                newGroupDlgAsk = true;
+            }
+            if (item("Group from Layers...")) {
+                snprintf(newGroupDlgName, sizeof newGroupDlgName, "Group %zu", doc.groups.size() + 1);
+                newGroupFromSel = true; newGroupDlgOpacity = 100.0f; newGroupDlgBlend = 0;
+                newGroupDlgAsk = true;
+            }
+            ImGui::Separator();
+            if (item("Artboard...")) {
+                snprintf(newBoardDlgName, sizeof newBoardDlgName, "%s", nextArtboardName(doc).c_str());
+                newBoardMode = 0; newBoardDlgW = std::max(64, doc.w); newBoardDlgH = std::max(64, doc.h); newBoardDlgBg = 0;
+                newBoardDlgAsk = true;
+            }
+            if (item("Artboard from Group...", nullptr, curL.groupId != 0)) {
+                remember("Artboard from Group");
+                int gid = curL.groupId;
+                Rect u{0, 0, 0, 0};
+                for (const auto& l : doc.layers) if (l.groupId == gid) {
+                    Rect b = MenuLayer::layerContentBounds(doc, l);
+                    if (!b.empty()) u = u.empty() ? b : u.unite(b);
+                }
+                if (u.empty()) u = Rect{0, 0, doc.w, doc.h};
+                Artboard ab; ab.rect = u; ab.name = nextArtboardName(doc); ab.background = 0; ab.groupId = gid;
+                doc.artboards.push_back(ab);
+                setArtboardMask(doc, (int)doc.artboards.size() - 1);
+                changed();
+            }
+            if (item("Artboard from Layers...")) {
+                snprintf(newBoardDlgName, sizeof newBoardDlgName, "%s", nextArtboardName(doc).c_str());
+                newBoardMode = 1; newBoardDlgW = std::max(64, doc.w); newBoardDlgH = std::max(64, doc.h); newBoardDlgBg = 0;
+                newBoardDlgAsk = true;
+            }
+            if (item("Frame from Layers")) {
+                remember("Frame from Layers");
+                if (MenuLayer::frameFromLayer(doc, doc.active)) changed();
+                else hist.doUndo(doc);
+            }
+            ImGui::Separator();
+            if (item("Layer Via Copy", "Ctrl+J")) {
+                remember("Layer Via Copy");
+                if (MenuLayer::layerViaCopyOrCut(doc, false)) changed();
+                else { hist.doUndo(doc); say("Nothing to copy"); }
+            }
+            if (item("Layer Via Cut", "Ctrl+Shift+J", doc.hasSel())) {
+                remember("Layer Via Cut");
+                if (MenuLayer::layerViaCopyOrCut(doc, true)) changed();
+                else { hist.doUndo(doc); say("Nothing to cut"); }
+            }
+            ImGui::EndMenu();
         }
-        if (item("Ungroup Layers", nullptr, doc.cur().groupId != 0)) { remember("Ungroup Layers"); ungroupActiveLayer(doc); activeGroupId = 0; changed(); }
-        if (item("Duplicate Layer", "Ctrl+J")) { remember("Duplicate"); duplicateLayer(doc); changed(); }
-        if (item("Delete Layer", nullptr, doc.layers.size() > 1)) { remember("Delete Layer"); deleteLayer(doc); changed(); }
+        if (item("Copy CSS", nullptr, !curL.isAdjust())) {
+            copyCssText = MenuLayer::copyCssForLayers(doc, selLayers);
+            if (!copyCssText.empty()) {
+                SDL_SetClipboardText(copyCssText.c_str());
+                copyCssDlgAsk = true;
+            } else say("No CSS available for selected layer(s)");
+        }
+        if (item("Duplicate Layer...", "Ctrl+J")) { remember("Duplicate"); duplicateLayer(doc); changed(); }
+        if (ImGui::BeginMenu("Delete")) {
+            if (item("Layer", nullptr, doc.layers.size() > 1)) { remember("Delete Layer"); deleteLayer(doc); changed(); }
+            if (item("Hidden Layers")) {
+                remember("Delete Hidden Layers");
+                int n = MenuLayer::deleteHiddenLayers(doc);
+                if (n > 0) { changed(); say("Deleted " + std::to_string(n) + " hidden layer(s)"); }
+                else { hist.doUndo(doc); say("No hidden layers to delete"); }
+            }
+            ImGui::EndMenu();
+        }
+        if (item("Quick Export as PNG")) {
+            std::string path = fileDialog(true, "PNG|*.png|", "png", curL.name + ".png");
+            if (!path.empty()) {
+                std::string err;
+                if (MenuLayer::exportSingleLayer(doc, doc.active, path, err)) say("Exported layer PNG");
+                else say(err);
+            }
+        }
+        if (item("Export As...")) {
+            std::string path = fileDialog(true, "PNG|*.png|JPEG|*.jpg|", "png", curL.name + ".png");
+            if (!path.empty()) {
+                std::string err;
+                if (MenuLayer::exportSingleLayer(doc, doc.active, path, err)) say("Exported layer");
+                else say(err);
+            }
+        }
         if (item("Rename Layer...")) openDlg(D_RENAME);
-        if (ImGui::BeginMenu("New Fill Layer")) { newFillMenu(); ImGui::EndMenu(); }
-        if (ImGui::BeginMenu("New Adjustment Layer")) { newAdjustmentMenu(); ImGui::EndMenu(); }
         if (ImGui::BeginMenu("Layer Colour")) { labelMenu(); ImGui::EndMenu(); }
         ImGui::Separator();
-        if (ImGui::BeginMenu("Layer Style", !doc.cur().isAdjust())) {
+        if (ImGui::BeginMenu("Layer Style", !curL.isAdjust())) {
             Layer& L = doc.cur();
             if (item("Blending Options...")) openLayerStyle(-1);
             ImGui::Separator();
@@ -14423,7 +14749,7 @@ static void menus() {
             }
             if (item("Paste Layer Style", nullptr, lsClipboardFull)) {
                 remember("Paste Layer Style");
-                for (int idx : layerSelection.empty() ? std::vector<int>{doc.active} : layerSelection) {
+                for (int idx : selLayers) {
                     if (idx < 0 || idx >= (int)doc.layers.size() || doc.layers[idx].isAdjust()) continue;
                     Layer& T = doc.layers[idx];
                     T.effects = lsClipboard; T.effectsOn = true; T.fillOpacity = lsClipboardFill; T.blendInterior = lsClipboardInterior; T.transparencyShapes = lsClipboardShapes;
@@ -14436,15 +14762,34 @@ static void menus() {
             ImGui::Separator();
             if (item("Global Light...")) openLayerStyle(-1);
             if (item("Scale Effects...", nullptr, !L.effects.empty())) { remember("Scale Effects"); seLayer = doc.active; seBefore = L.effects; seScale = 100; seAsk = true; }
+            if (item("Create Layer", nullptr, layerHasEffects(L))) {
+                remember("Create Layers from Style");
+                int made = MenuLayer::createLayersFromStyle(doc, doc.active);
+                if (made > 0) { changed(); say("Created " + std::to_string(made) + " effect layer(s)"); }
+                else hist.doUndo(doc);
+            }
             if (item(L.effectsOn ? "Hide All Effects" : "Show All Effects", nullptr, !L.effects.empty())) { remember("Show Effects"); L.effectsOn = !L.effectsOn; changed(); }
             if (item("Rasterize Layer Style", nullptr, layerHasEffects(L))) { remember("Rasterize Layer Style"); rasterizeLayerStyle(doc, L); changed(); }
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("New Fill Layer")) { newFillMenu(); ImGui::EndMenu(); }
+        if (ImGui::BeginMenu("New Adjustment Layer")) { newAdjustmentMenu(); ImGui::EndMenu(); }
+        if (item("Layer Content Options...", nullptr, curL.isAdjust() || curL.isFill() || curL.isShape() || curL.isText())) {
+            if (curL.isText()) { Toolbar::select(Toolbar::TYPE_H); syncTool(); }
+            else if (curL.isShape()) { Toolbar::select(Toolbar::RECTANGLE); syncTool(); }
+            else say("Adjust properties in the Properties panel");
+        }
+        ImGui::Separator();
         if (ImGui::BeginMenu("Layer Mask")) {
             if (item("Reveal All", nullptr, !mask)) { remember("Add Mask"); addMask(doc, 0); changed(); }
             if (item("Hide All", nullptr, !mask)) { remember("Add Mask"); addMask(doc, 1); changed(); }
             if (item("Reveal Selection", nullptr, !mask && doc.hasSel())) { remember("Add Mask"); addMask(doc, 2); changed(); }
             if (item("Hide Selection", nullptr, !mask && doc.hasSel())) { remember("Add Mask"); addMask(doc, 2); invertMask(doc); changed(); }
+            if (item("From Transparency", nullptr, !mask && !curL.isAdjust())) {
+                remember("Mask From Transparency");
+                if (MenuLayer::maskFromTransparency(doc, doc.active)) changed();
+                else hist.doUndo(doc);
+            }
             ImGui::Separator();
             if (item("Edit the Mask", nullptr, mask)) { doc.editMask = true; }
             if (item(doc.cur().maskOn ? "Disable" : "Enable", "Shift+click", mask)) { remember("Toggle Mask"); doc.cur().maskOn = !doc.cur().maskOn; changed(); }
@@ -14456,11 +14801,91 @@ static void menus() {
             if (item("Delete", nullptr, mask)) { remember("Delete Mask"); deleteMask(doc); showMask = false; changed(); }
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("Vector Mask")) {
+            const bool vm = curL.hasVectorMask;
+            if (item("Reveal All", nullptr, !vm)) { remember("Vector Mask Reveal All"); MenuLayer::vectorMaskRevealAll(doc, doc.active); changed(); }
+            if (item("Hide All", nullptr, !vm)) { remember("Vector Mask Hide All"); MenuLayer::vectorMaskHideAll(doc, doc.active); changed(); }
+            if (item("Current Path", nullptr, !doc.workPath.empty())) {
+                remember("Vector Mask Current Path");
+                std::string err;
+                if (addVectorMaskFromPath(doc, doc.workPath, err)) changed();
+                else { hist.doUndo(doc); say(err); }
+            }
+            ImGui::Separator();
+            if (item("Delete", nullptr, vm)) { remember("Delete Vector Mask"); MenuLayer::deleteVectorMask(doc.cur()); changed(); }
+            if (item(curL.vectorMaskOn ? "Disable" : "Enable", nullptr, vm)) { remember("Toggle Vector Mask"); doc.cur().vectorMaskOn = !doc.cur().vectorMaskOn; changed(); }
+            if (item(curL.vectorMaskLinked ? "Unlink" : "Link", nullptr, vm)) { remember("Link Vector Mask"); doc.cur().vectorMaskLinked = !doc.cur().vectorMaskLinked; changed(); }
+            ImGui::EndMenu();
+        }
+        if (item(doc.cur().clip ? "Release Clipping Mask" : "Create Clipping Mask", "Alt+Ctrl+G", doc.active > 0)) toggleClip();
+        if (item("Mask All Objects")) {
+            Image comp(doc.w, doc.h);
+            composite(doc, comp, {0, 0, doc.w, doc.h}, false);
+            std::vector<uint8_t> subj; std::string err;
+            if (segmentSubject(comp, subj, err) && subj.size() == (size_t)doc.w * doc.h) {
+                remember("Mask All Objects");
+                expandToCanvas(doc, doc.cur());
+                doc.cur().mask = std::move(subj);
+                doc.cur().hasMask = true; doc.cur().maskOn = true;
+                changed();
+            } else say(err.empty() ? "No objects detected" : err);
+        }
+        ImGui::Separator();
         if (ImGui::BeginMenu("Smart Objects")) {
             Layer& L = doc.cur();
             if (item("Convert to Smart Object", nullptr, !L.isAdjust() && !L.isSmart)) {
                 remember("Convert to Smart Object");
                 if (convertLayerForSmartFilters(doc, doc.active)) changed();
+            }
+            if (item("New Smart Object via Copy", nullptr, L.isSmart)) {
+                remember("New Smart Object via Copy");
+                if (MenuLayer::newSmartObjectViaCopy(doc, doc.active)) changed();
+            }
+            if (item("Reset Transform", nullptr, L.isSmart)) {
+                remember("Reset Transform");
+                if (MenuLayer::resetSmartTransform(doc, doc.active)) { rebuildSmartLayer(doc, doc.cur()); changed(); }
+            }
+            ImGui::Separator();
+            if (item("Replace Contents...", nullptr, L.isSmart)) {
+                std::string p = fileDialog(false, "Images|*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.psd|", nullptr, "");
+                if (!p.empty()) {
+                    remember("Replace Contents");
+                    std::string err;
+                    if (MenuLayer::replaceSmartContents(doc, doc.active, p, err)) { rebuildSmartLayer(doc, doc.cur()); changed(); }
+                    else { hist.doUndo(doc); say(err); }
+                }
+            }
+            if (item("Export Contents...", nullptr, L.isSmart)) {
+                std::string p = fileDialog(true, "PNG|*.png|JPEG|*.jpg|", "png", L.name + ".png");
+                if (!p.empty()) {
+                    std::string err;
+                    if (MenuLayer::exportSmartContents(L, p, err)) say("Exported Smart Object contents");
+                    else say(err);
+                }
+            }
+            if (item("Update Modified Content", nullptr, L.isSmart && !L.smartLinkedPath.empty())) {
+                remember("Update Modified Content");
+                std::string err;
+                if (MenuLayer::updateModifiedSmartContent(doc, doc.active, err)) { rebuildSmartLayer(doc, doc.cur()); changed(); }
+                else { hist.doUndo(doc); say(err); }
+            }
+            if (item("Embed Linked", nullptr, L.isSmart && !L.smartLinkedPath.empty())) {
+                remember("Embed Linked");
+                MenuLayer::embedLinkedSmartObject(L);
+                changed();
+            }
+            if (item("Convert to Linked...", nullptr, L.isSmart && L.smartLinkedPath.empty())) {
+                std::string p = fileDialog(true, "PNG|*.png|", "png", L.name + ".png");
+                if (!p.empty()) {
+                    remember("Convert to Linked");
+                    std::string err;
+                    if (MenuLayer::convertSmartToLinked(L, p, err)) changed();
+                    else { hist.doUndo(doc); say(err); }
+                }
+            }
+            if (item("Convert to Layers", nullptr, L.isSmart)) {
+                remember("Convert to Layers");
+                if (MenuLayer::convertSmartToLayers(doc, doc.active)) changed();
             }
             if (item("Rasterize", nullptr, L.isSmart)) {
                 remember("Rasterize Smart Object");
@@ -14476,7 +14901,7 @@ static void menus() {
             }
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Smart Filter", doc.cur().isSmart)) {
+        if (ImGui::BeginMenu("Smart Filter", curL.isSmart)) {
             Layer& L = doc.cur();
             const bool hasSF = !L.smartFilters.empty();
             if (item(L.smartFiltersEnabled ? "Disable Smart Filters" : "Enable Smart Filters", nullptr, hasSF)) {
@@ -14499,34 +14924,152 @@ static void menus() {
             }
             if (item("Delete Filter Mask", nullptr, L.hasFilterMask)) {
                 remember("Delete Filter Mask");
-                L.hasFilterMask = false;
-                L.filterMask.clear();
+                L.hasFilterMask = false; L.filterMask.clear();
                 rebuildSmartLayer(doc, L);
                 changed();
             }
             ImGui::Separator();
-            if (item("Blending Options...", nullptr, hasSF)) {
-                openSmartFilterBlend(doc.active, (int)L.smartFilters.size() - 1);
-            }
+            if (item("Blending Options...", nullptr, hasSF)) openSmartFilterBlend(doc.active, (int)L.smartFilters.size() - 1);
             if (item("Clear Smart Filters", nullptr, hasSF)) {
                 remember("Clear Smart Filters");
-                L.smartFilters.clear();
-                L.hasFilterMask = false;
-                L.filterMask.clear();
+                L.smartFilters.clear(); L.hasFilterMask = false; L.filterMask.clear();
                 rebuildSmartLayer(doc, L);
                 changed();
             }
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("Rasterize")) {
+            auto doRast = [&](const char* lbl, MenuLayer::RasterizeTarget tgt) {
+                remember(lbl);
+                if (MenuLayer::rasterizeLayers(doc, selLayers, tgt) > 0) changed();
+                else hist.doUndo(doc);
+            };
+            if (item("Type", nullptr, curL.isText())) doRast("Rasterize Type", MenuLayer::RAST_TYPE);
+            if (item("Shape", nullptr, curL.isShape())) doRast("Rasterize Shape", MenuLayer::RAST_SHAPE);
+            if (item("Fill Content", nullptr, curL.isFill() && !curL.isShape() && !curL.isText())) doRast("Rasterize Fill", MenuLayer::RAST_FILL);
+            if (item("Vector Mask", nullptr, curL.hasVectorMask)) doRast("Rasterize Vector Mask", MenuLayer::RAST_VECTOR_MASK);
+            if (item("Smart Object", nullptr, curL.isSmart)) doRast("Rasterize Smart Object", MenuLayer::RAST_SMART_OBJECT);
+            if (item("Layer Style", nullptr, layerHasEffects(curL))) doRast("Rasterize Layer Style", MenuLayer::RAST_LAYER_STYLE);
+            ImGui::Separator();
+            if (item("Layer")) doRast("Rasterize Layer", MenuLayer::RAST_LAYER);
+            if (item("All Layers")) doRast("Rasterize All Layers", MenuLayer::RAST_ALL_LAYERS);
+            ImGui::EndMenu();
+        }
+        if (item("New Layer Based Slice")) {
+            remember("New Layer Based Slice");
+            if (MenuLayer::newLayerBasedSlice(doc, doc.active)) { changed(); say("Added slice from layer bounds"); }
+            else { hist.doUndo(doc); say("Layer has no visible bounds"); }
+        }
+        ImGui::Separator();
+        if (item("Group Layers", "Ctrl+G")) {
+            if (layerSelection.empty()) layerSelection.push_back(doc.active);
+            remember("Group Layers");
+            if (groupLayers(doc, layerSelection)) { activeGroupId = doc.cur().groupId; changed(); }
+            else { hist.doUndo(doc); say("Select a contiguous range of layers to group"); }
+        }
+        if (item("Ungroup Layers", "Ctrl+Shift+G", curL.groupId != 0)) { remember("Ungroup Layers"); ungroupActiveLayer(doc); activeGroupId = 0; changed(); }
+        if (item(curL.visible ? "Hide Layers" : "Show Layers", "Ctrl+,")) {
+            remember("Toggle Layer Visibility");
+            bool targetVis = !curL.visible;
+            for (int idx : selLayers) if (idx >= 0 && idx < (int)doc.layers.size()) doc.layers[idx].visible = targetVis;
+            changed();
+        }
+        if (ImGui::BeginMenu("Arrange")) {
+            if (item("Bring to Front", "Ctrl+Shift+]", doc.active < (int)doc.layers.size() - 1)) {
+                remember("Bring to Front"); MenuLayer::arrangeBringToFront(doc, doc.active); changed();
+            }
+            if (item("Bring Forward", "Ctrl+]", doc.active < (int)doc.layers.size() - 1)) {
+                remember("Bring Forward"); moveLayer(doc, +1); changed();
+            }
+            if (item("Send Backward", "Ctrl+[", doc.active > 0)) {
+                remember("Send Backward"); moveLayer(doc, -1); changed();
+            }
+            if (item("Send to Back", "Ctrl+Shift+[", doc.active > 0)) {
+                remember("Send to Back"); MenuLayer::arrangeSendToBack(doc, doc.active); changed();
+            }
+            ImGui::Separator();
+            if (item("Reverse", nullptr, selLayers.size() >= 2)) {
+                remember("Reverse Layers"); MenuLayer::arrangeReverse(doc, selLayers); changed();
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Combine Shapes", curL.isShape())) {
+            auto doCombine = [&](const char* lbl, PathOp op) {
+                remember(lbl);
+                if (MenuLayer::combineShapeLayers(doc, selLayers, op)) { layerSelection = {doc.active}; changed(); }
+                else hist.doUndo(doc);
+            };
+            if (item("Unite Shapes")) doCombine("Unite Shapes", PATH_COMBINE);
+            if (item("Subtract Front Shape")) doCombine("Subtract Front Shape", PATH_SUBTRACT);
+            if (item("Unite Shapes at Overlap")) doCombine("Intersect Shapes", PATH_INTERSECT);
+            if (item("Subtract Shapes at Overlap")) doCombine("Exclude Shapes", PATH_EXCLUDE);
+            ImGui::Separator();
+            if (item("Merge Shape Components")) {
+                remember("Merge Shape Components");
+                if (MenuLayer::mergeShapeComponents(doc, selLayers, 0.5)) { layerSelection = {doc.active}; changed(); }
+                else hist.doUndo(doc);
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Align")) {
+            auto doAlign = [&](const char* lbl, MenuLayer::AlignEdge e) {
+                remember(lbl);
+                if (MenuLayer::alignLayers(doc, selLayers, e) > 0) changed();
+                else hist.doUndo(doc);
+            };
+            if (item("Top Edges")) doAlign("Align Top", MenuLayer::ALIGN_TOP);
+            if (item("Vertical Centers")) doAlign("Align Vertical Centers", MenuLayer::ALIGN_VCENTER);
+            if (item("Bottom Edges")) doAlign("Align Bottom", MenuLayer::ALIGN_BOTTOM);
+            ImGui::Separator();
+            if (item("Left Edges")) doAlign("Align Left", MenuLayer::ALIGN_LEFT);
+            if (item("Horizontal Centers")) doAlign("Align Horizontal Centers", MenuLayer::ALIGN_HCENTER);
+            if (item("Right Edges")) doAlign("Align Right", MenuLayer::ALIGN_RIGHT);
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Distribute", selLayers.size() >= 3)) {
+            auto doDist = [&](const char* lbl, MenuLayer::DistributeKind k) {
+                remember(lbl);
+                if (MenuLayer::distributeLayers(doc, selLayers, k) > 0) changed();
+                else hist.doUndo(doc);
+            };
+            if (item("Top Edges")) doDist("Distribute Top", MenuLayer::DIST_TOP);
+            if (item("Vertical Centers")) doDist("Distribute VCenters", MenuLayer::DIST_VCENTER);
+            if (item("Bottom Edges")) doDist("Distribute Bottom", MenuLayer::DIST_BOTTOM);
+            ImGui::Separator();
+            if (item("Left Edges")) doDist("Distribute Left", MenuLayer::DIST_LEFT);
+            if (item("Horizontal Centers")) doDist("Distribute HCenters", MenuLayer::DIST_HCENTER);
+            if (item("Right Edges")) doDist("Distribute Right", MenuLayer::DIST_RIGHT);
+            ImGui::Separator();
+            if (item("Horizontally")) doDist("Distribute Horizontally", MenuLayer::DIST_HORIZONTALLY);
+            if (item("Vertically")) doDist("Distribute Vertically", MenuLayer::DIST_VERTICALLY);
+            ImGui::EndMenu();
+        }
+        if (item("Lock Layers...", "Ctrl+/")) { lockLayersFlag = !curL.locked; lockLayersDlgAsk = true; }
+        if (item("Link Layers", nullptr, selLayers.size() >= 2 || curL.linkGroup != 0)) {
+            remember("Link Layers");
+            if (MenuLayer::toggleLinkLayers(doc, selLayers)) changed();
+            else hist.doUndo(doc);
+        }
+        if (item("Select Linked Layers", nullptr, curL.linkGroup != 0)) {
+            auto linked = MenuLayer::selectLinkedLayers(doc, selLayers);
+            if (!linked.empty()) { layerSelection = linked; say("Selected " + std::to_string(linked.size()) + " linked layers"); }
+        }
+        ImGui::Separator();
         if (ImGui::BeginMenu("Blend Mode")) {
             for (int m = 0; m < BM_Count; ++m) { if (blendGroupStart(m)) ImGui::Separator(); if (ImGui::MenuItem(blendName(m), nullptr, doc.cur().blend == m)) { remember("Blend Mode"); doc.cur().blend = m; changed(); } }
             ImGui::EndMenu();
         }
-        if (item(doc.cur().clip ? "Release Clipping Mask" : "Create Clipping Mask", "Alt+Ctrl+G", doc.active > 0)) toggleClip();
-        ImGui::Separator();
         if (item("Merge Down", "Ctrl+E", doc.active > 0)) { remember("Merge Down"); mergeDown(doc); changed(); }
         if (item("Merge Visible", "Ctrl+Shift+E")) { remember("Merge Visible"); mergeVisible(doc); changed(); }
         if (item("Flatten Image")) { remember("Flatten"); flatten(doc); changed(); }
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Matting", pixelLayer())) {
+            if (item("Color Decontaminate...")) decontamDlgAsk = true;
+            if (item("Defringe...")) defringeDlgAsk = true;
+            if (item("Remove Black Matte")) { remember("Remove Black Matte"); MenuLayer::removeMatte(doc.cur().img, false); changed(); }
+            if (item("Remove White Matte")) { remember("Remove White Matte"); MenuLayer::removeMatte(doc.cur().img, true); changed(); }
+            ImGui::EndMenu();
+        }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Type", !noDoc)) {
@@ -15158,6 +15701,7 @@ void frame() {
     drawFileDialogs();
     drawEditDialogs();
     drawImageDialogs();
+    drawLayerDialogs();
     drawInoculant();
     if (tool == T_TYPE) typeEditor();
     updateThumbs();
@@ -17376,6 +17920,53 @@ void script(const std::string& what) {
         fresh(); changed(); fitNext = true;
         shDlgAsk = true;
         fprintf(stderr, "image: showcase=%dx%d layers=%zu\n", doc.w, doc.h, doc.layers.size());
+    }
+    if (what == "layer") {
+        // Layer menu verification: Combine Shapes (Subtract), Align + Distribute 3 shapes,
+        // Layer Style > Create Layer (Drop Shadow + Color Overlay), and open Copy CSS modal.
+        Doc d = newDoc(560, 420, true);
+        // Dark slate backdrop
+        for (int y = 0; y < d.h; ++y)
+            for (int x = 0; x < d.w; ++x) {
+                uint8_t* p = d.layers[0].img.at(x, y);
+                p[0] = 34; p[1] = 38; p[2] = 44; p[3] = 255;
+            }
+        // Three rounded rectangles distributed horizontally across top row
+        float cols[3][3] = {{0.0f, 0.482f, 0.718f}, {0.16f, 0.68f, 0.56f}, {0.88f, 0.42f, 0.24f}};
+        int xs[3] = {30, 120, 410};
+        for (int i = 0; i < 3; ++i) {
+            Shape s; s.kind = SHAPE_RECT; s.x0 = (float)xs[i]; s.y0 = 40.0f + i * 18.0f;
+            s.x1 = s.x0 + 110.0f; s.y1 = s.y0 + 90.0f; s.radius = 14.0f; s.fillOn = true;
+            Fill f; f.kind = FILL_SOLID; f.colour[0] = cols[i][0]; f.colour[1] = cols[i][1]; f.colour[2] = cols[i][2];
+            addShapeLayer(d, s, f);
+            d.cur().name = "Card " + std::to_string(i + 1);
+        }
+        MenuLayer::alignLayers(d, {1, 2, 3}, MenuLayer::ALIGN_TOP, MenuLayer::ALIGN_LAYERS);
+        MenuLayer::distributeLayers(d, {1, 2, 3}, MenuLayer::DIST_HORIZONTALLY);
+
+        // Give middle card a Drop Shadow + Stroke and run Layer Style > Create Layer
+        LayerEffect ds = defaultEffect(FX_DROP_SHADOW); ds.distance = 10; ds.size = 12; ds.opacity = 0.75f;
+        LayerEffect st = defaultEffect(FX_STROKE); st.size = 4; st.position = STROKE_INSIDE; st.color[0] = 1; st.color[1] = 1; st.color[2] = 1;
+        d.layers[2].effects = {ds, st};
+        d.layers[2].effectsOn = true;
+        int fxMade = MenuLayer::createLayersFromStyle(d, 2);
+
+        // Combined Shape (Circle punched out of Rectangle) in bottom half
+        Shape baseR; baseR.kind = SHAPE_RECT; baseR.x0 = 40; baseR.y0 = 210; baseR.x1 = 260; baseR.y1 = 360; baseR.radius = 18; baseR.fillOn = true;
+        Fill bf; bf.kind = FILL_SOLID; bf.colour[0] = 0.0f; bf.colour[1] = 0.482f; bf.colour[2] = 0.718f;
+        addShapeLayer(d, baseR, bf);
+        int shA = d.active;
+        Shape hole; hole.kind = SHAPE_ELLIPSE; hole.x0 = 110; hole.y0 = 245; hole.x1 = 190; hole.y1 = 325; hole.fillOn = true;
+        addShapeLayer(d, hole, bf);
+        int shB = d.active;
+        MenuLayer::combineShapeLayers(d, {shA, shB}, PATH_SUBTRACT);
+        d.cur().name = "Badge Cutout";
+
+        doc = std::move(d);
+        fresh(); changed(); fitNext = true;
+        copyCssText = MenuLayer::copyCssForLayers(doc, {1, doc.active});
+        copyCssDlgAsk = true;
+        fprintf(stderr, "layer: layers=%zu fxCreated=%d cssLen=%zu\n", doc.layers.size(), fxMade, copyCssText.size());
     }
 }
 

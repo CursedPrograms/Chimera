@@ -8,6 +8,7 @@
 #include "menu_file.h"
 #include "menu_edit.h"
 #include "menu_image.h"
+#include "menu_layer.h"
 #include "util.h"
 #include <algorithm>
 #include <cmath>
@@ -624,6 +625,136 @@ static bool testImageCanvasChannelVariablesTrapAndAnalysis() {
     return true;
 }
 
+// 12. Layer: Copy CSS, Create Layer from Style, Mask From Transparency, Vector Mask, Smart Object, Combine Shapes
+// after PhotoCraft (crates/engine/src/cmd/layer_css_cmds.rs, layer_menu_cmds.rs, vector_cmds.rs)
+static bool testLayerCssStyleMaskSmartAndCombine() {
+    // Copy CSS formatting rules
+    if (MenuLayer::cssClassName("1st-Card Hero") != "_1st_Card_Hero") return false;
+    if (MenuLayer::cssPosition(49.8125) != "49.812") return false;
+    if (MenuLayer::cssNumber(0.50001) != "0.5") return false;
+    if (MenuLayer::cssQuoted("a\"b\\c") != "\"a\\\"b\\\\c\"") return false;
+
+    Doc d = newDoc(120, 100, false);
+    Shape sh; sh.kind = SHAPE_RECT; sh.x0 = 10; sh.y0 = 20; sh.x1 = 70; sh.y1 = 60; sh.radius = 8; sh.fillOn = true;
+    Fill fl; fl.kind = FILL_SOLID; fl.colour[0] = 0.0f; fl.colour[1] = 0.5f; fl.colour[2] = 1.0f;
+    addShapeLayer(d, sh, fl);
+    d.cur().name = "Hero Box";
+    d.cur().opacity = 0.5f;
+    std::string css = MenuLayer::copyCssForLayers(d, {d.active});
+    if (css.find(".Hero_Box") == std::string::npos ||
+        css.find("border-radius: 8px;") == std::string::npos ||
+        css.find("opacity: 0.5;") == std::string::npos ||
+        css.find("left: 10px;") == std::string::npos ||
+        css.find("width: 60px;") == std::string::npos) return false;
+
+    // Layer Style > Create Layer separates below (Drop Shadow) and above clipped (Color Overlay)
+    LayerEffect ds = defaultEffect(FX_DROP_SHADOW); ds.distance = 4; ds.size = 4;
+    LayerEffect co = defaultEffect(FX_COLOR_OVERLAY); co.color[0] = 1; co.color[1] = 0; co.color[2] = 0;
+    d.cur().effects = {ds, co};
+    d.cur().effectsOn = true;
+    int baseIdx = d.active;
+    if (MenuLayer::createLayersFromStyle(d, baseIdx) != 2) return false;
+    if (!d.layers[d.active].effects.empty()) return false;
+    if (d.layers[d.active - 1].name.find("Drop Shadow") == std::string::npos || d.layers[d.active - 1].clip) return false;
+    if (d.layers[d.active + 1].name.find("Color Overlay") == std::string::npos || !d.layers[d.active + 1].clip) return false;
+
+    // Mask From Transparency moves pixel alpha into mask and makes RGB opaque
+    Doc md = newDoc(20, 20, false);
+    for (int y = 4; y < 12; ++y)
+        for (int x = 4; x < 12; ++x) {
+            uint8_t* p = md.layers[0].img.at(x, y);
+            p[0] = 200; p[1] = 100; p[2] = 50; p[3] = 128;
+        }
+    if (!MenuLayer::maskFromTransparency(md, 0)) return false;
+    if (!md.layers[0].hasMask || md.layers[0].mask[6 * 20 + 6] != 128 || md.layers[0].img.at(6, 6)[3] != 255) return false;
+
+    // Vector Mask Reveal All / Hide All / Delete
+    if (!MenuLayer::vectorMaskRevealAll(md, 0) || md.layers[0].vectorMaskAt(10, 10) != 255) return false;
+    if (!MenuLayer::vectorMaskHideAll(md, 0) || md.layers[0].vectorMaskAt(10, 10) != 0) return false;
+    if (!MenuLayer::deleteVectorMask(md.layers[0]) || md.layers[0].hasVectorMask) return false;
+
+    // Combine Shapes (Subtract cuts a hole in the center)
+    Doc cd = newDoc(100, 100, false);
+    Shape r1; r1.kind = SHAPE_RECT; r1.x0 = 10; r1.y0 = 10; r1.x1 = 90; r1.y1 = 90; r1.fillOn = true;
+    Shape r2; r2.kind = SHAPE_RECT; r2.x0 = 35; r2.y0 = 35; r2.x1 = 65; r2.y1 = 65; r2.fillOn = true;
+    addShapeLayer(cd, r1, fl); int i1 = cd.active;
+    addShapeLayer(cd, r2, fl); int i2 = cd.active;
+    if (!MenuLayer::combineShapeLayers(cd, {i1, i2}, PATH_SUBTRACT)) return false;
+    if (cd.layers.size() != 2 || cd.cur().img.at(15, 15)[3] < 240 || cd.cur().img.at(50, 50)[3] > 10) return false;
+    if (!MenuLayer::mergeShapeComponents(cd, {cd.active}, 0.5)) return false;
+    if (cd.cur().img.at(15, 15)[3] < 240 || cd.cur().img.at(50, 50)[3] > 10) return false;
+    return true;
+}
+
+// 13. Layer: Align, Distribute, Link, Reverse, Delete Hidden, Slice & Matting (Defringe, Matte, Decontaminate)
+// after PhotoCraft (crates/engine/src/cmd/layer_multi_cmds/align.rs, layer_menu_cmds.rs, crates/algo/src/matting.rs)
+static bool testLayerAlignDistributeArrangeAndMatting() {
+    Doc d = newDoc(200, 100, false);
+    auto makeBox = [&](const std::string& nm, int x0, int y0) {
+        Layer l = emptyLayer(d, nm);
+        l.img = Image(20, 20);
+        l.x = x0; l.y = y0;
+        for (int y = 0; y < 20; ++y)
+            for (int x = 0; x < 20; ++x) {
+                uint8_t* p = l.img.at(x, y);
+                p[0] = 255; p[1] = 200; p[2] = 0; p[3] = 255;
+            }
+        addLayer(d, std::move(l));
+        return d.active;
+    };
+    int a = makeBox("A", 10, 10);
+    int b = makeBox("B", 30, 40);
+    int c = makeBox("C", 170, 70);
+
+    // Align Top to combined bounds (y0 = 10)
+    MenuLayer::alignLayers(d, {a, b, c}, MenuLayer::ALIGN_TOP, MenuLayer::ALIGN_LAYERS);
+    if (d.layers[b].y != 10 || d.layers[c].y != 10) return false;
+
+    // Distribute Horizontally: span = 190 - 10 = 180, total = 60, gap = 60 -> B should land at x = 10 + 20 + 60 = 90
+    MenuLayer::distributeLayers(d, {a, b, c}, MenuLayer::DIST_HORIZONTALLY);
+    if (std::abs(d.layers[b].x - 90) > 1) return false;
+
+    // Link Layers & Select Linked + Reverse + Delete Hidden + Layer Based Slice
+    if (!MenuLayer::toggleLinkLayers(d, {a, c})) return false;
+    auto linked = MenuLayer::selectLinkedLayers(d, {a});
+    if (linked.size() != 2) return false;
+    MenuLayer::arrangeReverse(d, {a, b, c});
+    if (d.layers[a].name != "C" || d.layers[c].name != "A") return false;
+    d.layers[b].visible = false;
+    if (MenuLayer::deleteHiddenLayers(d) != 1) return false;
+    if (!MenuLayer::newLayerBasedSlice(d, d.active) || d.slices.empty()) return false;
+
+    // Matting: Remove Black Matte (50% alpha dark red 100 -> 200)
+    Image bm(4, 4);
+    for (int i = 0; i < 16; ++i) { bm.px[i * 4 + 0] = 100; bm.px[i * 4 + 3] = 128; }
+    MenuLayer::removeMatte(bm, false);
+    if (bm.px[0] < 195 || bm.px[0] > 205) return false;
+
+    // Matting: Defringe replaces 1px dark fringe around red core with red
+    Image df(12, 12);
+    for (int y = 2; y < 10; ++y)
+        for (int x = 2; x < 10; ++x) {
+            bool edge = (x == 2 || x == 9 || y == 2 || y == 9);
+            uint8_t* p = df.at(x, y);
+            p[0] = edge ? 0 : 250; p[1] = 0; p[2] = edge ? 250 : 0; p[3] = 255;
+        }
+    MenuLayer::defringeImage(df, 1);
+    if (df.at(2, 5)[0] < 200 || df.at(2, 5)[2] > 30) return false;
+
+    // Matting: Color Decontaminate (after PhotoCraft matting.rs decontaminate test)
+    Image dc(20, 8);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 20; ++x) {
+            uint8_t* p = dc.at(x, y);
+            if (x < 10) { p[0] = 255; p[1] = 0; p[2] = 0; p[3] = 255; }
+            else if (x == 10) { p[0] = 0; p[1] = 0; p[2] = 255; p[3] = 128; }
+            else { p[0] = 0; p[1] = 0; p[2] = 255; p[3] = 0; }
+        }
+    MenuLayer::colorDecontaminate(dc, 3.0f, 100.0f);
+    if (dc.at(10, 4)[0] < 230 || dc.at(10, 4)[2] > 25) return false;
+    return true;
+}
+
 } // namespace
 
 int runMenuSelfTests(int& totalOut) {
@@ -640,6 +771,8 @@ int runMenuSelfTests(int& totalOut) {
         {"Edit: Clipboard, Fade, Stroke, Transform 90/Warp, Find/Replace Text & Brush Preset", testEditClipboardFadeStrokeAndText},
         {"Image: Tone adjustments (Shadows/Highlights, HDR Toning, Match/Replace Color, Equalize & Auto)", testImageToneAndAutoAdjustments},
         {"Image: Trim, Reveal All, Rotate, Duplicate, Apply Image, Calculations, Variables, Trap & Analysis", testImageCanvasChannelVariablesTrapAndAnalysis},
+        {"Layer: Copy CSS, Create Layer from Style, Mask From Transparency, Vector Mask & Combine Shapes", testLayerCssStyleMaskSmartAndCombine},
+        {"Layer: Align, Distribute, Link, Reverse, Delete Hidden, Slice & Matting (Defringe/Decontaminate)", testLayerAlignDistributeArrangeAndMatting},
     };
     int failed = 0;
     for (const Test& t : tests) {
