@@ -78,6 +78,50 @@ bool loadExrFlatImage(const std::string& path, Image& out, std::string& err);
 bool exportExrBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err, const ExrExportOptions& opts = {});
 bool saveExrDoc(const Doc& doc, const std::string& path, std::string& err, const ExrExportOptions& opts = {});
 
+// Multi-part & multi-channel EXR inspection & selective layer import (after PhotoCraft crates/io/src/exr_parts.rs)
+enum ExrEntryKind {
+    EXR_ENTRY_PART = 0,
+    EXR_ENTRY_GROUP,
+    EXR_ENTRY_CRYPTOMATTE
+};
+
+struct ExrPartEntry {
+    ExrEntryKind kind = EXR_ENTRY_PART;
+    std::string name;
+    std::string view;      // stereo view attribute ("left"/"right"), empty when none
+    uint32_t width = 0;
+    uint32_t height = 0;
+    size_t channels = 0;   // color channel count (or stream count for Cryptomatte)
+};
+
+struct ExrPartSelection {
+    std::vector<std::string> parts;
+    std::vector<std::string> groups;
+    std::string view = "both"; // "both", "left", or "right"
+    bool precomp = false;      // additive beauty precomp from Arnold light-path AOVs
+};
+
+struct ExrChannelSpec {
+    std::string name;
+    std::vector<float> samples; // width * height linear float samples
+};
+
+struct ExrPartSpec {
+    std::string name;
+    std::string view;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<ExrChannelSpec> channels;
+};
+
+bool inspectExrParts(const std::vector<uint8_t>& bytes, std::vector<ExrPartEntry>& entries, std::string& err);
+bool importExrPartsBytes(const std::vector<uint8_t>& bytes, const ExrPartSelection& sel, Doc& out,
+                         std::string& err, std::vector<std::string>* warnings = nullptr);
+bool loadExrPartsDoc(const std::string& path, const ExrPartSelection& sel, Doc& out,
+                     std::string& err, std::vector<std::string>* warnings = nullptr);
+bool buildMultiPartExrBytes(const std::vector<ExrPartSpec>& parts, std::vector<uint8_t>& out, std::string& err,
+                            ExrCompression comp = ExrCompression::Zip, bool useHalf = true);
+
 // ---- Radiance HDR (.hdr / .rgbe) (after PhotoCraft crates/codecs/src/codecs/via_image.rs & Radiance RGBE spec) ----
 
 bool isHdrPath(const std::string& path);

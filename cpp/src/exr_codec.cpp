@@ -238,6 +238,7 @@ struct ExrPartHeader {
     int32_t xMin = 0, yMin = 0, xMax = -1, yMax = -1;
     uint8_t lineOrder = 0;
     std::string name;
+    std::string view;
     bool tiled = false;
     bool deep = false;
     uint64_t chunkCountAttr = 0;
@@ -399,6 +400,8 @@ static bool parseExrHeaders(const uint8_t* data, size_t len, bool& isMultiPart,
                 hdr.lineOrder = vp[0];
             } else if (attrName == "name" && attrType == "string") {
                 hdr.name.assign(reinterpret_cast<const char*>(vp), vsz);
+            } else if (attrName == "view" && attrType == "string") {
+                hdr.view.assign(reinterpret_cast<const char*>(vp), vsz);
             } else if (attrName == "type" && attrType == "string") {
                 std::string t(reinterpret_cast<const char*>(vp), vsz);
                 hdr.tiled = (t == "tiledimage" || t == "deeptile");
@@ -741,6 +744,475 @@ bool saveExrDoc(const Doc& doc, const std::string& path, std::string& err, const
     if (!f) { err = "Can't write " + path; return false; }
     if (!bytes.empty()) f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
     if (!f.good()) { err = "Can't write " + path; return false; }
+    return true;
+}
+
+// ---- Multi-part & channel-group OpenEXR chooser / importer (after PhotoCraft crates/io/src/exr_parts.rs) ----
+
+namespace {
+
+static std::string normalizeAovName(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) if (std::isalnum(c)) out.push_back((char)std::tolower(c));
+    return out;
+}
+
+static bool eqIgnoreCase(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower((unsigned char)a[i]) != std::tolower((unsigned char)b[i])) return false;
+    }
+    return true;
+}
+
+static std::string channelBaseName(const std::string& name) {
+    const size_t dot = name.rfind('.');
+    return (dot == std::string::npos) ? name : name.substr(dot + 1);
+}
+
+static bool splitPrefixedChannel(const std::string& name, std::string& prefix, std::string& base) {
+    const size_t dot = name.rfind('.');
+    if (dot == std::string::npos || dot == 0 || dot + 1 >= name.size()) return false;
+    prefix = name.substr(0, dot);
+    base = name.substr(dot + 1);
+    return true;
+}
+
+static std::string partDisplayName(const ExrPartHeader& hdr, size_t idx) {
+    return hdr.name.empty() ? ("part " + std::to_string(idx)) : hdr.name;
+}
+
+struct ExrPrefixedGroup {
+    std::string prefix;
+    size_t partIdx = 0;
+    int r = -1, g = -1, b = -1, a = -1;
+};
+
+static std::vector<ExrPrefixedGroup> collectPrefixedGroups(const std::vector<ExrPartHeader>& headers) {
+    std::vector<ExrPrefixedGroup> out;
+    for (size_t pi = 0; pi < headers.size(); ++pi) {
+        if (headers[pi].deep) continue;
+        std::vector<ExrPrefixedGroup> found;
+        for (size_t ci = 0; ci < headers[pi].channels.size(); ++ci) {
+            std::string prefix, base;
+            if (!splitPrefixedChannel(headers[pi].channels[ci].name, prefix, base)) continue;
+            // Prefix ending in a digit is a Cryptomatte stream (e.g. crypto_asset00), not a colour group.
+            if (!prefix.empty() && std::isdigit((unsigned char)prefix.back())) continue;
+            auto it = std::find_if(found.begin(), found.end(), [&](const ExrPrefixedGroup& g) { return g.prefix == prefix; });
+            if (it == found.end()) {
+                found.push_back({prefix, pi, -1, -1, -1, -1});
+                it = found.end() - 1;
+            }
+            if (base == "R") it->r = int(ci);
+            else if (base == "G") it->g = int(ci);
+            else if (base == "B") it->b = int(ci);
+            else if (base == "A") it->a = int(ci);
+        }
+        for (auto& grp : found) {
+            if (grp.r >= 0 && grp.g >= 0 && grp.b >= 0) out.push_back(std::move(grp));
+        }
+    }
+    return out;
+}
+
+static std::vector<std::pair<std::string, size_t>> collectCryptomatteStreams(const std::vector<ExrPartHeader>& headers) {
+    std::vector<std::pair<std::string, size_t>> out;
+    for (const auto& h : headers) {
+        if (h.deep) continue;
+        for (const auto& ch : h.channels) {
+            std::string prefix, base;
+            if (!splitPrefixedChannel(ch.name, prefix, base)) continue;
+            if (prefix.size() >= 3 && std::isdigit((unsigned char)prefix.back()) &&
+                std::isdigit((unsigned char)prefix[prefix.size() - 2])) {
+                std::string root = prefix.substr(0, prefix.size() - 2);
+                auto it = std::find_if(out.begin(), out.end(), [&](const auto& kv) { return kv.first == root; });
+                if (it == out.end()) out.push_back({root, 1});
+                else ++it->second;
+            }
+        }
+    }
+    return out;
+}
+
+static Image decodeSinglePartImage(const ExrPartHeader& hdr, const std::vector<std::vector<float>>& chData) {
+    const uint32_t w = hdr.width(), h = hdr.height();
+    const auto groups = extractColorGroups(hdr.channels);
+    if (!groups.empty()) return colorGroupToImage(groups[0], chData, w, h);
+    // Fallback for single-channel utility parts (e.g. Z depth, ID, mask): map channel 0 to grayscale
+    Image img{int(w), int(h)};
+    if (chData.empty()) return img;
+    const auto& c0 = chData[0];
+    float lo = (std::numeric_limits<float>::max)(), hi = -(std::numeric_limits<float>::max)();
+    for (float v : c0) if (std::isfinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
+    const bool normRange = (hi > 1.0f || lo < 0.0f) && (hi > lo + 1e-6f);
+    for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
+        float v = std::isfinite(c0[i]) ? c0[i] : 0.0f;
+        if (normRange) v = (v - lo) / (hi - lo);
+        const uint8_t g = to8(std::clamp(v, 0.0f, 1.0f));
+        img.px[i * 4 + 0] = g; img.px[i * 4 + 1] = g; img.px[i * 4 + 2] = g; img.px[i * 4 + 3] = 255;
+    }
+    return img;
+}
+
+static const char* kPrecompRequired[5] = {
+    "directdiffuse", "indirectdiffuse", "directspecular", "indirectspecular", "emission"
+};
+static const char* kPrecompOptional[3] = {
+    "transmission", "sss", "volume"
+};
+
+} // namespace
+
+// after PhotoCraft (crates/io/src/exr_parts.rs entries)
+bool inspectExrParts(const std::vector<uint8_t>& bytes, std::vector<ExrPartEntry>& entries, std::string& err) {
+    entries.clear();
+    bool isMultiPart = false;
+    std::vector<ExrPartHeader> headers;
+    size_t afterHeaders = 0;
+    if (!parseExrHeaders(bytes.data(), bytes.size(), isMultiPart, headers, afterHeaders, err)) return false;
+    bool allDeep = true;
+    for (const auto& h : headers) if (!h.deep) { allDeep = false; break; }
+    if (allDeep) {
+        err = "this EXR holds only deep parts; deep parts are not selectable as flat layers";
+        return false;
+    }
+
+    for (size_t i = 0; i < headers.size(); ++i) {
+        const auto& h = headers[i];
+        if (h.deep) continue;
+        size_t colorCh = 0;
+        for (const auto& c : h.channels) {
+            const std::string b = channelBaseName(c.name);
+            if (b == "R" || b == "G" || b == "B" || b == "A" || b == "Y") ++colorCh;
+        }
+        if (colorCh == 0) colorCh = h.channels.size();
+        entries.push_back({EXR_ENTRY_PART, partDisplayName(h, i), h.view, h.width(), h.height(), colorCh});
+    }
+
+    for (const auto& grp : collectPrefixedGroups(headers)) {
+        entries.push_back({EXR_ENTRY_GROUP, grp.prefix, headers[grp.partIdx].view,
+                           headers[grp.partIdx].width(), headers[grp.partIdx].height(),
+                           size_t(3 + (grp.a >= 0 ? 1 : 0))});
+    }
+
+    for (const auto& cm : collectCryptomatteStreams(headers)) {
+        entries.push_back({EXR_ENTRY_CRYPTOMATTE, cm.first, "", 0, 0, cm.second});
+    }
+    return true;
+}
+
+// after PhotoCraft (crates/io/src/exr_parts.rs import & precomp_layer)
+bool importExrPartsBytes(const std::vector<uint8_t>& bytes, const ExrPartSelection& sel, Doc& out,
+                         std::string& err, std::vector<std::string>* warnings) {
+    if (!eqIgnoreCase(sel.view, "both") && !eqIgnoreCase(sel.view, "left") && !eqIgnoreCase(sel.view, "right")) {
+        err = "view is \"" + sel.view + "\"; it must be \"both\", \"left\" or \"right\"";
+        return false;
+    }
+    bool isMultiPart = false;
+    std::vector<ExrPartHeader> headers;
+    size_t afterHeaders = 0;
+    if (!parseExrHeaders(bytes.data(), bytes.size(), isMultiPart, headers, afterHeaders, err)) return false;
+
+    const auto allGroups = collectPrefixedGroups(headers);
+    auto viewPasses = [&](const std::string& v) {
+        return v.empty() || eqIgnoreCase(sel.view, "both") || eqIgnoreCase(v, sel.view);
+    };
+
+    // Resolve requested parts (named part wins over fallback "part N")
+    std::vector<size_t> chosenParts;
+    for (const std::string& want : sel.parts) {
+        int found = -1;
+        for (size_t i = 0; i < headers.size(); ++i) {
+            if (!headers[i].deep && !headers[i].name.empty() && headers[i].name == want) { found = int(i); break; }
+        }
+        if (found < 0) {
+            for (size_t i = 0; i < headers.size(); ++i) {
+                if (!headers[i].deep && headers[i].name.empty() && partDisplayName(headers[i], i) == want) { found = int(i); break; }
+            }
+        }
+        if (found < 0) { err = "no flat part named " + want; return false; }
+        if (!viewPasses(headers[size_t(found)].view)) {
+            err = "the part " + want + " belongs to view \"" + headers[size_t(found)].view + "\", filtered by \"" + sel.view + "\"";
+            return false;
+        }
+        if (std::find(chosenParts.begin(), chosenParts.end(), size_t(found)) == chosenParts.end()) {
+            chosenParts.push_back(size_t(found));
+        }
+    }
+
+    // Resolve requested channel groups
+    std::vector<const ExrPrefixedGroup*> chosenGroups;
+    for (const std::string& want : sel.groups) {
+        const ExrPrefixedGroup* g = nullptr;
+        for (const auto& cand : allGroups) if (cand.prefix == want) { g = &cand; break; }
+        if (!g) { err = "no channel group named " + want; return false; }
+        if (!viewPasses(headers[g->partIdx].view)) {
+            err = "the group " + want + " belongs to view \"" + headers[g->partIdx].view + "\", filtered by \"" + sel.view + "\"";
+            return false;
+        }
+        if (std::find(chosenGroups.begin(), chosenGroups.end(), g) == chosenGroups.end()) {
+            chosenGroups.push_back(g);
+        }
+    }
+
+    if (chosenParts.empty() && chosenGroups.empty() && !sel.precomp) {
+        err = "no parts or groups selected";
+        return false;
+    }
+
+    // Cache decoded part channels so each referenced part is decompressed only once
+    std::map<size_t, std::vector<std::vector<float>>> decodedParts;
+    auto getPartChannels = [&](size_t partIdx, const std::vector<std::vector<float>>*& chPtr) -> bool {
+        auto it = decodedParts.find(partIdx);
+        if (it == decodedParts.end()) {
+            std::vector<std::vector<float>> ch;
+            if (!decodeExrPartToChannels(bytes.data(), bytes.size(), isMultiPart, headers, partIdx, afterHeaders, ch, err)) return false;
+            it = decodedParts.emplace(partIdx, std::move(ch)).first;
+        }
+        chPtr = &it->second;
+        return true;
+    };
+
+    uint32_t maxW = 1, maxH = 1;
+    std::vector<Layer> layers;
+    bool f16Seen = false;
+    for (size_t pi : chosenParts) {
+        const std::vector<std::vector<float>>* ch = nullptr;
+        if (!getPartChannels(pi, ch)) return false;
+        for (const auto& c : headers[pi].channels) if (c.pixelType == 1) f16Seen = true;
+        maxW = (std::max)(maxW, headers[pi].width());
+        maxH = (std::max)(maxH, headers[pi].height());
+        Layer l;
+        l.name = partDisplayName(headers[pi], pi);
+        l.img = decodeSinglePartImage(headers[pi], *ch);
+        layers.push_back(std::move(l));
+    }
+
+    for (const ExrPrefixedGroup* grp : chosenGroups) {
+        const std::vector<std::vector<float>>* ch = nullptr;
+        if (!getPartChannels(grp->partIdx, ch)) return false;
+        const auto& h = headers[grp->partIdx];
+        for (const auto& c : h.channels) if (c.pixelType == 1) f16Seen = true;
+        maxW = (std::max)(maxW, h.width());
+        maxH = (std::max)(maxH, h.height());
+        ColorGroup cg;
+        cg.prefix = grp->prefix; cg.r = grp->r; cg.g = grp->g; cg.b = grp->b; cg.a = grp->a;
+        Layer l;
+        l.name = grp->prefix;
+        l.img = colorGroupToImage(cg, *ch, h.width(), h.height());
+        layers.push_back(std::move(l));
+    }
+
+    // Additive beauty precomp from Arnold light-path AOVs (after PhotoCraft exr_parts.rs precomp_layer)
+    if (sel.precomp) {
+        std::vector<std::string> missing;
+        for (const char* req : kPrecompRequired) {
+            bool has = false;
+            for (const auto& g : allGroups) if (normalizeAovName(g.prefix) == req) { has = true; break; }
+            if (!has) missing.push_back(req);
+        }
+        if (!missing.empty()) {
+            err = "the AOV set is incomplete for a beauty precomp; missing: ";
+            for (size_t i = 0; i < missing.size(); ++i) {
+                if (i > 0) err += ", ";
+                err += missing[i];
+            }
+            return false;
+        }
+        uint32_t pw = 0, ph = 0;
+        std::vector<float> sumR, sumG, sumB, maxA;
+        for (const auto& g : allGroups) {
+            const std::string norm = normalizeAovName(g.prefix);
+            bool use = false;
+            for (const char* req : kPrecompRequired) if (norm == req) use = true;
+            for (const char* opt : kPrecompOptional) if (norm == opt) use = true;
+            if (!use) continue;
+            const std::vector<std::vector<float>>* ch = nullptr;
+            if (!getPartChannels(g.partIdx, ch)) return false;
+            const uint32_t gw = headers[g.partIdx].width(), gh = headers[g.partIdx].height();
+            if (pw == 0 && ph == 0) {
+                pw = gw; ph = gh;
+                const size_t n = size_t(pw) * size_t(ph);
+                sumR.assign(n, 0.0f); sumG.assign(n, 0.0f); sumB.assign(n, 0.0f); maxA.assign(n, 0.0f);
+            } else if (gw != pw || gh != ph) {
+                err = "the AOV groups differ in size; a beauty precomp needs one common extent";
+                return false;
+            }
+            const auto& rCh = (*ch)[size_t(g.r)];
+            const auto& gCh = (*ch)[size_t(g.g)];
+            const auto& bCh = (*ch)[size_t(g.b)];
+            const bool hasA = (g.a >= 0);
+            for (size_t i = 0; i < size_t(pw) * size_t(ph); ++i) {
+                sumR[i] += rCh[i];
+                sumG[i] += gCh[i];
+                sumB[i] += bCh[i];
+                const float a = hasA ? std::clamp((*ch)[size_t(g.a)][i], 0.0f, 1.0f) : 1.0f;
+                if (a > maxA[i]) maxA[i] = a;
+            }
+        }
+        Image preImg{int(pw), int(ph)};
+        for (size_t i = 0; i < size_t(pw) * size_t(ph); ++i) {
+            const float a = maxA[i];
+            const float invA = (a > 1e-6f) ? (1.0f / a) : 0.0f;
+            preImg.px[i * 4 + 0] = to8(linearToSrgb(sumR[i] * invA));
+            preImg.px[i * 4 + 1] = to8(linearToSrgb(sumG[i] * invA));
+            preImg.px[i * 4 + 2] = to8(linearToSrgb(sumB[i] * invA));
+            preImg.px[i * 4 + 3] = to8(a);
+        }
+        maxW = (std::max)(maxW, pw);
+        maxH = (std::max)(maxH, ph);
+        Layer pre;
+        pre.name = "beauty (precomp)";
+        pre.img = std::move(preImg);
+        layers.push_back(std::move(pre));
+    }
+
+    if (f16Seen && warnings) warnings->push_back("16-bit float EXR samples decoded via linear-to-sRGB");
+
+    Doc doc;
+    doc.w = int(maxW);
+    doc.h = int(maxH);
+    doc.dpi = 72.0f;
+    doc.layers = std::move(layers);
+    doc.active = int(doc.layers.size()) - 1;
+    ensureLayerUids(doc);
+    out = std::move(doc);
+    return true;
+}
+
+bool loadExrPartsDoc(const std::string& path, const ExrPartSelection& sel, Doc& out,
+                     std::string& err, std::vector<std::string>* warnings) {
+    std::ifstream f(u8path(path), std::ios::binary);
+    if (!f) { err = "Can't open " + path; return false; }
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+    if (!importExrPartsBytes(bytes, sel, out, err, warnings)) return false;
+    out.path = path;
+    return true;
+}
+
+// Writes a valid single-part or multi-part scanline OpenEXR v2 file (used by tests & multi-AOV export).
+bool buildMultiPartExrBytes(const std::vector<ExrPartSpec>& parts, std::vector<uint8_t>& out, std::string& err,
+                            ExrCompression comp, bool useHalf) {
+    if (parts.empty()) { err = "at least one EXR part is required"; return false; }
+    const bool multiPart = parts.size() > 1;
+    const int32_t ptype = useHalf ? 1 : 2;
+    const size_t bps = useHalf ? 2 : 4;
+    const size_t lpb = (comp == ExrCompression::Zip) ? 16 : 1;
+
+    out.clear();
+    out.push_back(0x76); out.push_back(0x2F); out.push_back(0x31); out.push_back(0x01);
+    wrU32Le(out, 2u | (multiPart ? 0x1000u : 0u));
+
+    auto writeAttr = [&](const char* name, const char* type, const std::vector<uint8_t>& val) {
+        out.insert(out.end(), name, name + std::strlen(name) + 1);
+        out.insert(out.end(), type, type + std::strlen(type) + 1);
+        wrI32Le(out, int32_t(val.size()));
+        out.insert(out.end(), val.begin(), val.end());
+    };
+
+    struct SortedPart {
+        std::vector<const ExrChannelSpec*> chs;
+        size_t numChunks = 0;
+    };
+    std::vector<SortedPart> sp(parts.size());
+
+    for (size_t pi = 0; pi < parts.size(); ++pi) {
+        const auto& pt = parts[pi];
+        if (pt.width == 0 || pt.height == 0 || pt.channels.empty()) { err = "invalid EXR part spec"; return false; }
+        const size_t npx = size_t(pt.width) * size_t(pt.height);
+        for (const auto& ch : pt.channels) {
+            if (ch.samples.size() != npx) { err = "EXR channel sample count mismatch"; return false; }
+            sp[pi].chs.push_back(&ch);
+        }
+        std::sort(sp[pi].chs.begin(), sp[pi].chs.end(), [](const ExrChannelSpec* a, const ExrChannelSpec* b) {
+            return a->name < b->name;
+        });
+        sp[pi].numChunks = (pt.height + lpb - 1) / lpb;
+
+        std::vector<uint8_t> chlist;
+        for (const auto* ch : sp[pi].chs) {
+            chlist.insert(chlist.end(), ch->name.begin(), ch->name.end());
+            chlist.push_back(0);
+            wrI32Le(chlist, ptype);
+            chlist.push_back(0); chlist.push_back(0); chlist.push_back(0); chlist.push_back(0);
+            wrI32Le(chlist, 1); wrI32Le(chlist, 1);
+        }
+        chlist.push_back(0);
+        writeAttr("channels", "chlist", chlist);
+        writeAttr("compression", "compression", {uint8_t(comp)});
+        {
+            std::vector<uint8_t> box;
+            wrI32Le(box, 0); wrI32Le(box, 0); wrI32Le(box, int32_t(pt.width - 1)); wrI32Le(box, int32_t(pt.height - 1));
+            writeAttr("dataWindow", "box2i", box);
+            writeAttr("displayWindow", "box2i", box);
+        }
+        writeAttr("lineOrder", "lineOrder", {0});
+        { std::vector<uint8_t> v; wrF32Le(v, 1.0f); writeAttr("pixelAspectRatio", "float", v); }
+        { std::vector<uint8_t> v; wrF32Le(v, 0.0f); wrF32Le(v, 0.0f); writeAttr("screenWindowCenter", "v2f", v); }
+        { std::vector<uint8_t> v; wrF32Le(v, 1.0f); writeAttr("screenWindowWidth", "float", v); }
+        if (!pt.name.empty()) {
+            writeAttr("name", "string", std::vector<uint8_t>(pt.name.begin(), pt.name.end()));
+        }
+        if (!pt.view.empty()) {
+            writeAttr("view", "string", std::vector<uint8_t>(pt.view.begin(), pt.view.end()));
+        }
+        if (multiPart) {
+            const std::string t = "scanlineimage";
+            writeAttr("type", "string", std::vector<uint8_t>(t.begin(), t.end()));
+            std::vector<uint8_t> cc; wrI32Le(cc, int32_t(sp[pi].numChunks));
+            writeAttr("chunkCount", "int", cc);
+        }
+        out.push_back(0); // end of part header
+    }
+    if (multiPart) out.push_back(0); // empty header terminates multi-part header list
+
+    // Reserve offset tables for all parts
+    std::vector<size_t> tablePos(parts.size(), 0);
+    for (size_t pi = 0; pi < parts.size(); ++pi) {
+        tablePos[pi] = out.size();
+        out.insert(out.end(), sp[pi].numChunks * 8, 0);
+    }
+
+    // Write scanline chunks per part
+    std::vector<uint8_t> rawBlock, predBuf, packedBuf;
+    for (size_t pi = 0; pi < parts.size(); ++pi) {
+        const auto& pt = parts[pi];
+        for (size_t ci = 0; ci < sp[pi].numChunks; ++ci) {
+            const uint32_t y0 = uint32_t(ci * lpb);
+            const uint32_t rows = (std::min)(uint32_t(lpb), pt.height - y0);
+            const uint64_t chunkOff = uint64_t(out.size());
+            std::vector<uint8_t> offB; wrU64Le(offB, chunkOff);
+            std::memcpy(out.data() + tablePos[pi] + ci * 8, offB.data(), 8);
+
+            rawBlock.clear();
+            rawBlock.reserve(size_t(rows) * size_t(pt.width) * sp[pi].chs.size() * bps);
+            for (uint32_t r = 0; r < rows; ++r) {
+                const size_t rowBase = size_t(y0 + r) * size_t(pt.width);
+                for (const auto* ch : sp[pi].chs) {
+                    for (uint32_t x = 0; x < pt.width; ++x) {
+                        const float v = ch->samples[rowBase + x];
+                        if (useHalf) wrU16Le(rawBlock, floatToHalf(v));
+                        else wrF32Le(rawBlock, v);
+                    }
+                }
+            }
+            const uint8_t* payload = rawBlock.data();
+            size_t payloadLen = rawBlock.size();
+            if (comp == ExrCompression::Rle) {
+                exrPredictAndInterleave(rawBlock.data(), rawBlock.size(), predBuf);
+                exrRleEncode(predBuf.data(), predBuf.size(), packedBuf);
+                if (packedBuf.size() < rawBlock.size()) { payload = packedBuf.data(); payloadLen = packedBuf.size(); }
+            } else if (comp == ExrCompression::Zips || comp == ExrCompression::Zip) {
+                exrPredictAndInterleave(rawBlock.data(), rawBlock.size(), predBuf);
+                packedBuf = zipCompress(predBuf.data(), predBuf.size());
+                if (packedBuf.size() < rawBlock.size()) { payload = packedBuf.data(); payloadLen = packedBuf.size(); }
+            }
+            if (multiPart) wrU32Le(out, uint32_t(pi));
+            wrI32Le(out, int32_t(y0));
+            wrI32Le(out, int32_t(payloadLen));
+            out.insert(out.end(), payload, payload + payloadLen);
+        }
+    }
     return true;
 }
 

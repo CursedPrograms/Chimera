@@ -621,6 +621,97 @@ bool testQoiCodec() {
     return true;
 }
 
+// 8. OpenEXR multi-part / channel-group inspection, view filtering & additive beauty precomp
+// after PhotoCraft (crates/engine/src/cmd/exr_cmds.rs & crates/io/src/exr_parts.rs)
+static bool testOpenExrPartsInspectionSelectionAndPrecomp() {
+    const uint32_t W = 8, H = 8;
+    const size_t N = W * H;
+    auto solid = [&](float v) { return std::vector<float>(N, v); };
+
+    // Part 0: named "beauty" (view "left") with RGB
+    Codecs::ExrPartSpec pBeauty;
+    pBeauty.name = "beauty"; pBeauty.view = "left"; pBeauty.width = W; pBeauty.height = H;
+    pBeauty.channels = {{"R", solid(0.5f)}, {"G", solid(0.25f)}, {"B", solid(0.1f)}};
+
+    // Part 1: named "aovs" (view "left") with 5 required light-path AOVs + optional sss + Cryptomatte stream
+    Codecs::ExrPartSpec pAovs;
+    pAovs.name = "aovs"; pAovs.view = "left"; pAovs.width = W; pAovs.height = H;
+    auto pushGroup = [&](const std::string& pfx, float r, float g, float b) {
+        pAovs.channels.push_back({pfx + ".R", solid(r)});
+        pAovs.channels.push_back({pfx + ".G", solid(g)});
+        pAovs.channels.push_back({pfx + ".B", solid(b)});
+    };
+    pushGroup("direct_diffuse",    0.10f, 0.05f, 0.02f);
+    pushGroup("indirect_diffuse",  0.05f, 0.05f, 0.02f);
+    pushGroup("direct_specular",   0.04f, 0.04f, 0.04f);
+    pushGroup("indirect_specular", 0.01f, 0.01f, 0.01f);
+    pushGroup("emission",          0.02f, 0.10f, 0.01f);
+    pushGroup("sss",               0.03f, 0.00f, 0.00f);
+    // Cryptomatte stream ending in digits: must NOT appear as an EXR_ENTRY_GROUP
+    pAovs.channels.push_back({"crypto_asset00.R", solid(0.0f)});
+    pAovs.channels.push_back({"crypto_asset00.G", solid(1.0f)});
+    pAovs.channels.push_back({"crypto_asset00.B", solid(0.0f)});
+
+    // Part 2: named "Z" (view "right") depth channel
+    Codecs::ExrPartSpec pDepth;
+    pDepth.name = "Z"; pDepth.view = "right"; pDepth.width = W; pDepth.height = H;
+    pDepth.channels = {{"Z", solid(0.4f)}};
+
+    std::vector<uint8_t> bytes;
+    std::string err;
+    if (!Codecs::buildMultiPartExrBytes({pBeauty, pAovs, pDepth}, bytes, err, Codecs::ExrCompression::Zip, false)) return false;
+
+    // 1. Inspect parts, groups, stereo views & cryptomatte info
+    std::vector<Codecs::ExrPartEntry> entries;
+    if (!Codecs::inspectExrParts(bytes, entries, err)) return false;
+    int partCnt = 0, grpCnt = 0, cryptoCnt = 0;
+    bool sawBeautyLeft = false, sawZRight = false, sawCryptoAsGroup = false;
+    for (const auto& e : entries) {
+        if (e.kind == Codecs::EXR_ENTRY_PART) {
+            ++partCnt;
+            if (e.name == "beauty" && e.view == "left" && e.width == W && e.height == H) sawBeautyLeft = true;
+            if (e.name == "Z" && e.view == "right") sawZRight = true;
+        } else if (e.kind == Codecs::EXR_ENTRY_GROUP) {
+            ++grpCnt;
+            if (e.name == "crypto_asset00") sawCryptoAsGroup = true;
+        } else if (e.kind == Codecs::EXR_ENTRY_CRYPTOMATTE) {
+            ++cryptoCnt;
+        }
+    }
+    if (partCnt != 3 || grpCnt != 6 || cryptoCnt != 1 || !sawBeautyLeft || !sawZRight || sawCryptoAsGroup) return false;
+
+    // 2. Selective import of part + group + additive beauty precomp with "left" view filter
+    Codecs::ExrPartSelection sel;
+    sel.parts = {"beauty"};
+    sel.groups = {"emission"};
+    sel.view = "left";
+    sel.precomp = true;
+    Doc doc;
+    if (!Codecs::importExrPartsBytes(bytes, sel, doc, err)) return false;
+    if (doc.layers.size() != 3) return false;
+    if (doc.layers[0].name != "beauty" || doc.layers[1].name != "emission" || doc.layers[2].name != "beauty (precomp)") return false;
+
+    // Verify additive linear sum of precomp: R = 0.25 -> sRGB ~137/255, G = 0.25 -> ~137/255, B = 0.10 -> ~89/255
+    const uint8_t* pp = doc.layers[2].img.at(2, 2);
+    if (std::abs((int)pp[0] - 137) > 3 || std::abs((int)pp[1] - 137) > 3 || std::abs((int)pp[2] - 89) > 3) return false;
+
+    // 3. View mismatch ("Z" is "right", filtered by "left") must fail with error
+    Codecs::ExrPartSelection badView;
+    badView.parts = {"Z"};
+    badView.view = "left";
+    Doc dummy;
+    if (Codecs::importExrPartsBytes(bytes, badView, dummy, err)) return false;
+
+    // 4. Incomplete AOV set for precomp must fail naming missing AOVs
+    std::vector<uint8_t> singleBytes;
+    if (!Codecs::buildMultiPartExrBytes({pBeauty}, singleBytes, err)) return false;
+    Codecs::ExrPartSelection badPre;
+    badPre.precomp = true;
+    if (Codecs::importExrPartsBytes(singleBytes, badPre, dummy, err)) return false;
+    if (err.find("emission") == std::string::npos) return false;
+    return true;
+}
+
 } // namespace
 
 int runCodecSelfTests(int& totalOut) {
@@ -629,6 +720,7 @@ int runCodecSelfTests(int& totalOut) {
         {"TIFF flat codecs (MM/II, None/PackBits/Deflate+Pred2/LZW, 32f+Pred3, DPI)", testTiffFlatFormatsAndCompressions},
         {"TIFF layered (Tag 37724/34377) round-trip in both Big-Endian MM and Little-Endian II + flat fallback", testLayeredTiffRoundTripBothByteOrders},
         {"OpenEXR scanline (NONE/RLE/ZIPS/ZIP, HALF/FLOAT, linear<->sRGB, preview guard, AOV layers)", testOpenExrCodecsAndSecurityGuards},
+        {"OpenEXR multi-part / channel-group inspection, stereo view filtering & additive beauty precomp", testOpenExrPartsInspectionSelectionAndPrecomp},
         {"Radiance HDR (.hdr/.rgbe) adaptive RLE, narrow uncompressed, old RLE and EXPOSURE", testRadianceHdrCodec},
         {"Netpbm (P1-P6, P7 PAM RGBA/CMYK, PFM float) read/write", testNetpbmCodec},
         {"TGA 2.0 scanline-bounded RLE writer (128-px boundary) and ZSoft PCX reader", testTgaWriterAndPcxReader},

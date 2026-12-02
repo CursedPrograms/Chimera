@@ -38,6 +38,7 @@
 #include "panels_window.h"
 #include "tools_parity.h"
 #include "spell.h"
+#include "codecs_ext.h"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -3591,7 +3592,43 @@ static bool colorBpc = true;
 static bool fadeAsk = false, fillDlgAsk = false, strokeDlgAsk = false, cafDlgAsk = false;
 static bool casDlgAsk = false, puppetDlgAsk = false, perspDlgAsk = false, xfDlgAsk = false;
 static bool findTextAsk = false, spellCheckAsk = false, defBrushAsk = false, defPatAsk = false, defShapeAsk = false;
-static bool colorSetAsk = false, assignProfAsk = false, convertProfAsk = false, cmdSearchAsk = false;
+static bool colorSetAsk = false, assignProfAsk = false, convertProfAsk = false, exrPartsAsk = false, cmdSearchAsk = false;
+
+// File > Open EXR Parts... modal state (after PhotoCraft crates/engine/src/cmd/exr_cmds.rs, crates/io/src/exr_parts.rs)
+static std::string exrPartsPath;
+static std::vector<uint8_t> exrPartsBytes;
+static std::vector<Codecs::ExrPartEntry> exrPartsEntries;
+static std::vector<uint8_t> exrPartsChecked;
+static int exrPartsViewIdx = 0; // 0 both, 1 left, 2 right
+static bool exrPartsPrecomp = false;
+static std::string exrPartsErr;
+static bool beginOpenExrParts(const std::string& path, const std::vector<uint8_t>& rawBytes) {
+    exrPartsPath = path;
+    exrPartsBytes = rawBytes;
+    exrPartsEntries.clear();
+    exrPartsChecked.clear();
+    exrPartsViewIdx = 0;
+    exrPartsPrecomp = false;
+    exrPartsErr.clear();
+    if (!Codecs::inspectExrParts(exrPartsBytes, exrPartsEntries, exrPartsErr)) {
+        say(exrPartsErr.empty() ? "Can't inspect OpenEXR parts" : exrPartsErr);
+        return false;
+    }
+    exrPartsChecked.assign(exrPartsEntries.size(), 0);
+    for (size_t i = 0; i < exrPartsEntries.size(); ++i) {
+        if (exrPartsEntries[i].kind != Codecs::EXR_ENTRY_CRYPTOMATTE) exrPartsChecked[i] = 1;
+    }
+    exrPartsAsk = true;
+    return true;
+}
+static void pickAndOpenExrParts() {
+    const std::string p = fileDialog(false, "OpenEXR (*.exr)|*.exr|", "exr", "");
+    if (p.empty()) return;
+    std::ifstream rf(u8path(p), std::ios::binary);
+    if (!rf) { say("Can't open " + p); return; }
+    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(rf)), {});
+    beginOpenExrParts(p, raw);
+}
 
 // Check Spelling modal state (after PhotoCraft crates/ui-egui/src/panels/type_panels_ui.rs)
 static std::unordered_set<std::string> spellUserDict;
@@ -4401,6 +4438,77 @@ static void drawEditDialogs() {
         ImGui::EndPopup();
     }
 
+    // 11d. File > Open EXR Parts... (after PhotoCraft crates/engine/src/cmd/exr_cmds.rs & crates/io/src/exr_parts.rs)
+    if (exrPartsAsk) { ImGui::OpenPopup("Open EXR Parts"); exrPartsAsk = false; }
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Open EXR Parts", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const std::string fname = exrPartsPath.empty() ? "render.exr" : u8path(exrPartsPath).filename().u8string();
+        ImGui::TextDisabled("File: %s (%zu entries)", fname.c_str(), exrPartsEntries.size());
+        bool hasStereoViews = false;
+        for (const auto& e : exrPartsEntries) if (!e.view.empty()) { hasStereoViews = true; break; }
+        if (hasStereoViews) {
+            static const char* kViews[] = {"Both Views", "Left View", "Right View"};
+            ImGui::SetNextItemWidth(180);
+            ImGui::Combo("Stereo View##exrv", &exrPartsViewIdx, kViews, 3);
+        }
+        ImGui::Separator();
+        if (ImGui::BeginChild("##exrlist", ImVec2(380, 210), true)) {
+            for (size_t i = 0; i < exrPartsEntries.size(); ++i) {
+                const auto& e = exrPartsEntries[i];
+                if (e.kind == Codecs::EXR_ENTRY_CRYPTOMATTE) {
+                    ImGui::TextDisabled("[Cryptomatte] %s (%zu streams)", e.name.c_str(), e.channels);
+                    continue;
+                }
+                bool chk = exrPartsChecked[i] != 0;
+                std::string lbl = (e.kind == Codecs::EXR_ENTRY_PART ? "[Part] " : "[Group] ") + e.name;
+                if (e.width > 0 && e.height > 0) lbl += " (" + std::to_string(e.width) + "x" + std::to_string(e.height) + ", " + std::to_string(e.channels) + " ch)";
+                else lbl += " (" + std::to_string(e.channels) + " ch)";
+                if (!e.view.empty()) lbl += " [" + e.view + "]";
+                lbl += "##exre" + std::to_string(i);
+                if (ImGui::Checkbox(lbl.c_str(), &chk)) exrPartsChecked[i] = chk ? 1 : 0;
+            }
+        }
+        ImGui::EndChild();
+        if (ImGui::Button("Select All##exr")) {
+            for (size_t i = 0; i < exrPartsEntries.size(); ++i)
+                if (exrPartsEntries[i].kind != Codecs::EXR_ENTRY_CRYPTOMATTE) exrPartsChecked[i] = 1;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Select None##exr")) {
+            std::fill(exrPartsChecked.begin(), exrPartsChecked.end(), 0);
+        }
+        ImGui::Checkbox("Add Additive Beauty Precomp (Arnold AOVs)", &exrPartsPrecomp);
+        if (!exrPartsErr.empty()) ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", exrPartsErr.c_str());
+        ImGui::Separator();
+        if (ImGui::Button("Open", ImVec2(90, 0))) {
+            Codecs::ExrPartSelection sel;
+            static const char* kViewIds[] = {"both", "left", "right"};
+            sel.view = kViewIds[std::clamp(exrPartsViewIdx, 0, 2)];
+            sel.precomp = exrPartsPrecomp;
+            for (size_t i = 0; i < exrPartsEntries.size(); ++i) {
+                if (!exrPartsChecked[i]) continue;
+                const auto& e = exrPartsEntries[i];
+                if (e.kind == Codecs::EXR_ENTRY_PART) sel.parts.push_back(e.name);
+                else if (e.kind == Codecs::EXR_ENTRY_GROUP) sel.groups.push_back(e.name);
+            }
+            Doc loaded;
+            std::vector<std::string> warns;
+            exrPartsErr.clear();
+            if (Codecs::importExrPartsBytes(exrPartsBytes, sel, loaded, exrPartsErr, &warns)) {
+                loaded.path = exrPartsPath;
+                doc = std::move(loaded);
+                fresh();
+                changed();
+                fitNext = true;
+                say("Opened " + std::to_string(doc.layers.size()) + " EXR layer(s)");
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
     // 12. Search... (Command Palette)
     if (cmdSearchAsk) { ImGui::OpenPopup("Search Commands"); cmdSearchAsk = false; cmdSearchBuf[0] = '\0'; }
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
@@ -4411,6 +4519,7 @@ static void drawEditDialogs() {
         struct CmdEntry { const char* name; std::function<void()> run; };
         const CmdEntry entries[] = {
             {"File > New...", []{ openDlg(D_NEW); }},
+            {"File > Open EXR Parts...", []{ pickAndOpenExrParts(); }},
             {"File > Export > Save for Web (Legacy)...", []{ if (!noDoc) openSaveForWebDialog(); }},
             {"File > Export > Export As...", []{ if (!noDoc) exportAsAsk = true; }},
             {"File > Automate > Contact Sheet II...", []{ contactSheetAsk = true; }},
@@ -17580,6 +17689,7 @@ static void menus() {
         if (item("Open...", "Ctrl+O")) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) open(p); }
         if (item("Open As...", "Alt+Shift+Ctrl+O")) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) open(p); }
         if (item("Open as Smart Object...")) { const std::string p = fileDialog(false, OPEN_FILTER, nullptr, ""); if (!p.empty()) openAsSmartObject(p); }
+        if (item("Open EXR Parts...")) pickAndOpenExrParts();
         if (ImGui::BeginMenu("Open Recent")) {
             for (const std::string& rp : recentFiles.items) {
                 const std::string lbl = u8path(rp).filename().u8string();
@@ -22195,6 +22305,71 @@ void script(const std::string& what) {
                 Spell::Dictionary::english().size(), previewMisses.size(),
                 previewMisses.empty() ? "" : previewMisses[0].word.c_str(),
                 (!previewMisses.empty() && !previewMisses[0].suggestions.empty()) ? previewMisses[0].suggestions[0].c_str() : "");
+    }
+    if (what == "exr-parts") {
+        // File > Open EXR Parts... showcase:
+        // Build a real multi-part + multi-AOV OpenEXR v2 file in memory (beauty, Z depth, and Arnold light-path AOVs),
+        // import selected parts + additive beauty precomp into layered document AND open the Open EXR Parts chooser modal.
+        const uint32_t W = 512, H = 320;
+        auto makeGrad = [&](float r0, float g0, float b0, float r1, float g1, float b1,
+                            std::vector<float>& R, std::vector<float>& G, std::vector<float>& B) {
+            R.resize(W * H); G.resize(W * H); B.resize(W * H);
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x) {
+                    const float u = float(x) / float(W - 1), v = float(y) / float(H - 1);
+                    const float t = 0.6f * u + 0.4f * v;
+                    R[y * W + x] = r0 + (r1 - r0) * t;
+                    G[y * W + x] = g0 + (g1 - g0) * t;
+                    B[y * W + x] = b0 + (b1 - b0) * t;
+                }
+        };
+        Codecs::ExrPartSpec beauty; beauty.name = "beauty"; beauty.view = "left"; beauty.width = W; beauty.height = H;
+        {
+            std::vector<float> r, g, b;
+            makeGrad(0.06f, 0.14f, 0.30f, 0.72f, 0.36f, 0.12f, r, g, b);
+            beauty.channels = {{"R", r}, {"G", g}, {"B", b}};
+        }
+        Codecs::ExrPartSpec aovs; aovs.name = "light_aovs"; aovs.view = "left"; aovs.width = W; aovs.height = H;
+        auto addAov = [&](const std::string& pfx, float r0, float g0, float b0, float r1, float g1, float b1) {
+            std::vector<float> r, g, b;
+            makeGrad(r0, g0, b0, r1, g1, b1, r, g, b);
+            aovs.channels.push_back({pfx + ".R", std::move(r)});
+            aovs.channels.push_back({pfx + ".G", std::move(g)});
+            aovs.channels.push_back({pfx + ".B", std::move(b)});
+        };
+        addAov("direct_diffuse",    0.04f, 0.10f, 0.22f, 0.35f, 0.18f, 0.06f);
+        addAov("indirect_diffuse",  0.02f, 0.05f, 0.08f, 0.12f, 0.08f, 0.04f);
+        addAov("direct_specular",   0.00f, 0.02f, 0.04f, 0.20f, 0.12f, 0.05f);
+        addAov("indirect_specular", 0.01f, 0.01f, 0.02f, 0.06f, 0.04f, 0.02f);
+        addAov("emission",          0.00f, 0.06f, 0.14f, 0.08f, 0.14f, 0.24f);
+        Codecs::ExrPartSpec depth; depth.name = "Z"; depth.view = "right"; depth.width = W; depth.height = H;
+        {
+            std::vector<float> z(W * H);
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x) z[y * W + x] = float(x) / float(W - 1);
+            depth.channels = {{"Z", std::move(z)}};
+        }
+        std::vector<uint8_t> exrBytes;
+        std::string err;
+        const bool built = Codecs::buildMultiPartExrBytes({beauty, aovs, depth}, exrBytes, err);
+        Codecs::ExrPartSelection sel;
+        sel.parts = {"beauty"};
+        sel.groups = {"direct_diffuse", "emission"};
+        sel.view = "left";
+        sel.precomp = true;
+        Doc loaded;
+        const bool imported = built && Codecs::importExrPartsBytes(exrBytes, sel, loaded, err);
+        if (imported) {
+            doc = std::move(loaded);
+            fresh();
+            beginOpenExrParts("scene_aov_render.exr", exrBytes);
+            exrPartsPrecomp = true;
+            Toolbar::select(Toolbar::MOVE); syncTool();
+            changed(); fitNext = true;
+        }
+        fprintf(stderr, "exr-parts: built=%d imported=%d entries=%zu layers=%zu top=%s\n",
+                built ? 1 : 0, imported ? 1 : 0, exrPartsEntries.size(), doc.layers.size(),
+                doc.layers.empty() ? "" : doc.layers.back().name.c_str());
     }
 }
 
