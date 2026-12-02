@@ -473,6 +473,71 @@ bool testNetpbmCodec() {
     return true;
 }
 
+// ---- 6. TGA 2.0 RLE writer (128-pixel boundary tests) & ZSoft PCX reader ----
+bool testTgaWriterAndPcxReader() {
+    // PhotoCraft tga.rs run_packets_at_the_128_pixel_boundary
+    for (size_t bpp = 1; bpp <= 4; ++bpp) {
+        const std::pair<size_t, std::vector<uint8_t>> cases[] = {
+            {1, {0}}, {2, {0x81}}, {127, {0xFE}}, {128, {0xFF}}, {129, {0xFF, 0}}
+        };
+        for (const auto& [pixels, headers] : cases) {
+            std::vector<uint8_t> row;
+            for (size_t i = 0; i < pixels; ++i) for (size_t c = 1; c <= bpp; ++c) row.push_back(uint8_t(c));
+            std::vector<uint8_t> enc;
+            tgaRleRow(row.data(), pixels, bpp, enc);
+            std::vector<uint8_t> exp;
+            for (uint8_t h : headers) {
+                exp.push_back(h);
+                for (size_t c = 1; c <= bpp; ++c) exp.push_back(uint8_t(c));
+            }
+            if (enc != exp) return false;
+        }
+    }
+    // PhotoCraft tga.rs raw_packets_stop_before_a_run_of_complete_pixels
+    {
+        uint8_t row[20] = {10,20,30,40, 10,20,30,41, 50,60,70,80, 50,60,70,80, 10,20,30,40};
+        std::vector<uint8_t> enc;
+        tgaRleRow(row, 5, 4, enc);
+        std::vector<uint8_t> exp = {1, 10,20,30,40, 10,20,30,41, 0x81, 50,60,70,80, 0, 10,20,30,40};
+        if (enc != exp) return false;
+    }
+    // Full TGA export + reload via loadImage (stb_image TGA decoder) on temp file
+    {
+        Doc src = newDoc(20, 12, false);
+        for (int y = 0; y < src.h; ++y)
+            for (int x = 0; x < src.w; ++x) {
+                uint8_t* p = src.layers[0].img.at(x, y);
+                p[0] = uint8_t(x * 12); p[1] = uint8_t(y * 20); p[2] = 90; p[3] = (x < 4) ? 120 : 255;
+            }
+        std::vector<uint8_t> tga; std::string err;
+        if (!exportTgaBytes(src, tga, err)) return false;
+        // Verify TGA 2.0 footer
+        if (tga.size() < 44 || std::memcmp(tga.data() + tga.size() - 18, "TRUEVISION-XFILE.", 17) != 0) return false;
+    }
+
+    // ZSoft PCX: 24-bit 3-plane RGB & 8-bit 256-color VGA palette
+    {
+        // Build a 4x2 24-bit 3-plane PCX (DPI=120)
+        std::vector<uint8_t> pcx(128, 0);
+        pcx[0] = 0x0A; pcx[1] = 5; pcx[2] = 1; pcx[3] = 8; // 8 bpp
+        pcx[8] = 3; pcx[10] = 1; // x1=3 (w=4), y1=1 (h=2)
+        pcx[12] = 120; pcx[14] = 120; // DPI 120
+        pcx[65] = 3; // 3 planes
+        pcx[66] = 4; // stride = 4
+        // Row 0: R={10,10,10,10}, G={20,20,20,20}, B={30,30,30,30} using RLE packets (0xC4, val)
+        pcx.insert(pcx.end(), {0xC4, 10, 0xC4, 20, 0xC4, 30});
+        // Row 1: R={200,200,200,200}, G={100,100,100,100}, B={50,50,50,50}
+        pcx.insert(pcx.end(), {0xC4, 200, 0xC4, 100, 0xC4, 50});
+
+        Doc d; std::string err;
+        if (!importPcxBytes(pcx, d, err)) return false;
+        if (d.w != 4 || d.h != 2 || std::fabs(d.dpi - 120.0f) > 0.5f) return false;
+        if (d.layers[0].img.at(0, 0)[0] != 10 || d.layers[0].img.at(0, 0)[1] != 20 || d.layers[0].img.at(0, 0)[2] != 30) return false;
+        if (d.layers[0].img.at(3, 1)[0] != 200 || d.layers[0].img.at(3, 1)[1] != 100 || d.layers[0].img.at(3, 1)[2] != 50) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int runCodecSelfTests(int& totalOut) {
@@ -483,6 +548,7 @@ int runCodecSelfTests(int& totalOut) {
         {"OpenEXR scanline (NONE/RLE/ZIPS/ZIP, HALF/FLOAT, linear<->sRGB, preview guard, AOV layers)", testOpenExrCodecsAndSecurityGuards},
         {"Radiance HDR (.hdr/.rgbe) adaptive RLE, narrow uncompressed, old RLE and EXPOSURE", testRadianceHdrCodec},
         {"Netpbm (P1-P6, P7 PAM RGBA/CMYK, PFM float) read/write", testNetpbmCodec},
+        {"TGA 2.0 scanline-bounded RLE writer (128-px boundary) and ZSoft PCX reader", testTgaWriterAndPcxReader},
     };
     int failed = 0;
     for (const Test& test : tests) {

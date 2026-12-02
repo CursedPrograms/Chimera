@@ -1563,6 +1563,9 @@ bool loadImage(const std::string& path, Image& out, std::string& err) {
     if (Codecs::isPnmPath(path)) {
         return Codecs::loadPnmFlatImage(path, out, err);
     }
+    if (Codecs::isPcxPath(path)) {
+        return Codecs::loadPcxFlatImage(path, out, err);
+    }
     int w, h, n;
     FILE* f = openFile(path, "rb");
     if (!f) { err = "Can't open " + path; return false; }
@@ -1660,6 +1663,9 @@ bool openDoc(const std::string& path, Doc& d, std::string& err) {
     }
     if (Codecs::isPnmPath(path)) {
         return Codecs::loadPnmDoc(path, d, err);
+    }
+    if (Codecs::isPcxPath(path)) {
+        return Codecs::loadPcxDoc(path, d, err);
     }
     if (endsWith(path, ".chimera") || endsWith(path, ".ltk")) {
         std::vector<uint8_t> b;
@@ -2002,12 +2008,17 @@ bool saveImage(const Doc& d, const std::string& path, std::string& err) {
     if (Codecs::isPnmPath(path)) {
         return Codecs::savePnmDoc(d, path, err);
     }
+    if (Codecs::isTgaPath(path)) {
+        return Codecs::saveTgaDoc(d, path, err);
+    }
     Image out;
     composite(d, out, {0, 0, d.w, d.h}, false);
     std::vector<uint8_t> data;
     int ok;
     if (endsWith(path, ".ico")) {
         ok = iconData(out, data);
+    } else if (endsWith(path, ".bmp")) {
+        ok = stbi_write_bmp_to_func(toVec, &data, d.w, d.h, 4, out.px.data());
     } else if (endsWith(path, ".jpg") || endsWith(path, ".jpeg")) {
         // JPG has no transparency: onto white
         Image rgb(d.w, d.h);

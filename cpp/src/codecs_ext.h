@@ -96,4 +96,17 @@ bool loadPnmFlatImage(const std::string& path, Image& out, std::string& err);
 bool exportPnmBytes(const Doc& doc, const std::string& extHint, std::vector<uint8_t>& out, std::string& err);
 bool savePnmDoc(const Doc& doc, const std::string& path, std::string& err);
 
+// ---- TGA 2.0 RLE writer & ZSoft PCX reader (after PhotoCraft crates/codecs/src/codecs/{tga,pcx}.rs) ----
+
+bool isPcxPath(const std::string& path);
+bool looksLikePcx(const uint8_t* data, size_t len);
+bool importPcxBytes(const std::vector<uint8_t>& bytes, Doc& out, std::string& err);
+bool loadPcxDoc(const std::string& path, Doc& out, std::string& err);
+bool loadPcxFlatImage(const std::string& path, Image& out, std::string& err);
+
+bool isTgaPath(const std::string& path);
+void tgaRleRow(const uint8_t* row, size_t pixels, size_t bpp, std::vector<uint8_t>& out);
+bool exportTgaBytes(const Doc& doc, std::vector<uint8_t>& out, std::string& err);
+bool saveTgaDoc(const Doc& doc, const std::string& path, std::string& err);
+
 } // namespace Codecs
