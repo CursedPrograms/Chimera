@@ -22,6 +22,7 @@
 #include "inpaint.h"
 #include "crop.h"
 #include "lutfile.h"
+#include "icc_lut.h"
 #include "vector_trace.h"
 #include "merge.h"
 #include "stylepresets.h"
@@ -4249,35 +4250,69 @@ static void drawImageDialogs() {
                 break;
             }
             case ADJ_COLOR_LOOKUP: {
+                // after PhotoCraft (Image > Adjustments > Color Lookup): 3D LUT (.cube/.3dl/.look),
+                // Abstract ICC profile ('abst'), and DeviceLink ICC profile ('link')
+                auto applyLutToDirect = [&](const LutFile& lf, const std::string& fallbackName) {
+                    directAdjWork.lutName = lf.title.empty() ? fallbackName : lf.title;
+                    directAdjWork.lutSize = lf.size;
+                    directAdjWork.lut = std::make_shared<std::vector<float>>(lf.data);
+                    upd = true;
+                };
                 const int nBuiltins = builtinLutCount();
-                if (ImGui::BeginCombo("3D LUT", directAdjWork.lutName.empty() ? "None" : directAdjWork.lutName.c_str())) {
+                if (ImGui::BeginCombo("3DLUT File", directAdjWork.lutName.empty() ? "None" : directAdjWork.lutName.c_str())) {
+                    if (ImGui::Selectable("None", !directAdjWork.lut)) {
+                        directAdjWork.lut.reset(); directAdjWork.lutSize = 0; directAdjWork.lutName.clear(); upd = true;
+                    }
+                    ImGui::Separator();
                     for (int i = 0; i < nBuiltins; ++i) {
                         if (ImGui::Selectable(builtinLutLabel(i), directAdjWork.lutName == builtinLutLabel(i))) {
                             LutFile lf;
-                            if (builtinLut(builtinLutId(i), lf)) {
-                                directAdjWork.lutName = builtinLutLabel(i);
-                                directAdjWork.lutSize = lf.size;
-                                directAdjWork.lut = std::make_shared<std::vector<float>>(std::move(lf.data));
-                                upd = true;
-                            }
+                            if (builtinLut(builtinLutId(i), lf)) applyLutToDirect(lf, builtinLutLabel(i));
                         }
                     }
                     ImGui::EndCombo();
                 }
-                if (ImGui::Button("Load .cube / .3dl...")) {
-                    const std::string p = fileDialog(false, "3D LUT|*.cube;*.3dl;*.look|", nullptr, "");
+                if (ImGui::Button("Load 3D LUT...")) {
+                    const std::string p = fileDialog(false, "3D LUTs & ICC|*.cube;*.3dl;*.look;*.icc;*.icm|All files|*.*|", nullptr, "");
                     if (!p.empty()) {
                         std::ifstream f(u8path(p), std::ios::binary);
-                        std::string txt((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                        std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
                         LutFile lf; std::string err;
-                        if (parseLut(p, txt, lf, err)) {
-                            directAdjWork.lutName = u8path(p).filename().u8string();
-                            directAdjWork.lutSize = lf.size;
-                            directAdjWork.lut = std::make_shared<std::vector<float>>(std::move(lf.data));
-                            upd = true;
+                        if (parseLut(p, bytes, lf, err)) {
+                            if (!lf.domainIsDefault()) say("That LUT declares a custom DOMAIN_MIN/MAX not supported yet");
+                            else applyLutToDirect(lf, u8path(p).filename().u8string());
                         } else say(err);
                     }
                 }
+                ImGui::SameLine(0, 6);
+                if (ImGui::Button("Load Abstract...")) {
+                    const std::string p = fileDialog(false, "ICC Abstract Profiles|*.icc;*.icm|All files|*.*|", nullptr, "");
+                    if (!p.empty()) {
+                        std::ifstream f(u8path(p), std::ios::binary);
+                        std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                        LutFile lf; std::string err;
+                        if (IccLut::loadIccAsLut(bytes, IccLut::LOOKUP_ABSTRACT, lf, err))
+                            applyLutToDirect(lf, u8path(p).filename().u8string());
+                        else say("Abstract profile: " + err);
+                    }
+                }
+                ImGui::SameLine(0, 6);
+                if (ImGui::Button("Load Device Link...")) {
+                    const std::string p = fileDialog(false, "ICC DeviceLink Profiles|*.icc;*.icm|All files|*.*|", nullptr, "");
+                    if (!p.empty()) {
+                        std::ifstream f(u8path(p), std::ios::binary);
+                        std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                        LutFile lf; std::string err;
+                        if (IccLut::loadIccAsLut(bytes, IccLut::LOOKUP_DEVICE_LINK, lf, err))
+                            applyLutToDirect(lf, u8path(p).filename().u8string());
+                        else say("DeviceLink profile: " + err);
+                    }
+                }
+                upd |= ImGui::Checkbox("Tetrahedral", &directAdjWork.flag);
+                ImGui::SameLine(0, 12);
+                upd |= ImGui::Checkbox("Dither", &directAdjWork.flag2);
+                if (directAdjWork.lut)
+                    ImGui::TextDisabled("%s (%d x %d x %d)", directAdjWork.lutName.c_str(), directAdjWork.lutSize, directAdjWork.lutSize, directAdjWork.lutSize);
                 break;
             }
         }
@@ -16448,14 +16483,15 @@ static void propertiesPanel() {
             break;
         }
         case ADJ_COLOR_LOOKUP: {
-            // after PhotoCraft (Image > Adjustments > Color Lookup): a built-in look or a 3D LUT file (.cube, .3dl, .look)
+            // after PhotoCraft (Image > Adjustments > Color Lookup): 3D LUT (.cube/.3dl/.look),
+            // Abstract ICC profile ('abst'), and DeviceLink ICC profile ('link')
             auto useLut = [&](const LutFile& f, const std::string& name) {
                 remember("Color Lookup");
                 a.lutName = name.empty() ? f.title : name; a.lutSize = f.size;
                 a.lut = std::make_shared<const std::vector<float>>(f.data);
                 changed();
             };
-            ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("3D LUT"); ImGui::SameLine(0, 5);
+            ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("3DLUT File"); ImGui::SameLine(0, 5);
             if (ImGui::BeginCombo("##lut", a.lut ? a.lutName.c_str() : "None")) {
                 if (ImGui::Selectable("None", !a.lut)) { remember("Color Lookup"); a.lut.reset(); a.lutSize = 0; a.lutName.clear(); changed(); }
                 ImGui::Separator();
@@ -16465,7 +16501,7 @@ static void propertiesPanel() {
                 }
                 ImGui::Separator();
                 if (ImGui::Selectable("Load 3D LUT...")) {
-                    const std::string path = fileDialog(false, "3D LUTs|*.cube;*.3dl;*.look|All files|*.*|", nullptr, "");
+                    const std::string path = fileDialog(false, "3D LUTs & ICC|*.cube;*.3dl;*.look;*.icc;*.icm|All files|*.*|", nullptr, "");
                     if (!path.empty()) {
                         std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
                         const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -16473,10 +16509,33 @@ static void propertiesPanel() {
                         const std::string name = std::filesystem::u8path(path).filename().u8string();
                         if (!parseLut(name, bytes, f, err)) say("Can't read that LUT: " + err);
                         else if (!f.domainIsDefault()) say("That LUT expects inputs outside 0..1 (DOMAIN_MIN/MAX), which Color Lookup can't apply yet");
-                        else useLut(f, name);
+                        else useLut(f, f.title.empty() ? name : f.title);
                     }
                 }
                 ImGui::EndCombo();
+            }
+            if (ImGui::Button("Abstract...##clAbst")) {
+                const std::string path = fileDialog(false, "ICC Abstract Profiles|*.icc;*.icm|All files|*.*|", nullptr, "");
+                if (!path.empty()) {
+                    std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+                    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    LutFile f; std::string err;
+                    const std::string name = std::filesystem::u8path(path).filename().u8string();
+                    if (!IccLut::loadIccAsLut(bytes, IccLut::LOOKUP_ABSTRACT, f, err)) say("Abstract profile: " + err);
+                    else useLut(f, f.title.empty() ? name : f.title);
+                }
+            }
+            ImGui::SameLine(0, 6);
+            if (ImGui::Button("Device Link...##clLink")) {
+                const std::string path = fileDialog(false, "ICC DeviceLink Profiles|*.icc;*.icm|All files|*.*|", nullptr, "");
+                if (!path.empty()) {
+                    std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+                    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    LutFile f; std::string err;
+                    const std::string name = std::filesystem::u8path(path).filename().u8string();
+                    if (!IccLut::loadIccAsLut(bytes, IccLut::LOOKUP_DEVICE_LINK, f, err)) say("DeviceLink profile: " + err);
+                    else useLut(f, f.title.empty() ? name : f.title);
+                }
             }
             bool tet = a.flag, dith = a.flag2;
             if (ImGui::Checkbox("Tetrahedral", &tet)) { remember("Color Lookup"); a.flag = tet; changed(); }
@@ -21584,6 +21643,29 @@ void script(const std::string& what) {
         changed(); fitNext = true;
         fprintf(stderr, "tools-parity: sampled=(%d,%d,%d) marquee=(%d,%d,%d,%d) symHit=%d layers=%zu\n",
                 sampledR, sampledG, sampledB, mr.x0, mr.y0, mr.x1, mr.y1, hit, doc.layers.size());
+    }
+    if (what == "color-lookup-icc") {
+        // Color Lookup ICC Abstract & DeviceLink showcase:
+        // Build an ICC v4 mAB warm Lab Abstract profile and load it on a Color Lookup adjustment layer,
+        // and verify a DeviceLink RGB->RGB profile loads cleanly too.
+        const std::string abstBytes = IccLut::buildMabAbstractLabIcc("Warm Cinema Abstract (ICC v4)", 9, 1.02, 8.0, 16.0);
+        const std::string linkBytes = IccLut::buildDeviceLinkRgbIcc("Cool Teal DeviceLink (ICC v2)", 9, true, false, 1.15, 0.95, 0.85);
+        LutFile abstLut, linkLut;
+        std::string errA, errL;
+        const bool okA = IccLut::loadIccAsLut(abstBytes, IccLut::LOOKUP_ABSTRACT, abstLut, errA);
+        const bool okL = IccLut::loadIccAsLut(linkBytes, IccLut::LOOKUP_DEVICE_LINK, linkLut, errL);
+        addAdjustmentLayer(doc, ADJ_COLOR_LOOKUP);
+        if (okA) {
+            doc.cur().adj.lutName = abstLut.title;
+            doc.cur().adj.lutSize = abstLut.size;
+            doc.cur().adj.lut = std::make_shared<const std::vector<float>>(abstLut.data);
+            doc.cur().adj.flag = true; // Tetrahedral
+            doc.cur().adj.flag2 = true; // Dither
+        }
+        changed(); fitNext = true;
+        fprintf(stderr, "color-lookup-icc: abstOk=%d(%d,%s) linkOk=%d(%d,%s)\n",
+                okA ? 1 : 0, abstLut.size, abstLut.title.c_str(),
+                okL ? 1 : 0, linkLut.size, linkLut.title.c_str());
     }
 }
 

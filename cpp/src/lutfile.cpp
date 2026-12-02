@@ -1,6 +1,7 @@
 // Chimera - 3D LUT files (see lutfile.h). Ported function by function from PhotoCraft (crates/cms/src/lutfile.rs and
 // crates/compose/src/adjust/color.rs lut3d_sample, MIT OR Apache-2.0).
 #include "lutfile.h"
+#include "icc_lut.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -99,6 +100,8 @@ bool parseLut(const std::string& fileName, const std::string& bytes, LutFile& ou
     std::string lower = fileName;
     for (char& c : lower) c = (char)std::tolower((unsigned char)c);
     auto ends = [&](const char* e) { const size_t n = strlen(e); return lower.size() >= n && lower.compare(lower.size() - n, n, e) == 0; };
+    if (ends(".icc") || ends(".icm") || IccLut::isIccBytes(bytes))
+        return IccLut::loadIccAsLut(bytes, IccLut::LOOKUP_ANY, out, err);
     const std::string text = decodeText(bytes);
     if (ends(".3dl")) return parse3dl(text, out, err);
     const std::string t = trim(text);
